@@ -1,0 +1,602 @@
+pub mod brief;
+pub mod cli;
+pub mod config;
+pub mod durable;
+pub mod error;
+pub mod git;
+pub mod identity;
+pub mod init;
+pub mod mcp;
+pub mod model;
+pub mod security;
+pub mod setup;
+pub mod store;
+pub mod util;
+
+use crate::brief::{build_brief, BriefRequest};
+use crate::config::Config;
+use crate::error::AppError;
+use crate::git::{detect_git_context, GitContext};
+use crate::identity::{normalize_harness, resolve_agent_id};
+use crate::model::{BriefResponse, Fact, Handoff, Message, Proposal, Session, Task};
+use crate::store::{
+    derive_project_id, resolve_store_dir, ClaimAcquireRequest, ClaimAcquireResult,
+    FactRecordRequest, HandoffCreateRequest, MessageSendRequest, ProposalCreateRequest,
+    ProposalVoteRequest, Store, TaskUpsertRequest, WaitResult,
+};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+/// High-level coordination engine shared by the `parley` CLI and stdio MCP server.
+pub struct Engine {
+    pub project_id: String,
+    pub cwd: PathBuf,
+    pub git: Option<GitContext>,
+    pub config: Config,
+    pub store_dir: PathBuf,
+    pub store: Store,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusReport {
+    pub project_id: String,
+    pub store_dir: String,
+    pub journal_mode: String,
+    pub repo_root: Option<String>,
+    pub branch: Option<String>,
+    pub latest_seq: i64,
+    pub sessions: Vec<Session>,
+    pub claims: Vec<crate::model::Claim>,
+    pub tasks: Vec<Task>,
+    pub facts: Vec<Fact>,
+    pub proposals: Vec<Proposal>,
+    pub handoffs: Vec<Handoff>,
+    pub recent_messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub project_id: String,
+    pub store_dir: String,
+    pub db_path: String,
+    pub journal_mode: String,
+    pub git_detected: bool,
+    pub repo_root: Option<String>,
+    pub common_dir: Option<String>,
+    pub branch: Option<String>,
+    pub durable_dir_exists: bool,
+    pub mcp_json_exists: bool,
+    pub agents_md_managed: bool,
+    pub claude_hooks_configured: bool,
+}
+
+impl Engine {
+    pub fn open(cwd: &Path, store_override: Option<&Path>) -> Result<Self, AppError> {
+        let cwd_abs = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let git = detect_git_context(&cwd_abs);
+        let repo_root = git.as_ref().map(|g| g.repo_root.as_path());
+        let config = Config::load(repo_root)?;
+        let project_id = derive_project_id(&config, git.as_ref(), repo_root.unwrap_or(&cwd_abs));
+        let store_dir = resolve_store_dir(
+            store_override,
+            &cwd_abs,
+            git.as_ref(),
+            &config,
+            &project_id,
+            None,
+        );
+        let store = Store::open(&store_dir, config.clone())?;
+        let _ = store.set_meta("project_id", &project_id);
+        Ok(Self {
+            project_id,
+            cwd: cwd_abs,
+            git,
+            config,
+            store_dir,
+            store,
+        })
+    }
+
+    pub fn repo_root(&self) -> Option<&Path> {
+        self.git.as_ref().map(|g| g.repo_root.as_path())
+    }
+
+    pub fn worktree_str(&self) -> String {
+        self.git
+            .as_ref()
+            .map(|g| g.worktree_root.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.cwd.to_string_lossy().into_owned())
+    }
+
+    pub fn branch(&self) -> Option<String> {
+        self.git.as_ref().and_then(|g| g.branch.clone())
+    }
+
+    pub fn resolve_agent(
+        &self,
+        explicit: Option<&str>,
+        harness: Option<&str>,
+    ) -> Result<String, AppError> {
+        let h = normalize_harness(harness);
+        let wt = self
+            .git
+            .as_ref()
+            .map(|g| g.worktree_root.as_path())
+            .unwrap_or(&self.cwd);
+        resolve_agent_id(explicit, &h, wt, &self.store_dir)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn brief(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        model: Option<String>,
+        task_id: Option<String>,
+        summary: Option<String>,
+        scope: Vec<String>,
+        mode: String,
+        since_seq: Option<i64>,
+        max_tokens: Option<usize>,
+        ack: bool,
+    ) -> Result<BriefResponse, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        build_brief(
+            &self.store,
+            &self.config,
+            self.git.as_ref(),
+            &self.cwd,
+            BriefRequest {
+                project_id: self.project_id.clone(),
+                agent_id,
+                harness: norm_h,
+                model,
+                worktree: self.worktree_str(),
+                branch: self.branch(),
+                task_id,
+                summary,
+                scope,
+                mode,
+                since_seq,
+                max_tokens,
+                ack,
+            },
+        )
+    }
+
+    pub fn join(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        model: Option<&str>,
+        task_id: Option<&str>,
+        summary: Option<&str>,
+        ttl_seconds: Option<i64>,
+    ) -> Result<Session, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        self.store.upsert_session(
+            &agent_id,
+            &norm_h,
+            model,
+            &self.worktree_str(),
+            self.branch().as_deref(),
+            task_id,
+            summary,
+            ttl_seconds,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        globs: Vec<String>,
+        mode: String,
+        intent: Option<String>,
+        ttl_seconds: Option<i64>,
+        force: bool,
+        strict: bool,
+        check_only: bool,
+    ) -> Result<ClaimAcquireResult, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        if !check_only {
+            self.store.upsert_session(
+                &agent_id,
+                &norm_h,
+                None,
+                &self.worktree_str(),
+                self.branch().as_deref(),
+                None,
+                None,
+                None,
+                false,
+            )?;
+        }
+        self.store.acquire_claim(
+            ClaimAcquireRequest {
+                agent_id,
+                worktree: self.worktree_str(),
+                globs,
+                mode,
+                intent,
+                ttl_seconds,
+                force,
+                strict,
+                check_only,
+            },
+            self.repo_root(),
+        )
+    }
+
+    pub fn release(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        globs: Option<Vec<String>>,
+        release_all: bool,
+    ) -> Result<Vec<String>, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        self.store
+            .release_claims(&agent_id, globs.as_deref(), release_all, self.repo_root())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_task(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        id: Option<String>,
+        kind: Option<String>,
+        title: Option<String>,
+        status: Option<String>,
+        owner: Option<String>,
+        scope: Option<Vec<String>>,
+        repro_cmd: Option<String>,
+        depends_on: Option<Vec<String>>,
+        acceptance: Option<String>,
+        doc_refs: Option<Vec<String>>,
+        durable: Option<bool>,
+        allow_secret_like: bool,
+    ) -> Result<Task, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let task = self.store.upsert_task(
+            TaskUpsertRequest {
+                id,
+                kind,
+                title,
+                status,
+                owner,
+                scope,
+                repro_cmd,
+                depends_on,
+                acceptance,
+                doc_refs,
+                durable,
+                updated_by: agent_id,
+                allow_secret_like,
+            },
+            self.repo_root(),
+        )?;
+        if task.durable {
+            if let Some(root) = self.repo_root() {
+                durable::write_durable_task(&self.store, root, &task, &self.config)?;
+            }
+        }
+        Ok(task)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_fact(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        key: String,
+        statement: String,
+        scope: Vec<String>,
+        evidence: Option<crate::model::FactEvidence>,
+        doc_refs: Vec<String>,
+        pinned: bool,
+        durable: bool,
+        allow_secret_like: bool,
+    ) -> Result<Fact, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let fact = self.store.record_fact(
+            FactRecordRequest {
+                id: None,
+                key,
+                statement,
+                scope,
+                evidence,
+                doc_refs,
+                pinned,
+                author: agent_id,
+                durable,
+                created_at: None,
+                allow_secret_like,
+            },
+            self.repo_root(),
+        )?;
+        if durable {
+            if let Some(root) = self.repo_root() {
+                durable::write_durable_fact(&self.store, root, &fact, &self.config)?;
+            }
+        }
+        Ok(fact)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_message(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        to: Vec<String>,
+        kind: String,
+        body: String,
+        refs: Vec<String>,
+        thread_id: Option<String>,
+        reply_to: Option<String>,
+        allow_secret_like: bool,
+    ) -> Result<Message, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        self.store.send_message(MessageSendRequest {
+            from: agent_id,
+            to,
+            kind,
+            body,
+            refs,
+            thread_id,
+            reply_to,
+            allow_secret_like,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_proposal(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        key: Option<String>,
+        title: String,
+        body: String,
+        scope: Vec<String>,
+        doc_refs: Vec<String>,
+        max_rounds: Option<u32>,
+        durable: bool,
+        allow_secret_like: bool,
+    ) -> Result<Proposal, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let prop = self.store.create_proposal(
+            ProposalCreateRequest {
+                id: None,
+                key,
+                title,
+                body,
+                author: agent_id,
+                thread_id: None,
+                scope,
+                doc_refs,
+                max_rounds,
+                durable,
+                created_at: None,
+                allow_secret_like,
+            },
+            self.repo_root(),
+        )?;
+        if durable {
+            if let Some(root) = self.repo_root() {
+                durable::write_durable_proposal(&self.store, root, &prop, &self.config)?;
+            }
+        }
+        Ok(prop)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vote_proposal(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        proposal_id: String,
+        stance: String,
+        note: Option<String>,
+        escalate: bool,
+        ratify: bool,
+        allow_secret_like: bool,
+    ) -> Result<(Proposal, Option<Fact>), AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (prop, ratified_fact) = self.store.vote_proposal(
+            ProposalVoteRequest {
+                proposal_id,
+                agent_id,
+                stance,
+                note,
+                escalate,
+                ratify,
+                allow_secret_like,
+            },
+            self.repo_root(),
+        )?;
+        if prop.durable {
+            if let Some(root) = self.repo_root() {
+                durable::write_durable_proposal(&self.store, root, &prop, &self.config)?;
+                if let Some(ref f) = ratified_fact {
+                    durable::write_durable_fact(&self.store, root, f, &self.config)?;
+                }
+            }
+        }
+        Ok((prop, ratified_fact))
+    }
+
+    pub fn wait(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        thread_id: Option<&str>,
+        since_seq: Option<i64>,
+        timeout_secs: u64,
+    ) -> Result<WaitResult, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let seq = match since_seq {
+            Some(s) => s,
+            None => self.store.latest_seq()?,
+        };
+        let res = self
+            .store
+            .wait_for_activity(&agent_id, thread_id, seq, timeout_secs)?;
+        if res.woke_up && res.latest_seq > seq {
+            self.store.advance_cursor(&agent_id, res.latest_seq)?;
+        }
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_handoff(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        to: Option<String>,
+        task_id: Option<String>,
+        summary: String,
+        changed_files: Vec<String>,
+        verified: Vec<crate::model::VerifiedCommand>,
+        remaining: Vec<String>,
+        risks: Vec<String>,
+        durable: bool,
+        allow_secret_like: bool,
+    ) -> Result<Handoff, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let handoff = self.store.create_handoff(
+            HandoffCreateRequest {
+                id: None,
+                from: agent_id,
+                to,
+                task_id,
+                branch: self.branch(),
+                summary,
+                changed_files,
+                verified,
+                remaining,
+                risks,
+                durable,
+                created_at: None,
+                allow_secret_like,
+            },
+            self.repo_root(),
+        )?;
+        if durable {
+            if let Some(root) = self.repo_root() {
+                durable::write_durable_handoff(&self.store, root, &handoff, &self.config)?;
+            }
+        }
+        Ok(handoff)
+    }
+
+    pub fn accept_handoff(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        handoff_id: &str,
+    ) -> Result<Handoff, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let h = self.store.accept_handoff(handoff_id, &agent_id)?;
+        if h.durable {
+            if let Some(root) = self.repo_root() {
+                durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
+            }
+        }
+        Ok(h)
+    }
+
+    pub fn promote(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        id: &str,
+    ) -> Result<PathBuf, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let root = self.repo_root().unwrap_or(&self.cwd);
+        durable::promote_record(&self.store, root, id, &agent_id, &self.config)
+    }
+
+    pub fn leave(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<(String, usize), AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let released = self.store.leave_session(&agent_id, summary)?;
+        Ok((agent_id, released))
+    }
+
+    pub fn status(&self) -> Result<StatusReport, AppError> {
+        if let Some(root) = self.repo_root() {
+            let _ = durable::ingest_durable(&self.store, root);
+        }
+        let latest_seq = self.store.latest_seq()?;
+        let since = (latest_seq - 20).max(0);
+        Ok(StatusReport {
+            project_id: self.project_id.clone(),
+            store_dir: self.store_dir.to_string_lossy().into_owned(),
+            journal_mode: self.store.journal_mode().to_string(),
+            repo_root: self.repo_root().map(|p| p.to_string_lossy().into_owned()),
+            branch: self.branch(),
+            latest_seq,
+            sessions: self.store.list_sessions(true)?,
+            claims: self.store.list_claims(true)?,
+            tasks: self.store.list_tasks(true)?,
+            facts: self.store.list_active_facts()?,
+            proposals: self.store.list_proposals(false)?,
+            handoffs: self.store.list_handoffs(false)?,
+            recent_messages: self.store.list_messages_since(since)?,
+        })
+    }
+
+    pub fn doctor(&self) -> DoctorReport {
+        let root = self.repo_root().unwrap_or(&self.cwd);
+        let durable_dir_exists = root.join(".parley").is_dir();
+        let mcp_json_exists = root.join(".mcp.json").is_file();
+        let agents_md_managed = std::fs::read_to_string(root.join("AGENTS.md"))
+            .map(|s| s.contains("<!-- parley:start -->"))
+            .unwrap_or(false);
+        let claude_hooks_configured =
+            std::fs::read_to_string(root.join(".claude").join("settings.json"))
+                .map(|s| s.contains("parley brief"))
+                .unwrap_or(false);
+
+        DoctorReport {
+            ok: self.store.db_path().is_file(),
+            project_id: self.project_id.clone(),
+            store_dir: self.store_dir.to_string_lossy().into_owned(),
+            db_path: self.store.db_path().to_string_lossy().into_owned(),
+            journal_mode: self.store.journal_mode().to_string(),
+            git_detected: self.git.is_some(),
+            repo_root: self.repo_root().map(|p| p.to_string_lossy().into_owned()),
+            common_dir: self
+                .git
+                .as_ref()
+                .map(|g| g.common_dir.to_string_lossy().into_owned()),
+            branch: self.branch(),
+            durable_dir_exists,
+            mcp_json_exists,
+            agents_md_managed,
+            claude_hooks_configured,
+        }
+    }
+}

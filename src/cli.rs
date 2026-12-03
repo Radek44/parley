@@ -1,0 +1,1138 @@
+use crate::brief::format_brief_markdown;
+use crate::error::AppError;
+use crate::init::{run_init, InitOptions};
+use crate::mcp::run_mcp_server;
+use crate::model::{FactEvidence, VerifiedCommand};
+use crate::setup::{run_global_doctor, run_setup, GlobalDoctorReport, SetupOptions};
+use crate::{DoctorReport, Engine, StatusReport};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    Md,
+    Json,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "parley",
+    version,
+    about = "Parley: local-first coordination CLI and stdio MCP server for independent AI coding agents"
+)]
+pub struct Cli {
+    /// Output format (`md` or `json`)
+    #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Md)]
+    pub format: OutputFormat,
+
+    /// Explicit agent ID override (defaults to PARLEY_AGENT_ID or derived worktree+harness ID)
+    #[arg(long, global = true)]
+    pub agent: Option<String>,
+
+    /// Explicit store directory override (defaults to PARLEY_DIR or git-common-dir/parley)
+    #[arg(long, global = true)]
+    pub store: Option<PathBuf>,
+
+    /// Harness identifier (`claude-code`, `codex`, `antigravity`, `cursor`, `gemini-cli`, `other`)
+    #[arg(long, global = true)]
+    pub harness: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Install parley globally into installed agent harnesses (Antigravity, Codex, Claude Code, Cursor)
+    Setup(SetupArgs),
+
+    /// Bootstrap workspace integration files, live store, and optional durable/hooks/skill setup
+    Init(InitArgs),
+
+    /// Join/renew session and print bounded situational brief
+    Brief(BriefArgs),
+
+    /// Explicitly register or renew session lease
+    Join(JoinArgs),
+
+    /// Acquire, renew, or check file/glob, lane:<slug>, or resource:<slug> claims
+    Claim(ClaimArgs),
+
+    /// Release active claims
+    Release(ReleaseArgs),
+
+    /// Manage shared tasks and cross-lane change requests
+    Task(TaskArgs),
+
+    /// Record or supersede a keyed fact, decision, or pinned Tier-1 invariant
+    Fact(FactArgs),
+
+    /// Send a targeted or threaded async message (@agent, #topic, #all)
+    Msg(MsgArgs),
+
+    /// Open, vote on, ratify, or escalate consensus proposals
+    Propose(ProposeArgs),
+
+    /// Block briefly until a peer replies in a thread or sends a message
+    Wait(WaitArgs),
+
+    /// Create, accept, or list structured handoffs
+    Handoff(HandoffArgs),
+
+    /// Promote a live fact, task, handoff, or proposal into durable .parley/ Markdown
+    Promote(PromoteArgs),
+
+    /// End session cleanly and release active claims
+    Leave(LeaveArgs),
+
+    /// Full diagnostic view of sessions, claims, tasks, facts, proposals, and messages
+    Status,
+
+    /// Check store, SQLite journal mode, git discovery, and harness integration
+    Doctor(DoctorArgs),
+
+    /// Start synchronous JSON-RPC 2.0 stdio MCP server
+    Mcp,
+}
+
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// Configure Claude Code (~/.claude.json + ~/.claude/skills/parley)
+    #[arg(long)]
+    pub claude: bool,
+    /// Configure Codex (~/.codex/config.toml + ~/.agents/skills/parley)
+    #[arg(long)]
+    pub codex: bool,
+    /// Configure Antigravity (~/.gemini/config/mcp_config.json + skill)
+    #[arg(long)]
+    pub antigravity: bool,
+    /// Configure Cursor (~/.cursor/mcp.json)
+    #[arg(long)]
+    pub cursor: bool,
+    /// Preview changes without writing files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Remove global parley MCP and skill entries
+    #[arg(long)]
+    pub uninstall: bool,
+    /// Do not copy binary to ~/.local/bin/parley
+    #[arg(long)]
+    pub no_install_bin: bool,
+    /// Override HOME directory (for testing)
+    #[arg(long)]
+    pub home: Option<PathBuf>,
+    /// Override binary path written into MCP configs
+    #[arg(long)]
+    pub bin_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Inspect global harness installation (~/.local/bin/parley, Antigravity, Codex, Claude, Cursor)
+    #[arg(long)]
+    pub global: bool,
+    /// Override HOME directory (used with --global)
+    #[arg(long)]
+    pub home: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub durable: bool,
+    #[arg(long)]
+    pub hooks: bool,
+    #[arg(long)]
+    pub skill: bool,
+    #[arg(long)]
+    pub uninstall: bool,
+    #[arg(long)]
+    pub purge: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BriefArgs {
+    #[arg(long, default_value = "full")]
+    pub mode: String,
+    #[arg(long)]
+    pub since_seq: Option<i64>,
+    #[arg(long)]
+    pub max_tokens: Option<usize>,
+    #[arg(long)]
+    pub scope: Vec<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub task: Option<String>,
+    #[arg(long)]
+    pub summary: Option<String>,
+    /// Advance read cursor (default: true)
+    #[arg(long, conflicts_with = "no_ack")]
+    pub ack: bool,
+    /// Do not advance read cursor
+    #[arg(long)]
+    pub no_ack: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct JoinArgs {
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub task: Option<String>,
+    #[arg(long)]
+    pub summary: Option<String>,
+    #[arg(long)]
+    pub ttl: Option<i64>,
+}
+
+#[derive(Debug, Args)]
+pub struct ClaimArgs {
+    #[arg(required = true)]
+    pub globs: Vec<String>,
+    #[arg(long, default_value = "exclusive")]
+    pub mode: String,
+    #[arg(long)]
+    pub intent: Option<String>,
+    #[arg(long)]
+    pub ttl: Option<i64>,
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long)]
+    pub strict: bool,
+    #[arg(long)]
+    pub check_only: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReleaseArgs {
+    pub globs: Vec<String>,
+    #[arg(long)]
+    pub all: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskArgs {
+    #[command(subcommand)]
+    pub sub: TaskSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskSubcommand {
+    Add {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value = "task")]
+        kind: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "open")]
+        status: String,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        scope: Vec<String>,
+        #[arg(long)]
+        repro_cmd: Option<String>,
+        #[arg(long)]
+        depends_on: Vec<String>,
+        #[arg(long)]
+        acceptance: Option<String>,
+        #[arg(long)]
+        doc_ref: Vec<String>,
+        #[arg(long)]
+        durable: bool,
+        #[arg(long)]
+        allow_secret_like: bool,
+    },
+    Update {
+        id: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        scope: Vec<String>,
+        #[arg(long)]
+        repro_cmd: Option<String>,
+        #[arg(long)]
+        depends_on: Vec<String>,
+        #[arg(long)]
+        acceptance: Option<String>,
+        #[arg(long)]
+        doc_ref: Vec<String>,
+        #[arg(long)]
+        durable: bool,
+        #[arg(long)]
+        allow_secret_like: bool,
+    },
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct FactArgs {
+    pub key: String,
+    pub statement: String,
+    #[arg(long)]
+    pub scope: Vec<String>,
+    #[arg(long)]
+    pub evidence_kind: Option<String>,
+    #[arg(long)]
+    pub evidence_cmd: Option<String>,
+    #[arg(long)]
+    pub commit: Option<String>,
+    #[arg(long)]
+    pub passed: Option<bool>,
+    #[arg(long = "doc-ref")]
+    pub doc_refs: Vec<String>,
+    #[arg(long)]
+    pub pinned: bool,
+    #[arg(long)]
+    pub durable: bool,
+    #[arg(long)]
+    pub allow_secret_like: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MsgArgs {
+    #[arg(required = true)]
+    pub body: Vec<String>,
+    #[arg(long = "to")]
+    pub to: Vec<String>,
+    #[arg(long, default_value = "info")]
+    pub kind: String,
+    #[arg(long = "ref")]
+    pub refs: Vec<String>,
+    #[arg(long)]
+    pub thread: Option<String>,
+    #[arg(long)]
+    pub reply_to: Option<String>,
+    #[arg(long)]
+    pub allow_secret_like: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ProposeArgs {
+    #[command(subcommand)]
+    pub sub: ProposeSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProposeSubcommand {
+    Create {
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        scope: Vec<String>,
+        #[arg(long = "doc-ref")]
+        doc_refs: Vec<String>,
+        #[arg(long)]
+        max_rounds: Option<u32>,
+        #[arg(long)]
+        durable: bool,
+        #[arg(long)]
+        allow_secret_like: bool,
+    },
+    Vote {
+        id: String,
+        #[arg(long)]
+        stance: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        escalate: bool,
+        #[arg(long)]
+        ratify: bool,
+        #[arg(long)]
+        allow_secret_like: bool,
+    },
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct WaitArgs {
+    #[arg(long)]
+    pub thread: Option<String>,
+    #[arg(long)]
+    pub since_seq: Option<i64>,
+    #[arg(long, default_value_t = 30)]
+    pub timeout: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffArgs {
+    #[command(subcommand)]
+    pub sub: HandoffSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HandoffSubcommand {
+    Create {
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        summary: String,
+        #[arg(long = "changed-file")]
+        changed_files: Vec<String>,
+        #[arg(long = "verified-cmd")]
+        verified_cmds: Vec<String>,
+        #[arg(long, default_value_t = 0)]
+        verified_exit: i32,
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        remaining: Vec<String>,
+        #[arg(long)]
+        risk: Vec<String>,
+        #[arg(long)]
+        durable: bool,
+        #[arg(long)]
+        allow_secret_like: bool,
+    },
+    Accept {
+        id: String,
+    },
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PromoteArgs {
+    pub id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct LeaveArgs {
+    #[arg(long)]
+    pub summary: Option<String>,
+}
+
+pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
+    match cli.command {
+        Commands::Setup(args) => {
+            let report = run_setup(&SetupOptions {
+                claude: args.claude,
+                codex: args.codex,
+                antigravity: args.antigravity,
+                cursor: args.cursor,
+                dry_run: args.dry_run,
+                uninstall: args.uninstall,
+                no_install_bin: args.no_install_bin,
+                home_override: args.home,
+                bin_path_override: args.bin_path,
+            })?;
+            return format_output(cli.format, &report, || {
+                let mut s = format!(
+                    "parley setup{} (bin: {}, targets: {})\n",
+                    if report.uninstall { " uninstall" } else { "" },
+                    report.bin_path,
+                    report.targets.join(", ")
+                );
+                if report.actions.is_empty() {
+                    s.push_str("- already up to date\n");
+                } else {
+                    for a in &report.actions {
+                        s.push_str(&format!("- {a}\n"));
+                    }
+                }
+                s
+            });
+        }
+        Commands::Doctor(ref args) if args.global => {
+            let report = run_global_doctor(args.home.as_deref())?;
+            return format_output(cli.format, &report, || format_global_doctor_md(&report));
+        }
+        Commands::Init(args) => {
+            let git = crate::git::detect_git_context(cwd);
+            let report = run_init(
+                cwd,
+                git.as_ref(),
+                cli.store.as_deref(),
+                &InitOptions {
+                    dry_run: args.dry_run,
+                    durable: args.durable,
+                    hooks: args.hooks,
+                    skill: args.skill,
+                    uninstall: args.uninstall,
+                    purge: args.purge,
+                },
+            )?;
+            return format_output(cli.format, &report, || {
+                let mut s = format!(
+                    "parley {} (store: {})\n",
+                    if report.uninstall {
+                        "uninstall"
+                    } else {
+                        "init"
+                    },
+                    report.store_dir
+                );
+                for a in &report.actions {
+                    s.push_str(&format!("- {a}\n"));
+                }
+                s
+            });
+        }
+        Commands::Mcp => {
+            run_mcp_server(
+                cwd,
+                cli.store.as_deref(),
+                cli.agent.as_deref(),
+                cli.harness.as_deref(),
+            )?;
+            return Ok(String::new());
+        }
+        _ => {}
+    }
+
+    let engine = Engine::open(cwd, cli.store.as_deref())?;
+    let agent = cli.agent.as_deref();
+    let harness = cli.harness.as_deref();
+
+    match cli.command {
+        Commands::Brief(args) => {
+            let ack = !args.no_ack || args.ack;
+            let resp = engine.brief(
+                agent,
+                harness,
+                args.model,
+                args.task,
+                args.summary,
+                args.scope,
+                args.mode,
+                args.since_seq,
+                args.max_tokens,
+                ack,
+            )?;
+            format_output(cli.format, &resp, || format_brief_markdown(&resp))
+        }
+        Commands::Join(args) => {
+            let sess = engine.join(
+                agent,
+                harness,
+                args.model.as_deref(),
+                args.task.as_deref(),
+                args.summary.as_deref(),
+                args.ttl,
+            )?;
+            format_output(cli.format, &sess, || {
+                format!(
+                    "Joined session `{}` (harness: {}, branch: {}, lease_expires_at: {})\n",
+                    sess.agent_id,
+                    sess.harness,
+                    sess.branch.as_deref().unwrap_or("-"),
+                    sess.lease_expires_at
+                )
+            })
+        }
+        Commands::Claim(args) => {
+            let res = engine.claim(
+                agent,
+                harness,
+                args.globs,
+                args.mode,
+                args.intent,
+                args.ttl,
+                args.force,
+                args.strict,
+                args.check_only,
+            )?;
+            format_output(cli.format, &res, || {
+                let mut out = String::new();
+                if let Some(ref c) = res.claim {
+                    out.push_str(&format!(
+                        "Claim `{}` [{}] acquired for `{}`\n",
+                        c.id,
+                        c.mode,
+                        c.globs.join(", ")
+                    ));
+                } else {
+                    out.push_str("Claim check completed.\n");
+                }
+                if !res.stolen_ids.is_empty() {
+                    out.push_str(&format!(
+                        "Force-stole claims: {}\n",
+                        res.stolen_ids.join(", ")
+                    ));
+                }
+                if !res.protected_warnings.is_empty() {
+                    out.push_str("Protected Warnings:\n");
+                    for pw in &res.protected_warnings {
+                        out.push_str(&format!("- {pw}\n"));
+                    }
+                }
+                if !res.conflicts.is_empty() {
+                    out.push_str("Conflicts:\n");
+                    for c in &res.conflicts {
+                        out.push_str(&format!(
+                            "- {} ({}, {}): `{}`\n",
+                            c.owner,
+                            c.mode,
+                            c.owner_status,
+                            c.overlapping_globs.join(", ")
+                        ));
+                    }
+                }
+                out
+            })
+        }
+        Commands::Release(args) => {
+            if !args.all && args.globs.is_empty() {
+                return Err(AppError::InvalidInput(
+                    "pass one or more globs or `--all` to release claims".into(),
+                ));
+            }
+            let globs = if args.globs.is_empty() {
+                None
+            } else {
+                Some(args.globs)
+            };
+            let released = engine.release(agent, harness, globs, args.all)?;
+            let payload = serde_json::json!({ "released_ids": released });
+            format_output(cli.format, &payload, || {
+                format!("Released {} claim(s).\n", released.len())
+            })
+        }
+        Commands::Task(args) => match args.sub {
+            TaskSubcommand::Add {
+                id,
+                kind,
+                title,
+                status,
+                owner,
+                scope,
+                repro_cmd,
+                depends_on,
+                acceptance,
+                doc_ref,
+                durable,
+                allow_secret_like,
+            } => {
+                let task = engine.upsert_task(
+                    agent,
+                    harness,
+                    id,
+                    Some(kind),
+                    Some(title),
+                    Some(status),
+                    owner,
+                    if scope.is_empty() { None } else { Some(scope) },
+                    repro_cmd,
+                    if depends_on.is_empty() {
+                        None
+                    } else {
+                        Some(depends_on)
+                    },
+                    acceptance,
+                    if doc_ref.is_empty() {
+                        None
+                    } else {
+                        Some(doc_ref)
+                    },
+                    Some(durable),
+                    allow_secret_like,
+                )?;
+                format_output(cli.format, &task, || {
+                    format!(
+                        "Task `{}` ({}) [{}]: {}\n",
+                        task.id, task.kind, task.status, task.title
+                    )
+                })
+            }
+            TaskSubcommand::Update {
+                id,
+                kind,
+                title,
+                status,
+                owner,
+                scope,
+                repro_cmd,
+                depends_on,
+                acceptance,
+                doc_ref,
+                durable,
+                allow_secret_like,
+            } => {
+                let task = engine.upsert_task(
+                    agent,
+                    harness,
+                    Some(id),
+                    kind,
+                    title,
+                    status,
+                    owner,
+                    if scope.is_empty() { None } else { Some(scope) },
+                    repro_cmd,
+                    if depends_on.is_empty() {
+                        None
+                    } else {
+                        Some(depends_on)
+                    },
+                    acceptance,
+                    if doc_ref.is_empty() {
+                        None
+                    } else {
+                        Some(doc_ref)
+                    },
+                    if durable { Some(true) } else { None },
+                    allow_secret_like,
+                )?;
+                format_output(cli.format, &task, || {
+                    format!(
+                        "Task `{}` ({}) [{}]: {}\n",
+                        task.id, task.kind, task.status, task.title
+                    )
+                })
+            }
+            TaskSubcommand::List { all } => {
+                let tasks = engine.store.list_tasks(all)?;
+                format_output(cli.format, &tasks, || {
+                    if tasks.is_empty() {
+                        return "No tasks.\n".to_string();
+                    }
+                    let mut out = String::new();
+                    for t in &tasks {
+                        let tag = if t.kind == "request" { "[REQ] " } else { "" };
+                        out.push_str(&format!(
+                            "- `{}` {tag}[{}] {} (owner: {})\n",
+                            t.id,
+                            t.status,
+                            t.title,
+                            t.owner.as_deref().unwrap_or("-")
+                        ));
+                    }
+                    out
+                })
+            }
+        },
+        Commands::Fact(args) => {
+            let evidence = if args.evidence_kind.is_some()
+                || args.evidence_cmd.is_some()
+                || args.commit.is_some()
+                || args.passed.is_some()
+            {
+                Some(FactEvidence {
+                    kind: args.evidence_kind.unwrap_or_else(|| {
+                        if args.evidence_cmd.is_some() {
+                            "test".to_string()
+                        } else if args.commit.is_some() {
+                            "commit".to_string()
+                        } else {
+                            "decision".to_string()
+                        }
+                    }),
+                    command: args.evidence_cmd,
+                    commit: args.commit,
+                    passed: args.passed,
+                })
+            } else {
+                None
+            };
+            let fact = engine.record_fact(
+                agent,
+                harness,
+                args.key,
+                args.statement,
+                args.scope,
+                evidence,
+                args.doc_refs,
+                args.pinned,
+                args.durable,
+                args.allow_secret_like,
+            )?;
+            format_output(cli.format, &fact, || {
+                format!(
+                    "Recorded{} fact `{}` (`{}`){}\n",
+                    if fact.pinned { " pinned" } else { "" },
+                    fact.key,
+                    fact.id,
+                    fact.supersedes_id
+                        .as_deref()
+                        .map(|s| format!(" superseding `{s}`"))
+                        .unwrap_or_default()
+                )
+            })
+        }
+        Commands::Msg(args) => {
+            let body = args.body.join(" ");
+            let msg = engine.send_message(
+                agent,
+                harness,
+                args.to,
+                args.kind,
+                body,
+                args.refs,
+                args.thread,
+                args.reply_to,
+                args.allow_secret_like,
+            )?;
+            format_output(cli.format, &msg, || {
+                format!(
+                    "Sent message #{} [{}] to `{}`{}\n",
+                    msg.seq,
+                    msg.kind,
+                    msg.to.join(", "),
+                    msg.thread_id
+                        .as_deref()
+                        .map(|t| format!(" (thread `{t}`)"))
+                        .unwrap_or_default()
+                )
+            })
+        }
+        Commands::Propose(args) => match args.sub {
+            ProposeSubcommand::Create {
+                key,
+                title,
+                body,
+                scope,
+                doc_refs,
+                max_rounds,
+                durable,
+                allow_secret_like,
+            } => {
+                let p = engine.create_proposal(
+                    agent,
+                    harness,
+                    key,
+                    title,
+                    body,
+                    scope,
+                    doc_refs,
+                    max_rounds,
+                    durable,
+                    allow_secret_like,
+                )?;
+                format_output(cli.format, &p, || {
+                    format!(
+                        "Proposal `{}` [{}] opened (thread `{}`): {}\n",
+                        p.id, p.status, p.thread_id, p.title
+                    )
+                })
+            }
+            ProposeSubcommand::Vote {
+                id,
+                stance,
+                note,
+                escalate,
+                ratify,
+                allow_secret_like,
+            } => {
+                let (p, fact) = engine.vote_proposal(
+                    agent,
+                    harness,
+                    id,
+                    stance,
+                    note,
+                    escalate,
+                    ratify,
+                    allow_secret_like,
+                )?;
+                let payload = serde_json::json!({ "proposal": p, "ratified_fact": fact });
+                format_output(cli.format, &payload, || {
+                    format!(
+                        "Proposal `{}` is now [{}] (round {}/{}){}\n",
+                        p.id,
+                        p.status,
+                        p.round,
+                        p.max_rounds,
+                        fact.as_ref()
+                            .map(|f| format!(" — ratified fact `{}`", f.key))
+                            .unwrap_or_default()
+                    )
+                })
+            }
+            ProposeSubcommand::List { all } => {
+                let list = engine.store.list_proposals(!all)?;
+                format_output(cli.format, &list, || {
+                    if list.is_empty() {
+                        return "No proposals.\n".to_string();
+                    }
+                    let mut out = String::new();
+                    for p in &list {
+                        out.push_str(&format!(
+                            "- `{}` [{} round {}/{}] **{}** (thread `{}`)\n",
+                            p.id, p.status, p.round, p.max_rounds, p.title, p.thread_id
+                        ));
+                    }
+                    out
+                })
+            }
+        },
+        Commands::Wait(args) => {
+            let res = engine.wait(
+                agent,
+                harness,
+                args.thread.as_deref(),
+                args.since_seq,
+                args.timeout,
+            )?;
+            format_output(cli.format, &res, || {
+                if res.woke_up {
+                    let mut out = format!(
+                        "Woke up at seq {} ({} message(s))\n",
+                        res.latest_seq,
+                        res.messages.len()
+                    );
+                    for m in &res.messages {
+                        out.push_str(&format!(
+                            "- [#{} {}] {}: {}\n",
+                            m.seq, m.kind, m.from, m.body
+                        ));
+                    }
+                    out
+                } else {
+                    format!(
+                        "Timed out at seq {} (no matching updates)\n",
+                        res.latest_seq
+                    )
+                }
+            })
+        }
+        Commands::Handoff(args) => match args.sub {
+            HandoffSubcommand::Create {
+                to,
+                task,
+                summary,
+                changed_files,
+                verified_cmds,
+                verified_exit,
+                commit,
+                remaining,
+                risk,
+                durable,
+                allow_secret_like,
+            } => {
+                let verified: Vec<VerifiedCommand> = verified_cmds
+                    .into_iter()
+                    .map(|cmd| VerifiedCommand {
+                        command: cmd,
+                        exit_code: verified_exit,
+                        commit: commit.clone(),
+                    })
+                    .collect();
+                let h = engine.create_handoff(
+                    agent,
+                    harness,
+                    to,
+                    task,
+                    summary,
+                    changed_files,
+                    verified,
+                    remaining,
+                    risk,
+                    durable,
+                    allow_secret_like,
+                )?;
+                format_output(cli.format, &h, || {
+                    format!(
+                        "Created handoff `{}` (durable: {}): {}\n",
+                        h.id, h.durable, h.summary
+                    )
+                })
+            }
+            HandoffSubcommand::Accept { id } => {
+                let h = engine.accept_handoff(agent, harness, &id)?;
+                format_output(cli.format, &h, || {
+                    format!(
+                        "Accepted handoff `{}` by `{}`\n",
+                        h.id,
+                        h.accepted_by.as_deref().unwrap_or("-")
+                    )
+                })
+            }
+            HandoffSubcommand::List { all } => {
+                let list = engine.store.list_handoffs(!all)?;
+                format_output(cli.format, &list, || {
+                    if list.is_empty() {
+                        return "No handoffs.\n".to_string();
+                    }
+                    let mut out = String::new();
+                    for h in &list {
+                        out.push_str(&format!(
+                            "- `{}` [{}] from `{}`: {}\n",
+                            h.id, h.status, h.from, h.summary
+                        ));
+                    }
+                    out
+                })
+            }
+        },
+        Commands::Promote(args) => {
+            let path = engine.promote(agent, harness, &args.id)?;
+            let payload = serde_json::json!({ "id": args.id, "path": path.to_string_lossy() });
+            format_output(cli.format, &payload, || {
+                format!("Promoted `{}` to {}\n", args.id, path.display())
+            })
+        }
+        Commands::Leave(args) => {
+            let (agent_id, released) = engine.leave(agent, harness, args.summary.as_deref())?;
+            let payload = serde_json::json!({
+                "agent_id": agent_id,
+                "released_claims": released,
+                "status": "left"
+            });
+            format_output(cli.format, &payload, || {
+                format!("Session `{agent_id}` left ({released} claim(s) released).\n")
+            })
+        }
+        Commands::Status => {
+            let report = engine.status()?;
+            format_output(cli.format, &report, || format_status_md(&report))
+        }
+        Commands::Doctor(_) => {
+            let report = engine.doctor();
+            format_output(cli.format, &report, || format_doctor_md(&report))
+        }
+        Commands::Setup(_) | Commands::Init(_) | Commands::Mcp => unreachable!(),
+    }
+}
+
+fn format_output<T: serde::Serialize, F: FnOnce() -> String>(
+    fmt: OutputFormat,
+    val: &T,
+    md_fn: F,
+) -> Result<String, AppError> {
+    match fmt {
+        OutputFormat::Json => serde_json::to_string_pretty(val)
+            .map(|s| format!("{s}\n"))
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e))),
+        OutputFormat::Md => Ok(md_fn()),
+    }
+}
+
+fn format_status_md(s: &StatusReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "## parley status\n- Project ID: `{}`\n- Store: `{}` ({})\n- Branch: `{}`\n- Latest seq: `{}`\n",
+        s.project_id,
+        s.store_dir,
+        s.journal_mode,
+        s.branch.as_deref().unwrap_or("-"),
+        s.latest_seq
+    ));
+    out.push_str(&format!("\n### Sessions ({})\n", s.sessions.len()));
+    for sess in &s.sessions {
+        out.push_str(&format!(
+            "- `{}` [{}] harness={} branch={}\n",
+            sess.agent_id,
+            sess.status,
+            sess.harness,
+            sess.branch.as_deref().unwrap_or("-")
+        ));
+    }
+    out.push_str(&format!("\n### Claims ({})\n", s.claims.len()));
+    for c in &s.claims {
+        out.push_str(&format!(
+            "- `{}` [{} {}] by `{}`: `{}`\n",
+            c.id,
+            c.status,
+            c.mode,
+            c.agent_id,
+            c.globs.join(", ")
+        ));
+    }
+    out.push_str(&format!("\n### Tasks ({})\n", s.tasks.len()));
+    for t in &s.tasks {
+        out.push_str(&format!(
+            "- `{}` ({}) [{}] {}\n",
+            t.id, t.kind, t.status, t.title
+        ));
+    }
+    out.push_str(&format!("\n### Proposals ({})\n", s.proposals.len()));
+    for p in &s.proposals {
+        out.push_str(&format!(
+            "- `{}` [{} round {}/{}] {}\n",
+            p.id, p.status, p.round, p.max_rounds, p.title
+        ));
+    }
+    out.push_str(&format!("\n### Active Facts ({})\n", s.facts.len()));
+    for f in &s.facts {
+        out.push_str(&format!(
+            "- {}`{}`: {}\n",
+            if f.pinned { "[PIN] " } else { "" },
+            f.key,
+            f.statement
+        ));
+    }
+    out.push_str(&format!("\n### Handoffs ({})\n", s.handoffs.len()));
+    for h in &s.handoffs {
+        out.push_str(&format!(
+            "- `{}` [{}] from `{}`: {}\n",
+            h.id, h.status, h.from, h.summary
+        ));
+    }
+    out
+}
+
+fn format_doctor_md(d: &DoctorReport) -> String {
+    format!(
+        "## parley doctor\n\
+         - Store OK: `{}`\n\
+         - Project ID: `{}`\n\
+         - Store Dir: `{}`\n\
+         - DB Path: `{}` ({})\n\
+         - Git Detected: `{}`\n\
+         - Repo Root: `{}`\n\
+         - Git Common Dir: `{}`\n\
+         - Branch: `{}`\n\
+         - Durable `.parley/`: `{}`\n\
+         - `.mcp.json`: `{}`\n\
+         - Managed `AGENTS.md`: `{}`\n\
+         - Claude Hooks: `{}`\n",
+        d.ok,
+        d.project_id,
+        d.store_dir,
+        d.db_path,
+        d.journal_mode,
+        d.git_detected,
+        d.repo_root.as_deref().unwrap_or("-"),
+        d.common_dir.as_deref().unwrap_or("-"),
+        d.branch.as_deref().unwrap_or("-"),
+        d.durable_dir_exists,
+        d.mcp_json_exists,
+        d.agents_md_managed,
+        d.claude_hooks_configured,
+    )
+}
+
+fn format_global_doctor_md(d: &GlobalDoctorReport) -> String {
+    let mut out = format!(
+        "## parley doctor --global\n\
+         - Home: `{}`\n\
+         - Binary (`{}`): `{}`\n\n### Harnesses\n",
+        d.home_dir,
+        d.bin_path,
+        if d.bin_installed {
+            "installed"
+        } else {
+            "missing"
+        }
+    );
+    for h in &d.harnesses {
+        out.push_str(&format!(
+            "- **{}** (detected: `{}`, mcp: `{}`, skill: `{}`): `{}`\n",
+            h.harness, h.detected, h.mcp_configured, h.skill_installed, h.config_path
+        ));
+    }
+    out
+}

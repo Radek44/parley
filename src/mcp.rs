@@ -1,0 +1,976 @@
+use crate::brief::format_brief_markdown;
+use crate::error::AppError;
+use crate::model::{FactEvidence, VerifiedCommand};
+use crate::Engine;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+/// Runs a synchronous newline-delimited JSON-RPC 2.0 stdio MCP server for `parley`.
+/// Dynamically opens the target project store per request based on `workspace` or MCP session root.
+pub fn run_mcp_server(
+    default_cwd: &Path,
+    store_override: Option<&Path>,
+    default_agent: Option<&str>,
+    default_harness: Option<&str>,
+) -> Result<(), AppError> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let reader = BufReader::new(stdin.lock());
+    let mut writer = BufWriter::new(stdout.lock());
+    let mut session_cwd = default_cwd.to_path_buf();
+
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                });
+                write_json_line(&mut writer, &err_resp)?;
+                continue;
+            }
+        };
+
+        let Some(id) = req.id else {
+            continue;
+        };
+
+        let response = match handle_request(
+            &mut session_cwd,
+            store_override,
+            default_agent,
+            default_harness,
+            &req.method,
+            req.params,
+        ) {
+            Ok(result) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result
+            }),
+            Err((code, msg)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg }
+            }),
+        };
+
+        write_json_line(&mut writer, &response)?;
+    }
+
+    Ok(())
+}
+
+fn write_json_line<W: Write>(writer: &mut W, val: &Value) -> Result<(), AppError> {
+    let serialized = serde_json::to_string(val)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("json serialize: {e}")))?;
+    writeln!(writer, "{serialized}")?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn decode_percent(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn uri_or_path_to_pathbuf(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        PathBuf::from(decode_percent(rest))
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn extract_init_root(params: &Value) -> Option<PathBuf> {
+    let candidates = [
+        params.get("rootUri").and_then(|v| v.as_str()),
+        params.get("rootPath").and_then(|v| v.as_str()),
+        params
+            .get("workspaceFolders")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|f| f.get("uri"))
+            .and_then(|v| v.as_str()),
+    ];
+    for c in candidates.into_iter().flatten() {
+        let p = uri_or_path_to_pathbuf(c);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn resolve_target_cwd(session_cwd: &Path, workspace: Option<&str>) -> Result<PathBuf, AppError> {
+    let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(session_cwd.to_path_buf());
+    };
+    let raw_path = uri_or_path_to_pathbuf(ws);
+    let candidate = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        session_cwd.join(raw_path)
+    };
+    if !candidate.exists() {
+        return Err(AppError::InvalidInput(format!(
+            "workspace path `{}` does not exist",
+            candidate.display()
+        )));
+    }
+    if candidate.is_file() {
+        Ok(candidate
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| session_cwd.to_path_buf()))
+    } else {
+        Ok(candidate)
+    }
+}
+
+fn handle_request(
+    session_cwd: &mut PathBuf,
+    store_override: Option<&Path>,
+    default_agent: Option<&str>,
+    default_harness: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<Value, (i32, String)> {
+    match method {
+        "initialize" => {
+            if let Some(root) = extract_init_root(&params) {
+                *session_cwd = root;
+            }
+            Ok(json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": {},
+                    "resources": {}
+                },
+                "serverInfo": {
+                    "name": "parley",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing tool `name`".to_string()))?;
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Ok(call_tool(
+                session_cwd,
+                store_override,
+                default_agent,
+                default_harness,
+                name,
+                args,
+            ))
+        }
+        "resources/list" => Ok(json!({ "resources": resource_definitions() })),
+        "resources/read" => {
+            let uri = params
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing resource `uri`".to_string()))?;
+            read_resource(
+                session_cwd,
+                store_override,
+                default_agent,
+                default_harness,
+                uri,
+            )
+        }
+        _ => Err((-32601, format!("method not found: {method}"))),
+    }
+}
+
+fn call_tool(
+    session_cwd: &Path,
+    store_override: Option<&Path>,
+    default_agent: Option<&str>,
+    default_harness: Option<&str>,
+    name: &str,
+    args: Value,
+) -> Value {
+    let agent_override = args
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .or(default_agent);
+    let harness_override = args
+        .get("harness")
+        .and_then(|v| v.as_str())
+        .or(default_harness);
+    let workspace_override = opt_str(&args, "workspace");
+
+    let res: Result<Value, AppError> = (|| {
+        let target_cwd = resolve_target_cwd(session_cwd, workspace_override.as_deref())?;
+        let engine = Engine::open(&target_cwd, store_override)?;
+
+        match name {
+            "parley_brief" => {
+                let model = opt_str(&args, "model");
+                let task_id = opt_str(&args, "task_id");
+                let summary = opt_str(&args, "summary");
+                let scope = str_array(&args, "scope");
+                let mode = opt_str(&args, "mode").unwrap_or_else(|| "full".to_string());
+                let since_seq = args.get("since_seq").and_then(|v| v.as_i64());
+                let max_tokens = args
+                    .get("max_tokens")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let ack = args.get("ack").and_then(|v| v.as_bool()).unwrap_or(true);
+                let brief = engine.brief(
+                    agent_override,
+                    harness_override,
+                    model,
+                    task_id,
+                    summary,
+                    scope,
+                    mode,
+                    since_seq,
+                    max_tokens,
+                    ack,
+                )?;
+                serde_json::to_value(&brief).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
+            }
+            "parley_claim" => {
+                let action = opt_str(&args, "action").unwrap_or_else(|| "acquire".to_string());
+                match action.as_str() {
+                    "acquire" => {
+                        let globs = str_array(&args, "globs");
+                        let mode = opt_str(&args, "mode").unwrap_or_else(|| "exclusive".to_string());
+                        let intent = opt_str(&args, "intent");
+                        let ttl = args.get("ttl_seconds").and_then(|v| v.as_i64());
+                        let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let r = engine.claim(
+                            agent_override,
+                            harness_override,
+                            globs,
+                            mode,
+                            intent,
+                            ttl,
+                            force,
+                            strict,
+                            false,
+                        )?;
+                        serde_json::to_value(&r).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
+                    }
+                    "release" => {
+                        let globs = str_array(&args, "globs");
+                        let ids = engine.release(
+                            agent_override,
+                            harness_override,
+                            if globs.is_empty() { None } else { Some(globs) },
+                            false,
+                        )?;
+                        Ok(json!({ "released_ids": ids }))
+                    }
+                    "release_all" => {
+                        let ids = engine.release(agent_override, harness_override, None, true)?;
+                        Ok(json!({ "released_ids": ids }))
+                    }
+                    other => Err(AppError::InvalidInput(format!(
+                        "invalid parley_claim action `{other}`; expected acquire|release|release_all"
+                    ))),
+                }
+            }
+            "parley_task" => {
+                let action = opt_str(&args, "action").unwrap_or_else(|| "upsert".to_string());
+                match action.as_str() {
+                    "upsert" => {
+                        let depends_on = opt_str_array(&args, "depends_on");
+                        let scope = opt_str_array(&args, "scope");
+                        let doc_refs = opt_str_array(&args, "doc_refs");
+                        let task = engine.upsert_task(
+                            agent_override,
+                            harness_override,
+                            opt_str(&args, "id"),
+                            opt_str(&args, "kind"),
+                            opt_str(&args, "title"),
+                            opt_str(&args, "status"),
+                            opt_str(&args, "owner"),
+                            scope,
+                            opt_str(&args, "repro_cmd"),
+                            depends_on,
+                            opt_str(&args, "acceptance"),
+                            doc_refs,
+                            args.get("durable").and_then(|v| v.as_bool()),
+                            false,
+                        )?;
+                        Ok(json!({ "task": task }))
+                    }
+                    "list" => {
+                        let include_done = args
+                            .get("include_done")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let tasks = engine.store.list_tasks(include_done)?;
+                        Ok(json!({ "tasks": tasks }))
+                    }
+                    other => Err(AppError::InvalidInput(format!(
+                        "invalid parley_task action `{other}`; expected upsert|list"
+                    ))),
+                }
+            }
+            "parley_fact" => {
+                let key = opt_str(&args, "key")
+                    .ok_or_else(|| AppError::InvalidInput("`key` is required".into()))?;
+                let statement = opt_str(&args, "statement")
+                    .ok_or_else(|| AppError::InvalidInput("`statement` is required".into()))?;
+                let scope = str_array(&args, "scope");
+                let doc_refs = str_array(&args, "doc_refs");
+                let evidence = args
+                    .get("evidence")
+                    .filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value::<FactEvidence>(v.clone()))
+                    .transpose()
+                    .map_err(|e| AppError::InvalidInput(format!("invalid evidence: {e}")))?;
+                let pinned = args
+                    .get("pinned")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let durable = args
+                    .get("durable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let fact = engine.record_fact(
+                    agent_override,
+                    harness_override,
+                    key,
+                    statement,
+                    scope,
+                    evidence,
+                    doc_refs,
+                    pinned,
+                    durable,
+                    false,
+                )?;
+                Ok(json!({
+                    "fact": fact,
+                    "superseded_id": fact.supersedes_id
+                }))
+            }
+            "parley_message" => {
+                let to = str_array(&args, "to");
+                let kind = opt_str(&args, "kind").unwrap_or_else(|| "info".to_string());
+                let body = opt_str(&args, "body")
+                    .ok_or_else(|| AppError::InvalidInput("`body` is required".into()))?;
+                let refs = str_array(&args, "refs");
+                let thread_id = opt_str(&args, "thread_id");
+                let reply_to = opt_str(&args, "reply_to");
+                let msg = engine.send_message(
+                    agent_override,
+                    harness_override,
+                    to,
+                    kind,
+                    body,
+                    refs,
+                    thread_id,
+                    reply_to,
+                    false,
+                )?;
+                Ok(json!({
+                    "seq": msg.seq,
+                    "id": msg.id,
+                    "thread_id": msg.thread_id,
+                    "created_at": msg.created_at
+                }))
+            }
+            "parley_propose" => {
+                let action = opt_str(&args, "action").unwrap_or_else(|| "create".to_string());
+                match action.as_str() {
+                    "create" => {
+                        let title = opt_str(&args, "title")
+                            .ok_or_else(|| AppError::InvalidInput("`title` is required".into()))?;
+                        let body = opt_str(&args, "body")
+                            .ok_or_else(|| AppError::InvalidInput("`body` is required".into()))?;
+                        let max_rounds = args
+                            .get("max_rounds")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as u32);
+                        let durable = args
+                            .get("durable")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let p = engine.create_proposal(
+                            agent_override,
+                            harness_override,
+                            opt_str(&args, "key"),
+                            title,
+                            body,
+                            str_array(&args, "scope"),
+                            str_array(&args, "doc_refs"),
+                            max_rounds,
+                            durable,
+                            false,
+                        )?;
+                        Ok(json!({ "proposal": p }))
+                    }
+                    "vote" => {
+                        let proposal_id = opt_str(&args, "proposal_id").ok_or_else(|| {
+                            AppError::InvalidInput("`proposal_id` is required".into())
+                        })?;
+                        let stance = opt_str(&args, "stance")
+                            .ok_or_else(|| AppError::InvalidInput("`stance` is required".into()))?;
+                        let escalate = args
+                            .get("escalate")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let ratify = args
+                            .get("ratify")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let (p, fact) = engine.vote_proposal(
+                            agent_override,
+                            harness_override,
+                            proposal_id,
+                            stance,
+                            opt_str(&args, "note"),
+                            escalate,
+                            ratify,
+                            false,
+                        )?;
+                        Ok(json!({ "proposal": p, "ratified_fact": fact }))
+                    }
+                    "list" => {
+                        let include_closed = args
+                            .get("include_closed")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let proposals = engine.store.list_proposals(!include_closed)?;
+                        Ok(json!({ "proposals": proposals }))
+                    }
+                    other => Err(AppError::InvalidInput(format!(
+                        "invalid parley_propose action `{other}`; expected create|vote|list"
+                    ))),
+                }
+            }
+            "parley_wait" => {
+                let thread_id = opt_str(&args, "thread_id");
+                let since_seq = args.get("since_seq").and_then(|v| v.as_i64());
+                let timeout = args
+                    .get("timeout_seconds")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30)
+                    .min(120);
+                let res = engine.wait(
+                    agent_override,
+                    harness_override,
+                    thread_id.as_deref(),
+                    since_seq,
+                    timeout,
+                )?;
+                serde_json::to_value(&res).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
+            }
+            "parley_handoff" => {
+                let action = opt_str(&args, "action").unwrap_or_else(|| "create".to_string());
+                match action.as_str() {
+                    "create" => {
+                        let summary = opt_str(&args, "summary").ok_or_else(|| {
+                            AppError::InvalidInput("`summary` is required".into())
+                        })?;
+                        let verified = args
+                            .get("verified")
+                            .and_then(|v| {
+                                serde_json::from_value::<Vec<VerifiedCommand>>(v.clone()).ok()
+                            })
+                            .unwrap_or_default();
+                        let h = engine.create_handoff(
+                            agent_override,
+                            harness_override,
+                            opt_str(&args, "to"),
+                            opt_str(&args, "task_id"),
+                            summary,
+                            str_array(&args, "changed_files"),
+                            verified,
+                            str_array(&args, "remaining"),
+                            str_array(&args, "risks"),
+                            args.get("durable")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            false,
+                        )?;
+                        Ok(json!({ "handoff": h }))
+                    }
+                    "accept" => {
+                        let handoff_id = opt_str(&args, "handoff_id").ok_or_else(|| {
+                            AppError::InvalidInput("`handoff_id` is required".into())
+                        })?;
+                        let h =
+                            engine.accept_handoff(agent_override, harness_override, &handoff_id)?;
+                        Ok(json!({ "handoff": h }))
+                    }
+                    other => Err(AppError::InvalidInput(format!(
+                        "invalid parley_handoff action `{other}`; expected create|accept"
+                    ))),
+                }
+            }
+            "parley_leave" => {
+                let summary = opt_str(&args, "summary");
+                let (agent_id, released) =
+                    engine.leave(agent_override, harness_override, summary.as_deref())?;
+                Ok(json!({
+                    "agent_id": agent_id,
+                    "released_claims": released,
+                    "status": "left"
+                }))
+            }
+            other => Err(AppError::InvalidInput(format!("unknown tool `{other}`"))),
+        }
+    })();
+
+    match res {
+        Ok(val) => {
+            let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "structuredContent": val,
+                "isError": false
+            })
+        }
+        Err(err) => {
+            let err_payload = match &err {
+                AppError::StrictConflict { message, conflicts } => json!({
+                    "error": message,
+                    "exit_code": err.exit_code(),
+                    "conflicts": conflicts
+                }),
+                _ => json!({
+                    "error": err.to_string(),
+                    "exit_code": err.exit_code()
+                }),
+            };
+            let text =
+                serde_json::to_string_pretty(&err_payload).unwrap_or_else(|_| err.to_string());
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "structuredContent": err_payload,
+                "isError": true
+            })
+        }
+    }
+}
+
+fn parse_resource_uri(uri: &str) -> (&str, Option<String>) {
+    let Some((base, query)) = uri.split_once('?') else {
+        return (uri, None);
+    };
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "workspace" && !v.is_empty() {
+                let plus_fixed = v.replace('+', " ");
+                return (base, Some(decode_percent(&plus_fixed)));
+            }
+        }
+    }
+    (base, None)
+}
+
+fn read_resource(
+    session_cwd: &Path,
+    store_override: Option<&Path>,
+    default_agent: Option<&str>,
+    default_harness: Option<&str>,
+    uri: &str,
+) -> Result<Value, (i32, String)> {
+    let (base_uri, ws) = parse_resource_uri(uri);
+    let target_cwd =
+        resolve_target_cwd(session_cwd, ws.as_deref()).map_err(|e| (-32602, e.to_string()))?;
+    let engine = Engine::open(&target_cwd, store_override).map_err(|e| (-32000, e.to_string()))?;
+
+    match base_uri {
+        "parley://brief" => {
+            let brief = engine
+                .brief(
+                    default_agent,
+                    default_harness,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    "full".to_string(),
+                    None,
+                    None,
+                    false,
+                )
+                .map_err(|e| (-32000, e.to_string()))?;
+            let md = format_brief_markdown(&brief);
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "text/markdown",
+                    "text": md
+                }]
+            }))
+        }
+        "parley://peers" => {
+            let sessions = engine
+                .store
+                .list_sessions(false)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let claims = engine
+                .store
+                .list_claims(false)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let text = serde_json::to_string_pretty(&json!({
+                "project_id": engine.project_id,
+                "sessions": sessions,
+                "claims": claims
+            }))
+            .unwrap_or_default();
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": text
+                }]
+            }))
+        }
+        "parley://messages/unread" => {
+            let agent_id = engine
+                .resolve_agent(default_agent, default_harness)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let cursor = engine
+                .store
+                .get_cursor(&agent_id)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let msgs = engine
+                .store
+                .list_messages_since(cursor)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let text = serde_json::to_string_pretty(&msgs).unwrap_or_default();
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": text
+                }]
+            }))
+        }
+        "parley://proposals/open" => {
+            let props = engine
+                .store
+                .list_proposals(true)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let text = serde_json::to_string_pretty(&props).unwrap_or_default();
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": text
+                }]
+            }))
+        }
+        _ => Err((-32002, format!("unknown resource URI: {uri}"))),
+    }
+}
+
+fn opt_str(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn str_array(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn opt_str_array(v: &Value, key: &str) -> Option<Vec<String>> {
+    v.get(key).and_then(|x| x.as_array()).map(|arr| {
+        arr.iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect()
+    })
+}
+
+fn resource_definitions() -> Value {
+    json!([
+        {
+            "uri": "parley://brief",
+            "name": "Workspace Brief",
+            "description": "Current markdown projection of the bounded parley brief (supports optional ?workspace=<path>)",
+            "mimeType": "text/markdown"
+        },
+        {
+            "uri": "parley://peers",
+            "name": "Active Peers & Claims",
+            "description": "JSON list of active and stale agent sessions and their claims",
+            "mimeType": "application/json"
+        },
+        {
+            "uri": "parley://messages/unread",
+            "name": "Unread Messages",
+            "description": "Unread messages after the current agent's read cursor",
+            "mimeType": "application/json"
+        },
+        {
+            "uri": "parley://proposals/open",
+            "name": "Open & Needs-Human Proposals",
+            "description": "Active consensus proposals and deadlocked items awaiting human decision",
+            "mimeType": "application/json"
+        }
+    ])
+}
+
+fn tool_definitions() -> Value {
+    let ws_prop = json!({
+        "type": "string",
+        "description": "Optional path to the target project or git worktree (defaults to MCP session root or cwd)."
+    });
+    json!([
+        {
+            "name": "parley_brief",
+            "description": "Join or renew an agent session and retrieve a token-budgeted situational brief (pinned invariants, conflicts, proposals, peers, messages, facts, relevant reference doc pointers, and git reality warnings).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": ws_prop,
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "model": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "scope": { "type": "array", "items": { "type": "string" } },
+                    "mode": { "type": "string", "enum": ["full", "delta"] },
+                    "since_seq": { "type": "integer" },
+                    "max_tokens": { "type": "integer" },
+                    "ack": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "parley_claim",
+            "description": "Acquire, renew, or release claims over repo globs, named lanes (`lane:<slug>`), or virtual resources (`resource:<slug>`).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "workspace": ws_prop,
+                    "action": { "type": "string", "enum": ["acquire", "release", "release_all"] },
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "globs": { "type": "array", "items": { "type": "string" } },
+                    "mode": { "type": "string", "enum": ["exclusive", "shared"] },
+                    "intent": { "type": "string" },
+                    "ttl_seconds": { "type": "integer" },
+                    "force": { "type": "boolean" },
+                    "strict": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "parley_task",
+            "description": "Create, update, or list shared tasks and cross-lane change requests.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "workspace": ws_prop,
+                    "action": { "type": "string", "enum": ["upsert", "list"] },
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["task", "request"] },
+                    "title": { "type": "string" },
+                    "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "review", "done", "cancelled"] },
+                    "owner": { "type": "string" },
+                    "scope": { "type": "array", "items": { "type": "string" } },
+                    "repro_cmd": { "type": "string" },
+                    "depends_on": { "type": "array", "items": { "type": "string" } },
+                    "acceptance": { "type": "string" },
+                    "doc_refs": { "type": "array", "items": { "type": "string" } },
+                    "durable": { "type": "boolean" },
+                    "include_done": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "parley_fact",
+            "description": "Record a keyed fact, architectural decision, or pinned Tier-1 invariant (`pinned: true`), automatically superseding prior facts with the same key.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["key", "statement"],
+                "properties": {
+                    "workspace": ws_prop,
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "key": { "type": "string" },
+                    "statement": { "type": "string" },
+                    "scope": { "type": "array", "items": { "type": "string" } },
+                    "doc_refs": { "type": "array", "items": { "type": "string" } },
+                    "pinned": { "type": "boolean" },
+                    "evidence": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string" },
+                            "command": { "type": "string" },
+                            "commit": { "type": "string" },
+                            "passed": { "type": "boolean" }
+                        }
+                    },
+                    "durable": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "parley_message",
+            "description": "Send a targeted or threaded asynchronous message to @agent, #topic, or #all.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["to", "body"],
+                "properties": {
+                    "workspace": ws_prop,
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "to": { "type": "array", "items": { "type": "string" } },
+                    "kind": { "type": "string", "enum": ["info", "question", "warning", "request", "blocker"] },
+                    "body": { "type": "string" },
+                    "refs": { "type": "array", "items": { "type": "string" } },
+                    "thread_id": { "type": "string" },
+                    "reply_to": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "parley_propose",
+            "description": "Create or vote on a structured consensus proposal; auto-escalates to `needs_human` at `max_rounds` or ratifies into a keyed Fact.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "workspace": ws_prop,
+                    "action": { "type": "string", "enum": ["create", "vote", "list"] },
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "proposal_id": { "type": "string" },
+                    "key": { "type": "string" },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "scope": { "type": "array", "items": { "type": "string" } },
+                    "doc_refs": { "type": "array", "items": { "type": "string" } },
+                    "max_rounds": { "type": "integer" },
+                    "stance": { "type": "string", "enum": ["agree", "counter", "object"] },
+                    "note": { "type": "string" },
+                    "escalate": { "type": "boolean" },
+                    "ratify": { "type": "boolean" },
+                    "durable": { "type": "boolean" },
+                    "include_closed": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "parley_wait",
+            "description": "Block up to timeout_seconds waiting for a peer reply in a thread or new incoming message/proposal update.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": ws_prop,
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "since_seq": { "type": "integer" },
+                    "timeout_seconds": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "parley_handoff",
+            "description": "Create a structured handoff baton for another agent/session or accept an existing pending handoff.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "workspace": ws_prop,
+                    "action": { "type": "string", "enum": ["create", "accept"] },
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "handoff_id": { "type": "string" },
+                    "to": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "changed_files": { "type": "array", "items": { "type": "string" } },
+                    "verified": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "command": { "type": "string" },
+                                "exit_code": { "type": "integer" },
+                                "commit": { "type": "string" }
+                            }
+                        }
+                    },
+                    "remaining": { "type": "array", "items": { "type": "string" } },
+                    "risks": { "type": "array", "items": { "type": "string" } },
+                    "durable": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "parley_leave",
+            "description": "End the current agent session cleanly and release all active claims.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": ws_prop,
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "summary": { "type": "string" }
+                }
+            }
+        }
+    ])
+}

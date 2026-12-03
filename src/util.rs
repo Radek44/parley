@@ -1,0 +1,320 @@
+use crate::error::AppError;
+use chrono::{DateTime, SecondsFormat, Utc};
+use globset::Glob;
+use std::path::{Component, Path, PathBuf};
+use ulid::Ulid;
+
+/// Generates a new Crockford Base32 ULID string.
+pub fn new_ulid() -> String {
+    Ulid::new().to_string()
+}
+
+/// Returns current UTC time.
+pub fn now_utc() -> DateTime<Utc> {
+    Utc::now()
+}
+
+/// Formats a UTC timestamp as RFC3339 with `Z` suffix (`2026-12-01T22:15:00Z`).
+pub fn fmt_ts(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Parses an RFC3339 timestamp string into UTC.
+pub fn parse_ts(s: &str) -> Result<DateTime<Utc>, AppError> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| AppError::InvalidInput(format!("invalid timestamp `{s}`: {e}")))
+}
+
+/// Estimates token count using a deterministic ~4-chars-per-token heuristic.
+pub fn estimate_tokens(text: &str) -> usize {
+    text.len().div_ceil(4)
+}
+
+/// Atomically writes `bytes` to `path` via a sibling temporary file + rename.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp_name = format!(".{file_name}.{}.tmp", new_ulid());
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Returns true when `target` is a virtual claim (`resource:<slug>` or `lane:<slug>`).
+pub fn is_virtual_target(target: &str) -> bool {
+    target.starts_with("resource:") || target.starts_with("lane:")
+}
+
+/// Normalizes a claim target (`resource:<slug>`, `lane:<slug>`, or a repo-relative POSIX path/glob).
+pub fn normalize_claim_target(input: &str, repo_root: Option<&Path>) -> Result<String, AppError> {
+    let trimmed = input.trim();
+    if let Some((prefix, rest)) = trimmed
+        .strip_prefix("resource:")
+        .map(|r| ("resource", r))
+        .or_else(|| trimmed.strip_prefix("lane:").map(|r| ("lane", r)))
+    {
+        let slug = rest.trim().to_ascii_lowercase();
+        if slug.is_empty()
+            || !slug.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.')
+            })
+        {
+            return Err(AppError::InvalidInput(format!(
+                "invalid {prefix} target `{trimmed}`; slug must match [a-z0-9._-]+"
+            )));
+        }
+        return Ok(format!("{prefix}:{slug}"));
+    }
+    normalize_repo_path(trimmed, repo_root)
+}
+
+/// Normalizes a repo-relative POSIX path or glob pattern and rejects traversal outside the repo.
+pub fn normalize_repo_path(input: &str, repo_root: Option<&Path>) -> Result<String, AppError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "empty path/glob is not allowed".into(),
+        ));
+    }
+    let slash_norm = trimmed.replace('\\', "/");
+
+    let candidate = if Path::new(&slash_norm).is_absolute() {
+        if let Some(root) = repo_root {
+            let abs = PathBuf::from(&slash_norm);
+            let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            let rel = abs
+                .strip_prefix(root)
+                .or_else(|_| abs.strip_prefix(&canonical_root))
+                .map_err(|_| {
+                    AppError::InvalidInput(format!(
+                        "path `{trimmed}` is outside repository root `{}`",
+                        root.display()
+                    ))
+                })?;
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            return Err(AppError::InvalidInput(format!(
+                "absolute path `{trimmed}` is not allowed without a repository root"
+            )));
+        }
+    } else {
+        slash_norm
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(&candidate).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(os) => {
+                let s = os.to_string_lossy();
+                if !s.is_empty() {
+                    parts.push(s.into_owned());
+                }
+            }
+            Component::ParentDir => {
+                return Err(AppError::InvalidInput(format!(
+                    "path traversal `..` is not allowed in `{trimmed}`"
+                )));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(AppError::InvalidInput(format!(
+                    "invalid path root in `{trimmed}`"
+                )));
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        return Ok("**".to_string());
+    }
+    Ok(parts.join("/"))
+}
+
+fn has_glob_meta(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[') || s.contains('{')
+}
+
+/// Extracts static leading path segments before the first glob metacharacter.
+fn static_prefix_segments(pattern: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for seg in pattern.split('/') {
+        if seg.is_empty() || has_glob_meta(seg) {
+            break;
+        }
+        out.push(seg);
+    }
+    out
+}
+
+/// Checks if a normalized file path matches any of the given normalized globs/paths.
+pub fn path_matches_any_glob(path: &str, globs: &[String]) -> bool {
+    let norm_path = path.trim_start_matches("./").trim_end_matches('/');
+    for g in globs {
+        if is_virtual_target(g) {
+            continue;
+        }
+        let g = g.trim_end_matches('/');
+        if g == norm_path || g == "**" {
+            return true;
+        }
+        if !has_glob_meta(g) && norm_path.starts_with(&format!("{g}/")) {
+            return true;
+        }
+        if let Ok(compiled) = Glob::new(g) {
+            if compiled.compile_matcher().is_match(norm_path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Determines whether two normalized claim targets (paths, globs, `resource:*`, or `lane:*`) overlap.
+pub fn globs_overlap(a: &str, b: &str) -> bool {
+    if is_virtual_target(a) || is_virtual_target(b) {
+        return a == b;
+    }
+
+    let a = a.trim_end_matches('/');
+    let b = b.trim_end_matches('/');
+    if a == b || a == "**" || b == "**" {
+        return true;
+    }
+
+    let a_meta = has_glob_meta(a);
+    let b_meta = has_glob_meta(b);
+
+    if !a_meta && !b_meta {
+        return a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"));
+    }
+
+    if let Ok(ga) = Glob::new(a) {
+        let ma = ga.compile_matcher();
+        if ma.is_match(b) {
+            return true;
+        }
+        if !b_meta && ma.is_match(format!("{b}/__probe__")) {
+            return true;
+        }
+    }
+    if let Ok(gb) = Glob::new(b) {
+        let mb = gb.compile_matcher();
+        if mb.is_match(a) {
+            return true;
+        }
+        if !a_meta && mb.is_match(format!("{a}/__probe__")) {
+            return true;
+        }
+    }
+
+    let pa = static_prefix_segments(a);
+    let pb = static_prefix_segments(b);
+    let min_len = pa.len().min(pb.len());
+    if pa[..min_len] != pb[..min_len] {
+        return false;
+    }
+
+    let ext_a = literal_extension(a);
+    let ext_b = literal_extension(b);
+    if let (Some(ea), Some(eb)) = (ext_a, ext_b) {
+        if ea != eb {
+            return false;
+        }
+    }
+
+    if !a.contains("**") && !b.contains("**") {
+        let sa: Vec<&str> = a.split('/').collect();
+        let sb: Vec<&str> = b.split('/').collect();
+        if sa.len() != sb.len() {
+            return false;
+        }
+        for (xa, xb) in sa.iter().zip(sb.iter()) {
+            if !has_glob_meta(xa) && !has_glob_meta(xb) && xa != xb {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn literal_extension(pattern: &str) -> Option<&str> {
+    let last = pattern.rsplit('/').next()?;
+    let dot_idx = last.rfind('.')?;
+    let ext = &last[dot_idx + 1..];
+    if ext.is_empty() || has_glob_meta(ext) {
+        None
+    } else {
+        Some(ext)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_normalize_repo_path() {
+        let root = Path::new("/tmp/repo");
+        assert_eq!(
+            normalize_repo_path("./src\\auth\\jwt.ts", Some(root)).unwrap(),
+            "src/auth/jwt.ts"
+        );
+        assert_eq!(
+            normalize_repo_path("/tmp/repo/src/main.rs", Some(root)).unwrap(),
+            "src/main.rs"
+        );
+        assert!(normalize_repo_path("../secret.txt", Some(root)).is_err());
+        assert!(normalize_repo_path("/etc/passwd", Some(root)).is_err());
+    }
+
+    #[test]
+    fn test_virtual_claim_targets() {
+        assert_eq!(
+            normalize_claim_target("resource:Full-Gate", None).unwrap(),
+            "resource:full-gate"
+        );
+        assert_eq!(
+            normalize_claim_target("lane:quest_data", None).unwrap(),
+            "lane:quest_data"
+        );
+        assert!(normalize_claim_target("resource:", None).is_err());
+        assert!(normalize_claim_target("resource:bad/slash", None).is_err());
+
+        assert!(globs_overlap("resource:full-gate", "resource:full-gate"));
+        assert!(!globs_overlap("resource:full-gate", "resource:godot-gpu"));
+        assert!(!globs_overlap("resource:full-gate", "**"));
+        assert!(!globs_overlap("lane:quest-data", "src/**"));
+    }
+
+    #[test]
+    fn test_globs_overlap_cases() {
+        assert!(globs_overlap("src/auth/**", "src/auth/jwt.ts"));
+        assert!(globs_overlap("src/**/*.ts", "src/auth/jwt.ts"));
+        assert!(globs_overlap("src/auth", "src/auth/jwt.ts"));
+        assert!(!globs_overlap("src/auth", "src/auth2/jwt.ts"));
+        assert!(!globs_overlap("src/auth/**", "src/billing/**"));
+        assert!(!globs_overlap("src/**/*.rs", "src/**/*.md"));
+        assert!(globs_overlap("src/**/*.rs", "src/auth/**"));
+    }
+
+    #[test]
+    fn test_path_matches_any_glob() {
+        let globs = vec![
+            "src/auth/**".to_string(),
+            "Cargo.toml".to_string(),
+            "resource:full-gate".to_string(),
+        ];
+        assert!(path_matches_any_glob("src/auth/refresh.rs", &globs));
+        assert!(path_matches_any_glob("Cargo.toml", &globs));
+        assert!(!path_matches_any_glob("src/billing/tax.rs", &globs));
+    }
+}

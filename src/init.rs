@@ -1,0 +1,549 @@
+use crate::config::Config;
+use crate::error::AppError;
+use crate::git::GitContext;
+use crate::store::{derive_project_id, resolve_store_dir, Store};
+use crate::util::atomic_write;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+
+const MARKER_START: &str = "<!-- parley:start -->";
+const MARKER_END: &str = "<!-- parley:end -->";
+const HOOK_MARKER: &str = "# parley:managed";
+
+const MANAGED_SNIPPET: &str = r#"<!-- parley:start -->
+## Multi-Agent Coordination (`parley`)
+- Before exploring the repo or editing files, call `parley_brief` (or run `parley brief --format md`).
+- Before editing files or running exclusive gates, acquire a claim via `parley_claim` (supports paths, `lane:<slug>`, and `resource:<slug>`).
+- Record critical safety rules with `parley_fact` (`pinned: true`), cross-lane asks with `parley_task` (`kind: "request"`), and contested decisions with `parley_propose`.
+- Before ending or handing off work, emit `parley_handoff` and call `parley_leave`.
+<!-- parley:end -->"#;
+
+const SKILL_MD: &str = r#"---
+name: parley
+description: Coordinate work across independent agents (Claude Code, Codex, Antigravity) using shared claims, pinned invariants, proposals, threaded messages, and handoffs.
+---
+
+# `parley` Coordination Workflow
+
+1. **Session Start / Post-Compaction**: Call `parley_brief` (or run `parley brief --format md`) before scanning files or making edits.
+2. **Before Editing or Exclusive Runs**: Acquire a claim with `parley_claim` (supports repo globs, `lane:<slug>`, and `resource:<slug>`). Respect active exclusive conflicts unless explicitly coordinating with the owner.
+3. **Share Truths, Requests & Consensus**:
+   - Record verified facts or live safety invariants (`pinned: true`) via `parley_fact`.
+   - File cross-lane change requests via `parley_task` (`kind: "request"`, `scope`, `repro_cmd`).
+   - Use `parley_message` (`thread_id`) + `parley_wait`, or `parley_propose` (auto-escalates to `needs_human` at `max_rounds`) when peers disagree.
+4. **Wrap-Up / Handoff**: Emit a structured handoff (`parley_handoff`, using `durable: true` for cross-branch/cloud pickup) and finish with `parley_leave`.
+"#;
+
+const PRE_COMMIT_SCRIPT: &str = r#"#!/usr/bin/env sh
+# parley:managed
+# Advisory/strict claim check against staged files.
+if ! command -v parley >/dev/null 2>&1; then
+  exit 0
+fi
+STAGED=$(git diff --cached --name-only)
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+if [ "${PARLEY_FORCE:-0}" = "1" ]; then
+  exit 0
+fi
+# shellcheck disable=SC2086
+parley claim --check-only $STAGED
+"#;
+
+#[derive(Debug, Clone)]
+pub struct InitOptions {
+    pub dry_run: bool,
+    pub durable: bool,
+    pub hooks: bool,
+    pub skill: bool,
+    pub uninstall: bool,
+    pub purge: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitReport {
+    pub dry_run: bool,
+    pub uninstall: bool,
+    pub store_dir: String,
+    pub actions: Vec<String>,
+}
+
+pub fn run_init(
+    cwd: &Path,
+    git: Option<&GitContext>,
+    store_override: Option<&Path>,
+    opts: &InitOptions,
+) -> Result<InitReport, AppError> {
+    let root = git.map(|g| g.worktree_root.as_path()).unwrap_or(cwd);
+    let cfg = Config::load(git.map(|g| g.repo_root.as_path()))?;
+    let project_id = derive_project_id(&cfg, git, root);
+    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, &project_id, None);
+    let mut actions = Vec::new();
+
+    if opts.uninstall {
+        uninstall_managed(root, git, &store_dir, opts, &mut actions)?;
+        return Ok(InitReport {
+            dry_run: opts.dry_run,
+            uninstall: true,
+            store_dir: store_dir.to_string_lossy().into_owned(),
+            actions,
+        });
+    }
+
+    if !opts.dry_run {
+        let store = Store::open(&store_dir, cfg)?;
+        let _ = store.set_meta("project_id", &project_id);
+    }
+    actions.push(format!("initialize live store at {}", store_dir.display()));
+
+    let agents_md = root.join("AGENTS.md");
+    upsert_marker_file(&agents_md, MANAGED_SNIPPET, opts.dry_run, &mut actions)?;
+
+    let claude_md = root.join("CLAUDE.md");
+    if claude_md.is_file() || opts.hooks {
+        upsert_marker_file(&claude_md, MANAGED_SNIPPET, opts.dry_run, &mut actions)?;
+    }
+
+    let mcp_json = root.join(".mcp.json");
+    upsert_mcp_json(&mcp_json, opts.dry_run, &mut actions)?;
+
+    if opts.durable {
+        let sync_dir = root.join(".parley");
+        for sub in ["decisions", "tasks", "handoffs", "proposals"] {
+            let p = sync_dir.join(sub);
+            if !p.exists() {
+                if !opts.dry_run {
+                    std::fs::create_dir_all(&p)?;
+                }
+                actions.push(format!("create durable directory {}", p.display()));
+            }
+        }
+        let cfg_path = sync_dir.join("config.toml");
+        if !cfg_path.exists() {
+            let default_toml = Config::default().to_toml_pretty()?;
+            if !opts.dry_run {
+                atomic_write(&cfg_path, default_toml.as_bytes())?;
+            }
+            actions.push(format!("write default config {}", cfg_path.display()));
+        }
+        ensure_gitignore_line(root, ".parley/local/", opts.dry_run, &mut actions)?;
+    }
+
+    if opts.skill {
+        let skill_path = root
+            .join(".agents")
+            .join("skills")
+            .join("parley")
+            .join("SKILL.md");
+        if !opts.dry_run {
+            atomic_write(&skill_path, SKILL_MD.as_bytes())?;
+        }
+        actions.push(format!("write portable skill {}", skill_path.display()));
+    }
+
+    if opts.hooks {
+        let claude_settings = root.join(".claude").join("settings.json");
+        upsert_claude_hooks(&claude_settings, opts.dry_run, &mut actions)?;
+
+        if let Some(g) = git {
+            let hook_path = g.common_dir.join("hooks").join("pre-commit");
+            install_git_hook(&hook_path, opts.dry_run, &mut actions)?;
+        }
+    }
+
+    Ok(InitReport {
+        dry_run: opts.dry_run,
+        uninstall: false,
+        store_dir: store_dir.to_string_lossy().into_owned(),
+        actions,
+    })
+}
+
+fn uninstall_managed(
+    root: &Path,
+    git: Option<&GitContext>,
+    store_dir: &Path,
+    opts: &InitOptions,
+    actions: &mut Vec<String>,
+) -> Result<(), AppError> {
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = root.join(name);
+        if path.is_file() {
+            remove_marker_block(&path, opts.dry_run, actions)?;
+        }
+    }
+
+    let mcp_json = root.join(".mcp.json");
+    if mcp_json.is_file() {
+        remove_mcp_entry(&mcp_json, opts.dry_run, actions)?;
+    }
+
+    let claude_settings = root.join(".claude").join("settings.json");
+    if claude_settings.is_file() {
+        remove_claude_hooks(&claude_settings, opts.dry_run, actions)?;
+    }
+
+    let skill_path = root
+        .join(".agents")
+        .join("skills")
+        .join("parley")
+        .join("SKILL.md");
+    if skill_path.is_file() {
+        if !opts.dry_run {
+            let _ = std::fs::remove_file(&skill_path);
+        }
+        actions.push(format!("remove skill {}", skill_path.display()));
+    }
+
+    if let Some(g) = git {
+        let hook_path = g.common_dir.join("hooks").join("pre-commit");
+        if hook_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&hook_path) {
+                if raw.contains(HOOK_MARKER) {
+                    if !opts.dry_run {
+                        let _ = std::fs::remove_file(&hook_path);
+                    }
+                    actions.push(format!("remove managed git hook {}", hook_path.display()));
+                }
+            }
+        }
+    }
+
+    if opts.purge {
+        let durable = root.join(".parley");
+        if durable.exists() {
+            if !opts.dry_run {
+                let _ = std::fs::remove_dir_all(&durable);
+            }
+            actions.push(format!("purge durable directory {}", durable.display()));
+        }
+        if store_dir.exists() {
+            if !opts.dry_run {
+                let _ = std::fs::remove_dir_all(store_dir);
+            }
+            actions.push(format!("purge live store {}", store_dir.display()));
+        }
+    }
+
+    Ok(())
+}
+
+fn upsert_marker_file(
+    path: &Path,
+    snippet: &str,
+    dry_run: bool,
+    actions: &mut Vec<String>,
+) -> Result<(), AppError> {
+    let existing = if path.is_file() {
+        std::fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+
+    let updated = if let (Some(start), Some(end)) =
+        (existing.find(MARKER_START), existing.find(MARKER_END))
+    {
+        if start <= end {
+            let end_idx = end + MARKER_END.len();
+            format!("{}{}{}", &existing[..start], snippet, &existing[end_idx..])
+        } else {
+            format!("{existing}\n{snippet}\n")
+        }
+    } else if existing.trim().is_empty() {
+        format!("{snippet}\n")
+    } else {
+        let sep = if existing.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        format!("{existing}{sep}{snippet}\n")
+    };
+
+    if updated != existing {
+        if !dry_run {
+            atomic_write(path, updated.as_bytes())?;
+        }
+        actions.push(format!("update managed block in {}", path.display()));
+    }
+    Ok(())
+}
+
+fn remove_marker_block(
+    path: &Path,
+    dry_run: bool,
+    actions: &mut Vec<String>,
+) -> Result<(), AppError> {
+    let existing = std::fs::read_to_string(path)?;
+    if let (Some(start), Some(end)) = (existing.find(MARKER_START), existing.find(MARKER_END)) {
+        if start <= end {
+            let end_idx = end + MARKER_END.len();
+            let before = existing[..start].trim_end_matches('\n');
+            let after = existing[end_idx..].trim_start_matches('\n');
+            let updated = match (before.is_empty(), after.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => format!("{after}\n"),
+                (false, true) => format!("{before}\n"),
+                (false, false) => format!("{before}\n\n{after}\n"),
+            };
+            if !dry_run {
+                atomic_write(path, updated.as_bytes())?;
+            }
+            actions.push(format!("remove managed block from {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn upsert_mcp_json(path: &Path, dry_run: bool, actions: &mut Vec<String>) -> Result<(), AppError> {
+    let mut root_val: Value = if path.is_file() {
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).map_err(|e| {
+            AppError::InvalidInput(format!("failed to parse {}: {e}", path.display()))
+        })?
+    } else {
+        json!({})
+    };
+
+    let obj = root_val.as_object_mut().ok_or_else(|| {
+        AppError::InvalidInput(format!("{} must be a JSON object", path.display()))
+    })?;
+    let servers = obj
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| AppError::InvalidInput("`mcpServers` must be an object".into()))?;
+
+    let desired = json!({
+        "command": "parley",
+        "args": ["mcp"]
+    });
+    let needs_update = servers.get("parley") != Some(&desired);
+    if needs_update {
+        servers.insert("parley".to_string(), desired);
+        if !dry_run {
+            let out = serde_json::to_string_pretty(&root_val)
+                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+            atomic_write(path, format!("{out}\n").as_bytes())?;
+        }
+        actions.push(format!(
+            "configure `parley` MCP server in {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn remove_mcp_entry(path: &Path, dry_run: bool, actions: &mut Vec<String>) -> Result<(), AppError> {
+    let raw = std::fs::read_to_string(path)?;
+    let Ok(mut root_val) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
+    };
+    if let Some(servers) = root_val
+        .get_mut("mcpServers")
+        .and_then(|v| v.as_object_mut())
+    {
+        if servers.remove("parley").is_some() {
+            if !dry_run {
+                let out = serde_json::to_string_pretty(&root_val)
+                    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+                atomic_write(path, format!("{out}\n").as_bytes())?;
+            }
+            actions.push(format!("remove `parley` from {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn upsert_claude_hooks(
+    path: &Path,
+    dry_run: bool,
+    actions: &mut Vec<String>,
+) -> Result<(), AppError> {
+    let mut root_val: Value = if path.is_file() {
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).map_err(|e| {
+            AppError::InvalidInput(format!("failed to parse {}: {e}", path.display()))
+        })?
+    } else {
+        json!({})
+    };
+
+    let obj = root_val.as_object_mut().ok_or_else(|| {
+        AppError::InvalidInput(format!("{} must be a JSON object", path.display()))
+    })?;
+    let hooks = obj
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| AppError::InvalidInput("`hooks` must be an object".into()))?;
+
+    let mut changed = false;
+    changed |= ensure_hook_entry(
+        hooks,
+        "SessionStart",
+        None,
+        "parley brief --harness claude-code --format md",
+    );
+    changed |= ensure_hook_entry(
+        hooks,
+        "SessionEnd",
+        None,
+        "parley leave --harness claude-code",
+    );
+
+    if changed {
+        if !dry_run {
+            let out = serde_json::to_string_pretty(&root_val)
+                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+            atomic_write(path, format!("{out}\n").as_bytes())?;
+        }
+        actions.push(format!("configure Claude Code hooks in {}", path.display()));
+    }
+    Ok(())
+}
+
+fn ensure_hook_entry(
+    hooks: &mut Map<String, Value>,
+    event: &str,
+    matcher: Option<&str>,
+    command: &str,
+) -> bool {
+    let arr = hooks
+        .entry(event)
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Some(list) = arr.as_array_mut() else {
+        return false;
+    };
+
+    let already = list.iter().any(|entry| {
+        entry
+            .get("hooks")
+            .and_then(|h| h.as_array())
+            .is_some_and(|hs| {
+                hs.iter()
+                    .any(|item| item.get("command").and_then(|c| c.as_str()) == Some(command))
+            })
+    });
+    if already {
+        return false;
+    }
+
+    let mut entry = Map::new();
+    if let Some(m) = matcher {
+        entry.insert("matcher".to_string(), Value::String(m.to_string()));
+    }
+    entry.insert(
+        "hooks".to_string(),
+        json!([{ "type": "command", "command": command }]),
+    );
+    list.push(Value::Object(entry));
+    true
+}
+
+fn remove_claude_hooks(
+    path: &Path,
+    dry_run: bool,
+    actions: &mut Vec<String>,
+) -> Result<(), AppError> {
+    let raw = std::fs::read_to_string(path)?;
+    let Ok(mut root_val) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
+    };
+    let Some(hooks) = root_val.get_mut("hooks").and_then(|v| v.as_object_mut()) else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for event in ["SessionStart", "SessionEnd", "PreToolUse"] {
+        if let Some(arr) = hooks.get_mut(event).and_then(|v| v.as_array_mut()) {
+            let before = arr.len();
+            arr.retain(|entry| {
+                !entry
+                    .get("hooks")
+                    .and_then(|h| h.as_array())
+                    .is_some_and(|hs| {
+                        hs.iter().any(|item| {
+                            item.get("command")
+                                .and_then(|c| c.as_str())
+                                .is_some_and(|c| c.starts_with("parley "))
+                        })
+                    })
+            });
+            if arr.len() != before {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        if !dry_run {
+            let out = serde_json::to_string_pretty(&root_val)
+                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+            atomic_write(path, format!("{out}\n").as_bytes())?;
+        }
+        actions.push(format!("remove Claude Code hooks from {}", path.display()));
+    }
+    Ok(())
+}
+
+fn install_git_hook(
+    hook_path: &Path,
+    dry_run: bool,
+    actions: &mut Vec<String>,
+) -> Result<(), AppError> {
+    if hook_path.is_file() {
+        let existing = std::fs::read_to_string(hook_path)?;
+        if !existing.contains(HOOK_MARKER) {
+            actions.push(format!(
+                "skipped existing unmanaged git hook {}",
+                hook_path.display()
+            ));
+            return Ok(());
+        }
+    }
+    if !dry_run {
+        atomic_write(hook_path, PRE_COMMIT_SCRIPT.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(hook_path)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(hook_path, perms)?;
+        }
+    }
+    actions.push(format!(
+        "install git pre-commit hook {}",
+        hook_path.display()
+    ));
+    Ok(())
+}
+
+fn ensure_gitignore_line(
+    root: &Path,
+    line: &str,
+    dry_run: bool,
+    actions: &mut Vec<String>,
+) -> Result<(), AppError> {
+    let path = root.join(".gitignore");
+    let existing = if path.is_file() {
+        std::fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    if existing.lines().any(|l| l.trim() == line) {
+        return Ok(());
+    }
+    let updated = if existing.is_empty() {
+        format!("{line}\n")
+    } else if existing.ends_with('\n') {
+        format!("{existing}{line}\n")
+    } else {
+        format!("{existing}\n{line}\n")
+    };
+    if !dry_run {
+        atomic_write(&path, updated.as_bytes())?;
+    }
+    actions.push(format!("add `{line}` to {}", path.display()));
+    Ok(())
+}

@@ -1,0 +1,1378 @@
+use parley::config::Config;
+use parley::store::Store;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use tempfile::TempDir;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_parley")
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn run_parley(dir: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(bin())
+        .current_dir(dir)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .args(args)
+        .output()
+        .expect("run parley");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn setup_repo_with_worktree() -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let main_repo = tmp.path().join("main");
+    let wt_auth = tmp.path().join("wt-auth");
+    std::fs::create_dir_all(&main_repo).unwrap();
+    std::fs::create_dir_all(main_repo.join("src/auth")).unwrap();
+    std::fs::write(main_repo.join("README.md"), "# Test Repo\n").unwrap();
+    std::fs::write(main_repo.join("src/auth/jwt.rs"), "pub fn sign() {}\n").unwrap();
+
+    git(&main_repo, &["init", "-b", "main"]);
+    git(&main_repo, &["config", "user.email", "test@example.com"]);
+    git(&main_repo, &["config", "user.name", "Test User"]);
+    git(&main_repo, &["add", "."]);
+    git(&main_repo, &["commit", "-m", "init"]);
+
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/auth",
+            wt_auth.to_str().unwrap(),
+        ],
+    );
+
+    (tmp, main_repo, wt_auth)
+}
+
+#[test]
+fn test_multi_agent_worktree_lifecycle_and_force_steal() {
+    let (_tmp, main_repo, wt_auth) = setup_repo_with_worktree();
+
+    // 1. Antigravity joins main worktree, creates task & durable fact.
+    let (code, _, stderr) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agy-main",
+            "--harness",
+            "antigravity",
+            "brief",
+            "--task",
+            "T-014",
+            "--summary",
+            "Planning auth module",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let (code, _, _) = run_parley(
+        &main_repo,
+        &[
+            "--agent",
+            "agy-main",
+            "task",
+            "add",
+            "--id",
+            "T-014",
+            "--title",
+            "Implement JWT refresh",
+            "--status",
+            "in_progress",
+            "--owner",
+            "codex-wt",
+        ],
+    );
+    assert_eq!(code, 0);
+
+    let (code, _, _) = run_parley(
+        &main_repo,
+        &[
+            "--agent",
+            "agy-main",
+            "fact",
+            "auth.ttl",
+            "Access tokens expire in 15m",
+            "--scope",
+            "src/auth/**",
+            "--durable",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(main_repo.join(".parley/decisions/auth-ttl.md").is_file());
+
+    // 2. Codex in linked worktree gets full brief and claims src/auth/**.
+    let (code, out, _) = run_parley(
+        &wt_auth,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-wt",
+            "--harness",
+            "codex",
+            "brief",
+        ],
+    );
+    assert_eq!(code, 0);
+    let brief: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(brief["facts"][0]["key"], "auth.ttl");
+    assert_eq!(brief["tasks"][0]["id"], "T-014");
+
+    let (code, _, _) = run_parley(
+        &wt_auth,
+        &[
+            "--agent",
+            "codex-wt",
+            "claim",
+            "src/auth/**",
+            "--intent",
+            "Implement JWT",
+        ],
+    );
+    assert_eq!(code, 0);
+
+    // 3. Claude checks claim strictly -> exit code 3.
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "claude-rev",
+            "--harness",
+            "claude-code",
+            "claim",
+            "src/auth/jwt.rs",
+            "--check-only",
+            "--strict",
+        ],
+    );
+    assert_eq!(code, 3, "expected exit code 3, got {code}, out={out}");
+
+    // 4. Claude force-steals claim; Codex receives warning on delta brief.
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "claude-rev",
+            "--harness",
+            "claude-code",
+            "claim",
+            "src/auth/jwt.rs",
+            "--force",
+            "--intent",
+            "Emergency hotfix",
+        ],
+    );
+    assert_eq!(code, 0, "out={out}");
+    let claim_res: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(claim_res["stolen_ids"].as_array().unwrap().len(), 1);
+
+    let (code, out, _) = run_parley(
+        &wt_auth,
+        &[
+            "--format", "json", "--agent", "codex-wt", "brief", "--mode", "delta",
+        ],
+    );
+    assert_eq!(code, 0);
+    let delta: Value = serde_json::from_str(&out).unwrap();
+    let msgs = delta["unread_messages"].as_array().unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m["kind"] == "warning" && m["body"].as_str().unwrap().contains("force-taken")),
+        "expected force-taken warning message, got: {delta}"
+    );
+
+    // 5. Claude creates handoff -> Codex accepts -> Claude leaves.
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "claude-rev",
+            "handoff",
+            "create",
+            "--to",
+            "@codex-wt",
+            "--task",
+            "T-014",
+            "--summary",
+            "Hotfix applied",
+            "--remaining",
+            "Run integration tests",
+        ],
+    );
+    assert_eq!(code, 0);
+    let handoff: Value = serde_json::from_str(&out).unwrap();
+    let hid = handoff["id"].as_str().unwrap();
+
+    let (code, out, _) = run_parley(
+        &wt_auth,
+        &[
+            "--format", "json", "--agent", "codex-wt", "handoff", "accept", hid,
+        ],
+    );
+    assert_eq!(code, 0);
+    let accepted: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(accepted["status"], "accepted");
+    assert_eq!(accepted["accepted_by"], "codex-wt");
+
+    let (code, _, _) = run_parley(&main_repo, &["--agent", "claude-rev", "leave"]);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn test_virtual_resources_lanes_and_protected_paths() {
+    let (_tmp, main_repo, _wt_auth) = setup_repo_with_worktree();
+    std::fs::create_dir_all(main_repo.join(".parley")).unwrap();
+    std::fs::write(
+        main_repo.join(".parley/config.toml"),
+        r#"
+schema_version = 2
+
+[lanes]
+quest-data = ["src/rpg/data/**"]
+
+[protected]
+globs = ["src/render/voxel.gdshader", "project.godot"]
+note = "Orchestrator hotspot; coordinate before editing"
+"#,
+    )
+    .unwrap();
+
+    // Agent A claims virtual resource:full-gate.
+    let (code, _, stderr) = run_parley(
+        &main_repo,
+        &[
+            "--agent",
+            "claude-gate",
+            "claim",
+            "resource:full-gate",
+            "--intent",
+            "Running serial gate",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    // Agent B strict check on resource:full-gate fails with exit 3.
+    let (code, _, _) = run_parley(
+        &main_repo,
+        &[
+            "--agent",
+            "codex-gate",
+            "claim",
+            "resource:full-gate",
+            "--check-only",
+            "--strict",
+        ],
+    );
+    assert_eq!(code, 3);
+
+    // Agent A claims lane:quest-data -> expands to src/rpg/data/**.
+    let (code, _, _) = run_parley(
+        &main_repo,
+        &["--agent", "claude-quest", "claim", "lane:quest-data"],
+    );
+    assert_eq!(code, 0);
+
+    // Agent B strict check on a file inside the lane fails with exit 3.
+    let (code, _, _) = run_parley(
+        &main_repo,
+        &[
+            "--agent",
+            "codex-quest",
+            "claim",
+            "src/rpg/data/quests.gd",
+            "--check-only",
+            "--strict",
+        ],
+    );
+    assert_eq!(code, 3);
+
+    // Claiming a protected file emits protected_warnings.
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agy-shader",
+            "claim",
+            "src/render/voxel.gdshader",
+        ],
+    );
+    assert_eq!(code, 0);
+    let res: Value = serde_json::from_str(&out).unwrap();
+    let pw = res["protected_warnings"].as_array().unwrap();
+    assert!(!pw.is_empty(), "expected protected warning: {res}");
+}
+
+#[test]
+fn test_pinned_facts_and_scoped_docs() {
+    let (_tmp, main_repo, _wt_auth) = setup_repo_with_worktree();
+    std::fs::create_dir_all(main_repo.join(".parley")).unwrap();
+    std::fs::write(
+        main_repo.join(".parley/config.toml"),
+        r#"
+schema_version = 2
+
+[[docs]]
+path = "docs/RENDER.md"
+section = "Shaders"
+summary = "Shader budget & instance uniform limits"
+scope = ["src/render/**"]
+
+[[docs]]
+path = "docs/AUDIO.md"
+summary = "Procedural SFX guidelines"
+scope = ["src/audio/**"]
+
+[[docs]]
+path = "docs/DEV.md"
+summary = "Test suites & gate commands"
+scope = []
+"#,
+    )
+    .unwrap();
+
+    // Pinned safety invariant.
+    let (code, _, _) = run_parley(
+        &main_repo,
+        &[
+            "--agent",
+            "agy",
+            "fact",
+            "save.live",
+            "Never run plain godot --path .; pass --setup= or --smoke",
+            "--pinned",
+        ],
+    );
+    assert_eq!(code, 0);
+
+    // Several normal facts.
+    for i in 0..5 {
+        let (code, _, _) = run_parley(
+            &main_repo,
+            &[
+                "--agent",
+                "agy",
+                "fact",
+                &format!("note.{i}"),
+                "Routine implementation detail for background context testing",
+            ],
+        );
+        assert_eq!(code, 0);
+    }
+
+    // Tight token budget still preserves pinned_facts and filters relevant_docs by scope.
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex",
+            "brief",
+            "--scope",
+            "src/render/**",
+            "--max-tokens",
+            "320",
+        ],
+    );
+    assert_eq!(code, 0);
+    let brief: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(brief["pinned_facts"][0]["key"], "save.live");
+    assert_eq!(brief["pinned_facts"][0]["pinned"], true);
+
+    let docs = brief["relevant_docs"].as_array().unwrap();
+    let doc_paths: Vec<&str> = docs.iter().filter_map(|d| d["path"].as_str()).collect();
+    assert!(doc_paths.contains(&"docs/RENDER.md"), "docs={docs:?}");
+    assert!(doc_paths.contains(&"docs/DEV.md"), "docs={docs:?}");
+    assert!(!doc_paths.contains(&"docs/AUDIO.md"), "docs={docs:?}");
+}
+
+#[test]
+fn test_threaded_chat_and_wait() {
+    let (_tmp, main_repo, _wt_auth) = setup_repo_with_worktree();
+
+    // Initial message from agy opening thread.
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agy",
+            "msg",
+            "--to",
+            "@codex",
+            "--kind",
+            "question",
+            "--thread",
+            "shader-split",
+            "Split voxel_actor.gdshader or raise buffer_size?",
+        ],
+    );
+    assert_eq!(code, 0);
+    let sent: Value = serde_json::from_str(&out).unwrap();
+    let seq = sent["seq"].as_i64().unwrap();
+
+    // Background thread posts Codex's reply after 350ms.
+    let repo_clone = main_repo.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let (c, _, _) = run_parley(
+            &repo_clone,
+            &[
+                "--agent",
+                "codex",
+                "msg",
+                "--to",
+                "@agy",
+                "--kind",
+                "info",
+                "--thread",
+                "shader-split",
+                "Let us split voxel_actor.gdshader cleanly.",
+            ],
+        );
+        assert_eq!(c, 0);
+    });
+
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agy",
+            "wait",
+            "--thread",
+            "shader-split",
+            "--since-seq",
+            &seq.to_string(),
+            "--timeout",
+            "5",
+        ],
+    );
+    handle.join().unwrap();
+    assert_eq!(code, 0);
+    let wait_res: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(wait_res["woke_up"], true);
+    assert_eq!(wait_res["timed_out"], false);
+    assert_eq!(wait_res["messages"][0]["from"], "codex");
+    assert_eq!(wait_res["messages"][0]["thread_id"], "shader-split");
+}
+
+#[test]
+fn test_proposal_escalation_and_ratification() {
+    let (_tmp, main_repo, _wt_auth) = setup_repo_with_worktree();
+
+    // 1. Disagreement reaching max_rounds=2 escalates to needs_human in Tier 1.
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "claude",
+            "propose",
+            "create",
+            "--key",
+            "render.fx_status",
+            "--title",
+            "Raise global shader uniform buffer_size",
+            "--body",
+            "Keep single voxel.gdshader and bump project.godot buffer_size=262144",
+            "--max-rounds",
+            "2",
+            "--durable",
+        ],
+    );
+    assert_eq!(code, 0);
+    let p1: Value = serde_json::from_str(&out).unwrap();
+    let p1_id = p1["id"].as_str().unwrap();
+    assert!(main_repo
+        .join(format!(".parley/proposals/{p1_id}.md"))
+        .is_file());
+
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex",
+            "propose",
+            "vote",
+            p1_id,
+            "--stance",
+            "counter",
+            "--note",
+            "Prefer splitting voxel_actor.gdshader so static scenery stays lean",
+        ],
+    );
+    assert_eq!(code, 0);
+    let v1: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v1["proposal"]["status"], "needs_human");
+
+    // Brief shows needs_human proposal even under tight token budget.
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agy",
+            "brief",
+            "--max-tokens",
+            "260",
+        ],
+    );
+    assert_eq!(code, 0);
+    let brief: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(brief["open_proposals"][0]["status"], "needs_human");
+
+    // 2. Consensus with --ratify records the keyed Fact automatically.
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agy",
+            "propose",
+            "create",
+            "--key",
+            "db.mode",
+            "--title",
+            "Use SQLite WAL mode",
+            "--body",
+            "WAL mode with DELETE fallback for strict sandboxes",
+            "--durable",
+        ],
+    );
+    assert_eq!(code, 0);
+    let p2: Value = serde_json::from_str(&out).unwrap();
+    let p2_id = p2["id"].as_str().unwrap();
+
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format", "json", "--agent", "codex", "propose", "vote", p2_id, "--stance", "agree",
+            "--ratify",
+        ],
+    );
+    assert_eq!(code, 0);
+    let v2: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v2["proposal"]["status"], "ratified");
+    assert_eq!(v2["ratified_fact"]["key"], "db.mode");
+    assert!(main_repo.join(".parley/decisions/db-mode.md").is_file());
+}
+
+#[test]
+fn test_git_reality_warnings_and_worktree_scaling_safety() {
+    let (tmp, main_repo, wt_auth) = setup_repo_with_worktree();
+    // Add a second historical/inactive worktree that has dirty files but NO active session.
+    let wt_idle = tmp.path().join("wt-idle");
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "old/slice",
+            wt_idle.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(wt_idle.join("README.md"), "# Old dirty idle worktree\n").unwrap();
+
+    let head_sha = {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&main_repo)
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Codex starts an active session in wt_auth and leaves README dirty without claiming it.
+    let (code, _, _) = run_parley(&wt_auth, &["--agent", "codex-wt", "join"]);
+    assert_eq!(code, 0);
+    std::fs::write(wt_auth.join("README.md"), "# Active peer dirty edit\n").unwrap();
+
+    // Agy records a commit-backed fact and dirties src/auth/jwt.rs without claiming it.
+    let (code, _, _) = run_parley(
+        &main_repo,
+        &[
+            "--agent",
+            "agy-main",
+            "fact",
+            "auth.tests",
+            "Auth unit tests pass",
+            "--scope",
+            "src/auth/**",
+            "--commit",
+            &head_sha,
+            "--passed",
+            "true",
+        ],
+    );
+    assert_eq!(code, 0);
+    std::fs::write(main_repo.join("src/auth/jwt.rs"), "pub fn sign_v2() {}\n").unwrap();
+
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &["--format", "json", "--agent", "agy-main", "brief"],
+    );
+    assert_eq!(code, 0);
+    let brief: Value = serde_json::from_str(&out).unwrap();
+    let warnings = brief["reality_warnings"].as_array().unwrap();
+    let kinds: Vec<&str> = warnings.iter().filter_map(|w| w["kind"].as_str()).collect();
+    assert!(kinds.contains(&"unclaimed_dirty"), "warnings: {warnings:?}");
+    assert!(kinds.contains(&"foreign_dirty"), "warnings: {warnings:?}");
+    assert!(kinds.contains(&"stale_evidence"), "warnings: {warnings:?}");
+
+    // Ensure wt-idle (no active/stale session) was NOT scanned!
+    let wt_idle_canon = std::fs::canonicalize(&wt_idle).unwrap();
+    assert!(
+        !warnings.iter().any(|w| {
+            w["worktree"]
+                .as_str()
+                .is_some_and(|p| p.contains(wt_idle_canon.to_str().unwrap()))
+        }),
+        "inactive worktree should not be scanned: {warnings:?}"
+    );
+}
+
+#[test]
+fn test_durable_promote_and_fresh_store_ingest() {
+    let (_tmp, main_repo, _wt_auth) = setup_repo_with_worktree();
+
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agy",
+            "fact",
+            "db.engine",
+            "Use SQLite WAL mode",
+        ],
+    );
+    assert_eq!(code, 0);
+    let fact: Value = serde_json::from_str(&out).unwrap();
+    let fact_id = fact["id"].as_str().unwrap();
+
+    let (code, _, _) = run_parley(&main_repo, &["--agent", "agy", "promote", fact_id]);
+    assert_eq!(code, 0);
+    assert!(main_repo.join(".parley/decisions/db-engine.md").is_file());
+
+    // Delete live store completely and run brief on a fresh DB -> should ingest durable file!
+    let live_store = main_repo.join(".git/parley");
+    std::fs::remove_dir_all(&live_store).unwrap();
+
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &["--format", "json", "--agent", "codex", "brief"],
+    );
+    assert_eq!(code, 0);
+    let brief: Value = serde_json::from_str(&out).unwrap();
+    let facts = brief["facts"].as_array().unwrap();
+    assert!(
+        facts
+            .iter()
+            .any(|f| f["key"] == "db.engine" && f["statement"] == "Use SQLite WAL mode"),
+        "expected ingested durable fact, got {facts:?}"
+    );
+}
+
+#[test]
+fn test_secret_scanner_rejects_with_exit_4() {
+    let (_tmp, main_repo, _wt_auth) = setup_repo_with_worktree();
+
+    let (code, out, _) = run_parley(
+        &main_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agy",
+            "fact",
+            "aws.key",
+            "Found AKIAIOSFODNN7EXAMPLE in env",
+        ],
+    );
+    assert_eq!(code, 4, "expected exit code 4, got {code}, out={out}");
+}
+
+#[test]
+fn test_lease_expiry_and_stale_transition() {
+    let tmp = TempDir::new().unwrap();
+    let store_dir = tmp.path().join("store");
+    let mut cfg = Config::default();
+    cfg.leases.session_ttl_seconds = 1;
+    cfg.leases.claim_ttl_seconds = 1;
+    cfg.leases.stale_grace_seconds = 1;
+
+    let store = Store::open(&store_dir, cfg).unwrap();
+    store
+        .upsert_session(
+            "agent-short",
+            "codex",
+            None,
+            tmp.path().to_str().unwrap(),
+            None,
+            None,
+            None,
+            Some(1),
+            false,
+        )
+        .unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let active = store.list_sessions(false).unwrap();
+    assert!(active.is_empty(), "expected expired session to be swept");
+    let all = store.list_sessions(true).unwrap();
+    assert_eq!(all[0].status, "expired");
+}
+
+#[test]
+fn test_init_idempotency_and_uninstall() {
+    let (_tmp, main_repo, _wt_auth) = setup_repo_with_worktree();
+    std::fs::write(main_repo.join("AGENTS.md"), "# Existing Project Rules\n").unwrap();
+    std::fs::write(
+        main_repo.join(".mcp.json"),
+        r#"{"mcpServers":{"other":{"command":"echo"}}}"#,
+    )
+    .unwrap();
+
+    let (code, _, stderr) = run_parley(&main_repo, &["init", "--durable", "--hooks", "--skill"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(main_repo.join(".parley/config.toml").is_file());
+    assert!(main_repo.join(".agents/skills/parley/SKILL.md").is_file());
+    assert!(main_repo.join(".claude/settings.json").is_file());
+    assert!(main_repo.join(".git/hooks/pre-commit").is_file());
+
+    let agents_content = std::fs::read_to_string(main_repo.join("AGENTS.md")).unwrap();
+    assert!(agents_content.contains("# Existing Project Rules"));
+    assert_eq!(agents_content.matches("<!-- parley:start -->").count(), 1);
+
+    let mcp_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(main_repo.join(".mcp.json")).unwrap())
+            .unwrap();
+    assert!(mcp_val["mcpServers"]["other"].is_object());
+    assert!(mcp_val["mcpServers"]["parley"].is_object());
+
+    // Second run must be idempotent.
+    let (code, _, _) = run_parley(&main_repo, &["init", "--durable", "--hooks", "--skill"]);
+    assert_eq!(code, 0);
+    let agents_content2 = std::fs::read_to_string(main_repo.join("AGENTS.md")).unwrap();
+    assert_eq!(agents_content2.matches("<!-- parley:start -->").count(), 1);
+
+    // Uninstall removes managed artifacts while preserving existing content and durable dir.
+    let (code, _, _) = run_parley(&main_repo, &["init", "--uninstall"]);
+    assert_eq!(code, 0);
+    let agents_after = std::fs::read_to_string(main_repo.join("AGENTS.md")).unwrap();
+    assert!(agents_after.contains("# Existing Project Rules"));
+    assert!(!agents_after.contains("<!-- parley:start -->"));
+    assert!(!main_repo.join(".agents/skills/parley/SKILL.md").exists());
+    assert!(main_repo.join(".parley/config.toml").is_file());
+}
+
+#[test]
+fn test_stdio_mcp_server_end_to_end() {
+    let (_tmp, main_repo, _wt_auth) = setup_repo_with_worktree();
+
+    let mut child = Command::new(bin())
+        .current_dir(&main_repo)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .args(["--agent", "mcp-agent", "--harness", "claude-code", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parley mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    fn send_and_recv(
+        stdin: &mut std::process::ChildStdin,
+        reader: &mut BufReader<std::process::ChildStdout>,
+        req: Value,
+    ) -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid json-rpc response")
+    }
+
+    let init_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }),
+    );
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "parley");
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let tools_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 9);
+
+    let brief_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "parley_brief", "arguments": { "summary": "MCP test" } }
+        }),
+    );
+    assert_eq!(brief_resp["result"]["isError"], false);
+    assert_eq!(
+        brief_resp["result"]["structuredContent"]["agent_id"],
+        "mcp-agent"
+    );
+
+    let claim_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_claim",
+                "arguments": { "action": "acquire", "globs": ["src/auth/**", "resource:gate"], "intent": "MCP edit" }
+            }
+        }),
+    );
+    assert_eq!(claim_resp["result"]["isError"], false);
+
+    let task_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_task",
+                "arguments": { "action": "upsert", "kind": "request", "title": "Add horn SFX", "scope": ["src/audio/**"], "repro_cmd": "cargo test" }
+            }
+        }),
+    );
+    assert_eq!(task_resp["result"]["isError"], false);
+
+    let fact_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_fact",
+                "arguments": { "key": "mcp.ok", "statement": "MCP stdio verified", "pinned": true }
+            }
+        }),
+    );
+    assert_eq!(fact_resp["result"]["isError"], false);
+
+    let msg_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_message",
+                "arguments": { "to": ["#all"], "kind": "info", "body": "Hello peers", "thread_id": "t-1" }
+            }
+        }),
+    );
+    assert_eq!(msg_resp["result"]["isError"], false);
+
+    let prop_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_propose",
+                "arguments": { "action": "create", "title": "Align API", "body": "Use v2 endpoint" }
+            }
+        }),
+    );
+    assert_eq!(prop_resp["result"]["isError"], false);
+
+    let handoff_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_handoff",
+                "arguments": { "action": "create", "summary": "Ready for pickup" }
+            }
+        }),
+    );
+    assert_eq!(handoff_resp["result"]["isError"], false);
+
+    let res_brief = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "resources/read",
+            "params": { "uri": "parley://brief" }
+        }),
+    );
+    assert!(res_brief["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("mcp.ok"));
+
+    let res_props = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "resources/read",
+            "params": { "uri": "parley://proposals/open" }
+        }),
+    );
+    assert!(res_props["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Align API"));
+
+    let leave_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "parley_leave", "arguments": {} }
+        }),
+    );
+    assert_eq!(
+        leave_resp["result"]["structuredContent"]["released_claims"],
+        1
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn test_project_id_and_shared_sibling_clones() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    let clone_a = tmp.path().join("clone-https");
+    let clone_b = tmp.path().join("clone-ssh");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&clone_a).unwrap();
+    std::fs::create_dir_all(&clone_b).unwrap();
+
+    // Clone A uses HTTPS origin + shared storage mode.
+    git(&clone_a, &["init", "-b", "main"]);
+    git(
+        &clone_a,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/Acme/DemoRepo.git",
+        ],
+    );
+    std::fs::create_dir_all(clone_a.join(".parley")).unwrap();
+    std::fs::write(
+        clone_a.join(".parley/config.toml"),
+        "schema_version = 2\n\n[storage]\nmode = \"shared\"\n",
+    )
+    .unwrap();
+
+    // Clone B uses SSH origin + shared storage mode (no shared .git dir!).
+    git(&clone_b, &["init", "-b", "main"]);
+    git(
+        &clone_b,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:acme/demorepo.git",
+        ],
+    );
+    std::fs::create_dir_all(clone_b.join(".parley")).unwrap();
+    std::fs::write(
+        clone_b.join(".parley/config.toml"),
+        "schema_version = 2\n\n[storage]\nmode = \"shared\"\n",
+    )
+    .unwrap();
+
+    // Record a fact in clone_a using HOME=fake_home.
+    let out_a = Command::new(bin())
+        .current_dir(&clone_a)
+        .env("HOME", &fake_home)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .args([
+            "--format",
+            "json",
+            "--agent",
+            "codex-a",
+            "fact",
+            "shared.rule",
+            "Both clones share this live fact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_a.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+
+    // Brief from clone_b sees the exact same project_id and the fact from clone_a.
+    let out_b = Command::new(bin())
+        .current_dir(&clone_b)
+        .env("HOME", &fake_home)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .args(["--format", "json", "--agent", "claude-b", "brief"])
+        .output()
+        .unwrap();
+    assert!(
+        out_b.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    let brief_b: Value = serde_json::from_slice(&out_b.stdout).unwrap();
+    let proj_id = brief_b["project_id"].as_str().unwrap();
+    assert!(proj_id.starts_with("demorepo-"), "proj_id={proj_id}");
+    assert_eq!(brief_b["facts"][0]["key"], "shared.rule");
+    assert!(fake_home
+        .join(format!(".local/share/parley/projects/{proj_id}/state.db"))
+        .is_file());
+}
+
+#[test]
+fn test_mcp_dynamic_workspace_routing() {
+    let tmp = TempDir::new().unwrap();
+    let neutral_cwd = tmp.path().join("neutral");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    std::fs::create_dir_all(&neutral_cwd).unwrap();
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+
+    git(&repo_a, &["init", "-b", "main"]);
+    git(
+        &repo_a,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/org/alpha.git",
+        ],
+    );
+    git(&repo_b, &["init", "-b", "main"]);
+    git(
+        &repo_b,
+        &["remote", "add", "origin", "https://github.com/org/beta.git"],
+    );
+
+    let mut child = Command::new(bin())
+        .current_dir(&neutral_cwd)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .args(["--agent", "global-agy", "--harness", "antigravity", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parley mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    fn send_and_recv(
+        stdin: &mut std::process::ChildStdin,
+        reader: &mut BufReader<std::process::ChildStdout>,
+        req: Value,
+    ) -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid json-rpc response")
+    }
+
+    // Initialize with rootUri pointing to repo_a.
+    let root_uri = format!("file://{}", repo_a.display());
+    let init_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": root_uri }
+        }),
+    );
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "parley");
+
+    // Record fact using session root (repo_a).
+    let fact_a = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_fact",
+                "arguments": { "key": "repo.name", "statement": "Alpha repo" }
+            }
+        }),
+    );
+    assert_eq!(fact_a["result"]["isError"], false);
+
+    // Explicitly route next call to repo_b via `workspace`.
+    let fact_b = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_fact",
+                "arguments": {
+                    "workspace": repo_b.to_string_lossy(),
+                    "key": "repo.name",
+                    "statement": "Beta repo"
+                }
+            }
+        }),
+    );
+    assert_eq!(fact_b["result"]["isError"], false);
+
+    // Brief on repo_a vs repo_b confirms clean per-project isolation.
+    let brief_a = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "parley_brief", "arguments": {} }
+        }),
+    );
+    assert!(brief_a["result"]["structuredContent"]["project_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("alpha-"));
+    assert_eq!(
+        brief_a["result"]["structuredContent"]["facts"][0]["statement"],
+        "Alpha repo"
+    );
+
+    let brief_b = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_brief",
+                "arguments": { "workspace": repo_b.to_string_lossy() }
+            }
+        }),
+    );
+    assert!(brief_b["result"]["structuredContent"]["project_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("beta-"));
+    assert_eq!(
+        brief_b["result"]["structuredContent"]["facts"][0]["statement"],
+        "Beta repo"
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn test_global_setup_doctor_and_uninstall() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".gemini/config")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".cursor")).unwrap();
+
+    // Pre-populate Codex config with comments + existing server, and Claude/Gemini with other servers.
+    let codex_cfg = "# User Codex preferences\nmodel = \"gpt-5-codex\"\n\n[mcp_servers.existing]\ncommand = \"echo\"\n";
+    std::fs::write(fake_home.join(".codex/config.toml"), codex_cfg).unwrap();
+    std::fs::write(
+        fake_home.join(".claude.json"),
+        r#"{"numStartups": 12, "mcpServers": {"other": {"command": "echo"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.join(".gemini/config/mcp_config.json"),
+        r#"{"mcpServers": {"other": {"command": "echo"}}}"#,
+    )
+    .unwrap();
+
+    let home_str = fake_home.to_string_lossy().into_owned();
+
+    // Run global setup across all 4 harnesses.
+    let (code, _, stderr) = run_parley(
+        tmp.path(),
+        &[
+            "setup",
+            "--claude",
+            "--codex",
+            "--antigravity",
+            "--cursor",
+            "--home",
+            &home_str,
+            "--no-install-bin",
+            "--bin-path",
+            "/usr/local/bin/parley",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    // Verify lossless Codex TOML edit preserved comment & existing server.
+    let codex_after = std::fs::read_to_string(fake_home.join(".codex/config.toml")).unwrap();
+    assert!(codex_after.contains("# User Codex preferences"));
+    assert!(codex_after.contains("[mcp_servers.existing]"));
+    assert!(codex_after.contains("[mcp_servers.parley]"));
+    assert!(codex_after.contains("/usr/local/bin/parley"));
+
+    // Verify Claude & Gemini JSON preserved existing keys.
+    let claude_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(fake_home.join(".claude.json")).unwrap())
+            .unwrap();
+    assert_eq!(claude_val["numStartups"], 12);
+    assert!(claude_val["mcpServers"]["other"].is_object());
+    assert_eq!(
+        claude_val["mcpServers"]["parley"]["command"],
+        "/usr/local/bin/parley"
+    );
+
+    // Verify global skills installed.
+    assert!(fake_home
+        .join(".gemini/config/skills/parley/SKILL.md")
+        .is_file());
+    assert!(fake_home.join(".agents/skills/parley/SKILL.md").is_file());
+    assert!(fake_home.join(".claude/skills/parley/SKILL.md").is_file());
+
+    // Verify `parley doctor --global` reports all 4 harnesses configured.
+    let (code, out, _) = run_parley(
+        tmp.path(),
+        &[
+            "--format", "json", "doctor", "--global", "--home", &home_str,
+        ],
+    );
+    assert_eq!(code, 0);
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    let harnesses = doc["harnesses"].as_array().unwrap();
+    assert!(harnesses.iter().all(|h| h["mcp_configured"] == true));
+
+    // Uninstall cleanly removes parley while keeping user config intact.
+    let (code, _, _) = run_parley(
+        tmp.path(),
+        &[
+            "setup",
+            "--claude",
+            "--codex",
+            "--antigravity",
+            "--cursor",
+            "--uninstall",
+            "--home",
+            &home_str,
+            "--no-install-bin",
+        ],
+    );
+    assert_eq!(code, 0);
+
+    let codex_uninstalled = std::fs::read_to_string(fake_home.join(".codex/config.toml")).unwrap();
+    assert!(codex_uninstalled.contains("# User Codex preferences"));
+    assert!(codex_uninstalled.contains("[mcp_servers.existing]"));
+    assert!(!codex_uninstalled.contains("parley"));
+    assert!(!fake_home.join(".claude/skills/parley/SKILL.md").exists());
+}

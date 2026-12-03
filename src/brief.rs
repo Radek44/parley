@@ -1,0 +1,833 @@
+use crate::config::Config;
+use crate::durable;
+use crate::error::AppError;
+use crate::git::{changed_files_since_commit, worktree_dirty_paths, GitContext};
+use crate::model::{
+    BriefFact, BriefHandoff, BriefMessage, BriefProposal, BriefResponse, BriefTask, Claim,
+    ClaimSummary, Conflict, DocRef, Fact, Message, PeerSummary, Proposal, RealityWarning, Session,
+};
+use crate::store::Store;
+use crate::util::{
+    estimate_tokens, globs_overlap, normalize_claim_target, normalize_repo_path,
+    path_matches_any_glob,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct BriefRequest {
+    pub project_id: String,
+    pub agent_id: String,
+    pub harness: String,
+    pub model: Option<String>,
+    pub worktree: String,
+    pub branch: Option<String>,
+    pub task_id: Option<String>,
+    pub summary: Option<String>,
+    pub scope: Vec<String>,
+    pub mode: String,
+    pub since_seq: Option<i64>,
+    pub max_tokens: Option<usize>,
+    pub ack: bool,
+}
+
+pub fn build_brief(
+    store: &Store,
+    config: &Config,
+    git: Option<&GitContext>,
+    _cwd: &Path,
+    req: BriefRequest,
+) -> Result<BriefResponse, AppError> {
+    let mode = req.mode.to_ascii_lowercase();
+    if mode != "full" && mode != "delta" {
+        return Err(AppError::InvalidInput(format!(
+            "invalid brief mode `{mode}`; expected `full` or `delta`"
+        )));
+    }
+
+    let repo_root = git.map(|g| g.repo_root.as_path());
+    if let Some(root) = repo_root {
+        let _ = durable::ingest_durable(store, root);
+    }
+
+    store.upsert_session(
+        &req.agent_id,
+        &req.harness,
+        req.model.as_deref(),
+        &req.worktree,
+        req.branch.as_deref(),
+        req.task_id.as_deref(),
+        req.summary.as_deref(),
+        None,
+        true,
+    )?;
+
+    let cursor = match req.since_seq {
+        Some(s) => s,
+        None => store.get_cursor(&req.agent_id)?,
+    };
+    let latest_seq = store.latest_seq()?;
+
+    let mut norm_scope = Vec::with_capacity(req.scope.len());
+    for s in &req.scope {
+        let norm = normalize_claim_target(s, repo_root)?;
+        if let Some(lane_slug) = norm.strip_prefix("lane:") {
+            if let Some(lane_globs) = config.lanes.get(lane_slug) {
+                for lg in lane_globs {
+                    norm_scope.push(normalize_repo_path(lg, repo_root)?);
+                }
+            }
+        }
+        norm_scope.push(norm);
+    }
+
+    let sessions = store.list_sessions(false)?;
+    let claims = store.list_claims(false)?;
+    let my_claims: Vec<&Claim> = claims
+        .iter()
+        .filter(|c| c.agent_id == req.agent_id)
+        .collect();
+
+    let mut caller_globs = norm_scope;
+    for c in &my_claims {
+        caller_globs.extend(c.globs.iter().cloned());
+    }
+    caller_globs.sort();
+    caller_globs.dedup();
+
+    // Tier 1a: Active claim conflicts overlapping caller scope or held claims.
+    let conflicts: Vec<Conflict> = if !caller_globs.is_empty() {
+        store.find_conflicts_for_globs(&req.agent_id, &caller_globs, "exclusive")?
+    } else {
+        Vec::new()
+    };
+
+    // Tier 1b & Tier 5: Partition active facts into pinned invariants (Tier 1) and normal facts (Tier 5).
+    let active_facts = store.list_active_facts()?;
+    let mut pinned_facts: Vec<BriefFact> = Vec::new();
+    let mut unpinned_raw: Vec<(u8, Fact)> = Vec::new();
+
+    for f in active_facts {
+        if f.pinned {
+            pinned_facts.push(BriefFact {
+                key: f.key,
+                statement: f.statement,
+                pinned: true,
+                doc_refs: f.doc_refs,
+                evidence: f.evidence,
+            });
+        } else {
+            let prio = if !caller_globs.is_empty()
+                && f.scope
+                    .iter()
+                    .any(|fs| caller_globs.iter().any(|cg| globs_overlap(fs, cg)))
+            {
+                0
+            } else if f.scope.is_empty() {
+                1
+            } else {
+                2
+            };
+            unpinned_raw.push((prio, f));
+        }
+    }
+    unpinned_raw.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.created_at.cmp(&a.1.created_at))
+    });
+
+    // Tier 1c & Tier 2: Proposals partitioned into `needs_human` (Tier 1) vs `open` (Tier 2).
+    let open_props_raw = store.list_proposals(true)?;
+    let mut tier1_needs_human: Vec<BriefProposal> = Vec::new();
+    let mut tier2_proposals: Vec<BriefProposal> = Vec::new();
+    for p in open_props_raw {
+        let bp = to_brief_proposal(&p);
+        if p.status == "needs_human" {
+            tier1_needs_human.push(bp);
+        } else if mode == "full" || cursor == 0 {
+            tier2_proposals.push(bp);
+        }
+    }
+
+    // Messages since cursor.
+    let all_new_msgs = store.list_messages_since(cursor)?;
+    let relevant_msgs: Vec<Message> = all_new_msgs
+        .into_iter()
+        .filter(|m| is_message_relevant(m, &req.agent_id))
+        .collect();
+
+    let mut tier1_blockers: Vec<BriefMessage> = Vec::new();
+    let mut tier2_direct: Vec<BriefMessage> = Vec::new();
+    let mut tier4_broadcast: Vec<BriefMessage> = Vec::new();
+
+    for m in relevant_msgs {
+        let directed_to_me = m.to.iter().any(|t| is_direct_target(t, &req.agent_id));
+        let bm = BriefMessage {
+            seq: m.seq,
+            from: m.from,
+            to: m.to,
+            kind: m.kind.clone(),
+            body: m.body,
+            thread_id: m.thread_id,
+            reply_to: m.reply_to,
+        };
+        if directed_to_me && m.kind == "blocker" {
+            tier1_blockers.push(bm);
+        } else if directed_to_me {
+            tier2_direct.push(bm);
+        } else {
+            tier4_broadcast.push(bm);
+        }
+    }
+
+    // Tier 2b: Pending handoffs.
+    let mut pending_handoffs_raw = store.list_handoffs(true)?;
+    pending_handoffs_raw.sort_by_key(|h| {
+        let direct =
+            h.to.as_deref()
+                .is_some_and(|t| is_direct_target(t, &req.agent_id));
+        let task_match = req.task_id.is_some() && req.task_id == h.task_id;
+        let branch_match = req.branch.is_some() && req.branch == h.branch;
+        (
+            !(direct || task_match || branch_match),
+            std::cmp::Reverse(h.created_at.clone()),
+        )
+    });
+
+    let all_handoffs: Vec<BriefHandoff> = pending_handoffs_raw
+        .into_iter()
+        .filter(|h| {
+            if mode == "delta" && cursor > 0 {
+                h.to.as_deref()
+                    .is_none_or(|t| is_direct_target(t, &req.agent_id))
+                    && h.from != req.agent_id
+            } else {
+                true
+            }
+        })
+        .map(|h| BriefHandoff {
+            id: h.id,
+            from: h.from,
+            task_id: h.task_id,
+            summary: h.summary,
+            remaining: h.remaining,
+        })
+        .collect();
+
+    // Tier 3: Active & stale peers.
+    let all_peers: Vec<PeerSummary> = if mode == "delta" && cursor > 0 {
+        Vec::new()
+    } else {
+        sessions
+            .iter()
+            .map(|s| {
+                let peer_claims = claims
+                    .iter()
+                    .filter(|c| c.agent_id == s.agent_id)
+                    .map(|c| ClaimSummary {
+                        globs: c.globs.clone(),
+                        mode: c.mode.clone(),
+                        intent: c.intent.clone(),
+                    })
+                    .collect();
+                PeerSummary {
+                    agent_id: s.agent_id.clone(),
+                    harness: s.harness.clone(),
+                    model: s.model.clone(),
+                    branch: s.branch.clone(),
+                    task_id: s.task_id.clone(),
+                    status: s.status.clone(),
+                    claims: peer_claims,
+                }
+            })
+            .collect()
+    };
+
+    // Tier 4b: Active tasks and cross-lane requests.
+    let all_tasks: Vec<BriefTask> = if mode == "delta" && cursor > 0 {
+        Vec::new()
+    } else {
+        store
+            .list_tasks(false)?
+            .into_iter()
+            .map(|t| BriefTask {
+                id: t.id,
+                kind: t.kind,
+                title: t.title,
+                status: t.status,
+                owner: t.owner,
+                scope: t.scope,
+                repro_cmd: t.repro_cmd,
+            })
+            .collect()
+    };
+
+    // Tier 5: Unpinned facts + scoped reference doc pointers.
+    let all_facts: Vec<BriefFact> = if mode == "delta" && cursor > 0 {
+        Vec::new()
+    } else {
+        unpinned_raw
+            .into_iter()
+            .map(|(_, f)| BriefFact {
+                key: f.key,
+                statement: f.statement,
+                pinned: false,
+                doc_refs: f.doc_refs,
+                evidence: f.evidence,
+            })
+            .collect()
+    };
+
+    let all_relevant_docs: Vec<DocRef> = if mode == "delta" && cursor > 0 {
+        Vec::new()
+    } else {
+        select_relevant_docs(config, &caller_globs)
+    };
+
+    // Tier 6: Git Reality Reconciliation (scoped strictly to caller + active/stale peer worktrees).
+    let facts_for_reality = store.list_active_facts()?;
+    let all_reality = compute_reality_warnings(
+        store,
+        config,
+        git,
+        &req.agent_id,
+        &req.worktree,
+        &sessions,
+        &claims,
+        &facts_for_reality,
+    );
+
+    // Token-budgeted assembly.
+    let max_tokens = req.max_tokens.unwrap_or_else(|| {
+        if mode == "delta" {
+            config.brief.delta_max_tokens
+        } else {
+            config.brief.default_max_tokens
+        }
+    });
+
+    let mut resp = BriefResponse {
+        project_id: req.project_id.clone(),
+        agent_id: req.agent_id.clone(),
+        mode: mode.clone(),
+        cursor,
+        next_cursor: latest_seq,
+        estimated_tokens: 0,
+        truncated: false,
+        omitted: BTreeMap::new(),
+        conflicts,
+        pinned_facts,
+        open_proposals: tier1_needs_human,
+        peers: Vec::new(),
+        unread_messages: tier1_blockers,
+        pending_handoffs: Vec::new(),
+        tasks: Vec::new(),
+        facts: Vec::new(),
+        relevant_docs: Vec::new(),
+        reality_warnings: Vec::new(),
+    };
+
+    let mut used_tokens = estimate_json_tokens(&resp).max(40);
+
+    // Tier 2a: Direct unread messages.
+    for msg in tier2_direct {
+        let cost = estimate_json_tokens(&msg);
+        if used_tokens + cost <= max_tokens || resp.unread_messages.is_empty() {
+            resp.unread_messages.push(msg);
+            used_tokens += cost;
+        } else {
+            *resp.omitted.entry("messages".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    // Tier 2b: Open proposals.
+    for prop in tier2_proposals {
+        let cost = estimate_json_tokens(&prop);
+        if used_tokens + cost <= max_tokens {
+            resp.open_proposals.push(prop);
+            used_tokens += cost;
+        } else {
+            *resp.omitted.entry("proposals".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    // Tier 2c: Pending handoffs.
+    for h in all_handoffs {
+        let cost = estimate_json_tokens(&h);
+        if used_tokens + cost <= max_tokens {
+            resp.pending_handoffs.push(h);
+            used_tokens += cost;
+        } else {
+            *resp.omitted.entry("handoffs".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    // Tier 3: Peers.
+    for p in all_peers {
+        let cost = estimate_json_tokens(&p);
+        if used_tokens + cost <= max_tokens {
+            resp.peers.push(p);
+            used_tokens += cost;
+        } else {
+            *resp.omitted.entry("peers".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    // Tier 4a: Broadcast / topic messages.
+    for msg in tier4_broadcast {
+        let cost = estimate_json_tokens(&msg);
+        if used_tokens + cost <= max_tokens {
+            resp.unread_messages.push(msg);
+            used_tokens += cost;
+        } else {
+            *resp.omitted.entry("messages".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    // Tier 4b: Tasks & cross-lane requests.
+    for t in all_tasks {
+        let cost = estimate_json_tokens(&t);
+        if used_tokens + cost <= max_tokens {
+            resp.tasks.push(t);
+            used_tokens += cost;
+        } else {
+            *resp.omitted.entry("tasks".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    // Tier 5a: Non-pinned active facts.
+    for f in all_facts {
+        let cost = estimate_json_tokens(&f);
+        if used_tokens + cost <= max_tokens {
+            resp.facts.push(f);
+            used_tokens += cost;
+        } else {
+            *resp.omitted.entry("facts".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    // Tier 5b: Scoped shared reference doc pointers (~20 tokens each).
+    for d in all_relevant_docs {
+        let cost = estimate_json_tokens(&d);
+        if used_tokens + cost <= max_tokens {
+            resp.relevant_docs.push(d);
+            used_tokens += cost;
+        } else {
+            *resp.omitted.entry("docs".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    // Tier 6: Git reality warnings.
+    for rw in all_reality {
+        let cost = estimate_json_tokens(&rw);
+        if used_tokens + cost <= max_tokens {
+            resp.reality_warnings.push(rw);
+            used_tokens += cost;
+        } else {
+            *resp
+                .omitted
+                .entry("reality_warnings".to_string())
+                .or_insert(0) += 1;
+        }
+    }
+
+    resp.truncated = !resp.omitted.is_empty();
+    resp.estimated_tokens = estimate_json_tokens(&resp);
+
+    if req.ack && latest_seq > cursor {
+        store.advance_cursor(&req.agent_id, latest_seq)?;
+    }
+
+    if mode == "full" {
+        let md = format_brief_markdown(&resp);
+        store.write_brief_md_projection(&md);
+    }
+
+    Ok(resp)
+}
+
+fn to_brief_proposal(p: &Proposal) -> BriefProposal {
+    let summary = p
+        .votes
+        .iter()
+        .map(|v| format!("{}:{}", v.agent_id, v.stance))
+        .collect::<Vec<_>>()
+        .join(", ");
+    BriefProposal {
+        id: p.id.clone(),
+        key: p.key.clone(),
+        title: p.title.clone(),
+        status: p.status.clone(),
+        round: p.round,
+        max_rounds: p.max_rounds,
+        author: p.author.clone(),
+        thread_id: p.thread_id.clone(),
+        votes_summary: summary,
+    }
+}
+
+fn select_relevant_docs(config: &Config, caller_globs: &[String]) -> Vec<DocRef> {
+    let mut scoped = Vec::new();
+    let mut global = Vec::new();
+    for doc in &config.docs {
+        if doc.scope.is_empty() {
+            global.push(doc.clone());
+        } else if !caller_globs.is_empty()
+            && doc
+                .scope
+                .iter()
+                .any(|ds| caller_globs.iter().any(|cg| globs_overlap(ds, cg)))
+        {
+            scoped.push(doc.clone());
+        }
+    }
+    scoped.extend(global);
+    scoped
+}
+
+fn estimate_json_tokens<T: serde::Serialize>(val: &T) -> usize {
+    serde_json::to_string(val)
+        .map(|s| estimate_tokens(&s))
+        .unwrap_or(0)
+}
+
+fn is_direct_target(target: &str, agent_id: &str) -> bool {
+    let trimmed = target.trim();
+    trimmed == format!("@{agent_id}") || trimmed == agent_id
+}
+
+fn is_message_relevant(m: &Message, agent_id: &str) -> bool {
+    if m.from == agent_id {
+        return false;
+    }
+    m.to.iter().any(|t| {
+        let trimmed = t.trim();
+        trimmed == "#all" || trimmed.starts_with('#') || is_direct_target(trimmed, agent_id)
+    })
+}
+
+/// Inspects ONLY the caller's worktree plus worktrees owned by active/stale sessions
+/// so repositories with dozens of old historical worktrees stay fast.
+#[allow(clippy::too_many_arguments)]
+fn compute_reality_warnings(
+    store: &Store,
+    config: &Config,
+    git: Option<&GitContext>,
+    my_agent_id: &str,
+    my_worktree: &str,
+    sessions: &[Session],
+    claims: &[Claim],
+    facts: &[Fact],
+) -> Vec<RealityWarning> {
+    let Some(g) = git else {
+        return Vec::new();
+    };
+
+    let mut warnings = Vec::new();
+    let my_canon = canonical_str(my_worktree);
+
+    let mut target_worktrees: BTreeSet<String> = BTreeSet::new();
+    target_worktrees.insert(my_worktree.to_string());
+    for s in sessions {
+        if (s.status == "active" || s.status == "stale") && Path::new(&s.worktree).is_dir() {
+            target_worktrees.insert(s.worktree.clone());
+        }
+    }
+
+    let mut seen_canon: BTreeSet<String> = BTreeSet::new();
+    let mut my_dirty_all = Vec::new();
+
+    for wt_str in target_worktrees {
+        let wt_canon = canonical_str(&wt_str);
+        if !seen_canon.insert(wt_canon.clone()) {
+            continue;
+        }
+        let dirty = if let Some(cached) =
+            store.get_cached_git_status(&wt_canon, config.brief.git_cache_ttl_seconds)
+        {
+            cached
+        } else {
+            let paths = worktree_dirty_paths(Path::new(&wt_str));
+            store.set_cached_git_status(&wt_canon, &paths);
+            paths
+        };
+
+        let code_dirty: Vec<String> = dirty
+            .into_iter()
+            .filter(|p| !p.starts_with(".parley/") && !p.starts_with(".agent-sync/"))
+            .collect();
+
+        if code_dirty.is_empty() {
+            continue;
+        }
+
+        if wt_canon == my_canon {
+            my_dirty_all = code_dirty.clone();
+            let my_globs: Vec<String> = claims
+                .iter()
+                .filter(|c| c.agent_id == my_agent_id && c.status != "expired")
+                .flat_map(|c| c.globs.iter().cloned())
+                .collect();
+
+            let unclaimed: Vec<String> = code_dirty
+                .into_iter()
+                .filter(|p| !path_matches_any_glob(p, &my_globs))
+                .collect();
+            if !unclaimed.is_empty() {
+                let total_count = unclaimed.len();
+                warnings.push(RealityWarning {
+                    kind: "unclaimed_dirty".to_string(),
+                    worktree: Some(wt_str),
+                    paths: unclaimed.into_iter().take(10).collect(),
+                    total_count,
+                    detail: Some(
+                        "dirty files in your worktree not covered by your active claims".into(),
+                    ),
+                });
+            }
+        } else {
+            let foreign_globs: Vec<String> = claims
+                .iter()
+                .filter(|c| canonical_str(&c.worktree) == wt_canon && c.status != "expired")
+                .flat_map(|c| c.globs.iter().cloned())
+                .collect();
+            let unclaimed: Vec<String> = code_dirty
+                .into_iter()
+                .filter(|p| !path_matches_any_glob(p, &foreign_globs))
+                .collect();
+            if !unclaimed.is_empty() {
+                let total_count = unclaimed.len();
+                warnings.push(RealityWarning {
+                    kind: "foreign_dirty".to_string(),
+                    worktree: Some(wt_str),
+                    paths: unclaimed.into_iter().take(10).collect(),
+                    total_count,
+                    detail: Some("unclaimed dirty files in active peer worktree".into()),
+                });
+            }
+        }
+    }
+
+    for f in facts {
+        let Some(ref ev) = f.evidence else {
+            continue;
+        };
+        let Some(ref commit) = ev.commit else {
+            continue;
+        };
+        if f.scope.is_empty() {
+            continue;
+        }
+        let mut touched = changed_files_since_commit(&g.repo_root, commit).unwrap_or_default();
+        touched.extend(my_dirty_all.iter().cloned());
+        let affected: Vec<String> = touched
+            .into_iter()
+            .filter(|p| path_matches_any_glob(p, &f.scope))
+            .collect();
+        if !affected.is_empty() {
+            let total_count = affected.len();
+            warnings.push(RealityWarning {
+                kind: "stale_evidence".to_string(),
+                worktree: None,
+                paths: affected.into_iter().take(10).collect(),
+                total_count,
+                detail: Some(format!(
+                    "fact `{}` evidence ({commit}) predates changes in scope",
+                    f.key
+                )),
+            });
+        }
+    }
+
+    warnings
+}
+
+fn canonical_str(p: &str) -> String {
+    std::fs::canonicalize(p)
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| p.to_string())
+}
+
+/// Renders `BriefResponse` as compact, high-signal Markdown.
+pub fn format_brief_markdown(b: &BriefResponse) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "## parley brief (`{}` | project: `{}` | mode: `{}` | cursor: {} -> {} | ~{} tokens)\n",
+        b.agent_id, b.project_id, b.mode, b.cursor, b.next_cursor, b.estimated_tokens
+    ));
+
+    if !b.pinned_facts.is_empty() {
+        out.push_str("\n### Pinned Invariants\n");
+        for f in &b.pinned_facts {
+            out.push_str(&format!("- [PIN] `{}`: {}\n", f.key, f.statement));
+        }
+    }
+
+    if !b.conflicts.is_empty() {
+        out.push_str("\n### Conflicts\n");
+        for c in &b.conflicts {
+            out.push_str(&format!(
+                "- **{}** ({}, {}): `{}` — {}\n",
+                c.owner,
+                c.mode,
+                c.owner_status,
+                c.overlapping_globs.join(", "),
+                c.intent.as_deref().unwrap_or("no intent")
+            ));
+        }
+    }
+
+    let needs_human: Vec<&BriefProposal> = b
+        .open_proposals
+        .iter()
+        .filter(|p| p.status == "needs_human")
+        .collect();
+    if !needs_human.is_empty() {
+        out.push_str("\n### Needs Human Decision\n");
+        for p in needs_human {
+            out.push_str(&format!(
+                "- `{}` **{}** (round {}/{}, thread `{}`): [{}]\n",
+                p.id, p.title, p.round, p.max_rounds, p.thread_id, p.votes_summary
+            ));
+        }
+    }
+
+    if !b.unread_messages.is_empty() {
+        out.push_str("\n### Unread Messages\n");
+        for m in &b.unread_messages {
+            let thread_note = m
+                .thread_id
+                .as_deref()
+                .map(|t| format!(" thread={t}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- [#{} {}{}] **{}** -> `{}`: {}\n",
+                m.seq,
+                m.kind,
+                thread_note,
+                m.from,
+                m.to.join(", "),
+                m.body
+            ));
+        }
+    }
+
+    let open_only: Vec<&BriefProposal> = b
+        .open_proposals
+        .iter()
+        .filter(|p| p.status != "needs_human")
+        .collect();
+    if !open_only.is_empty() {
+        out.push_str("\n### Open Proposals\n");
+        for p in open_only {
+            out.push_str(&format!(
+                "- `{}` **{}** (round {}/{}, thread `{}`): [{}]\n",
+                p.id, p.title, p.round, p.max_rounds, p.thread_id, p.votes_summary
+            ));
+        }
+    }
+
+    if !b.pending_handoffs.is_empty() {
+        out.push_str("\n### Pending Handoffs\n");
+        for h in &b.pending_handoffs {
+            let task = h.task_id.as_deref().unwrap_or("-");
+            out.push_str(&format!(
+                "- `{}` from **{}** (task `{}`): {}\n",
+                h.id, h.from, task, h.summary
+            ));
+            if !h.remaining.is_empty() {
+                out.push_str(&format!("  - Remaining: {}\n", h.remaining.join("; ")));
+            }
+        }
+    }
+
+    if !b.peers.is_empty() {
+        out.push_str("\n### Active Peers\n");
+        for p in &b.peers {
+            let branch = p.branch.as_deref().unwrap_or("-");
+            let task = p.task_id.as_deref().unwrap_or("-");
+            let claims_str = if p.claims.is_empty() {
+                "no claims".to_string()
+            } else {
+                p.claims
+                    .iter()
+                    .map(|c| format!("{} [{}]", c.globs.join(","), c.mode))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            out.push_str(&format!(
+                "- **{}** ({}, status: `{}`, branch: `{}`, task: `{}`): {}\n",
+                p.agent_id, p.harness, p.status, branch, task, claims_str
+            ));
+        }
+    }
+
+    if !b.tasks.is_empty() {
+        out.push_str("\n### Open Tasks & Requests\n");
+        for t in &b.tasks {
+            let owner = t.owner.as_deref().unwrap_or("unassigned");
+            let tag = if t.kind == "request" { "[REQ] " } else { "" };
+            let repro = t
+                .repro_cmd
+                .as_deref()
+                .map(|c| format!(" | repro: `{c}`"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{}` {tag}[{}] **{}** (owner: {}){}\n",
+                t.id, t.status, t.title, owner, repro
+            ));
+        }
+    }
+
+    if !b.facts.is_empty() {
+        out.push_str("\n### Active Facts\n");
+        for f in &b.facts {
+            let docs = if f.doc_refs.is_empty() {
+                String::new()
+            } else {
+                format!(" (docs: `{}`)", f.doc_refs.join(", "))
+            };
+            out.push_str(&format!("- `{}`: {}{}\n", f.key, f.statement, docs));
+        }
+    }
+
+    if !b.relevant_docs.is_empty() {
+        out.push_str("\n### Reference Docs (Read On Demand)\n");
+        for d in &b.relevant_docs {
+            let sec = d
+                .section
+                .as_deref()
+                .map(|s| format!("#{s}"))
+                .unwrap_or_default();
+            out.push_str(&format!("- `{}{}` — {}\n", d.path, sec, d.summary));
+        }
+    }
+
+    if !b.reality_warnings.is_empty() {
+        out.push_str("\n### Git Reality Warnings\n");
+        for w in &b.reality_warnings {
+            let wt = w.worktree.as_deref().unwrap_or("repo");
+            out.push_str(&format!(
+                "- `{}` ({}, {} files): `{}`{}\n",
+                w.kind,
+                wt,
+                w.total_count,
+                w.paths.join(", "),
+                w.detail
+                    .as_deref()
+                    .map(|d| format!(" — {d}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+
+    if b.truncated {
+        let omitted_str: Vec<String> = b.omitted.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+        out.push_str(&format!(
+            "\n_Truncated due to token budget; omitted: {}_\n",
+            omitted_str.join(", ")
+        ));
+    }
+
+    out
+}

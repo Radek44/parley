@@ -1,0 +1,147 @@
+use crate::error::AppError;
+use crate::util::atomic_write;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedIdentity {
+    agent_id: String,
+    harness: String,
+    worktree: String,
+}
+
+/// Sanitizes an arbitrary string into a lowercase slug `[a-z0-9-]`.
+fn slugify(input: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "ws".to_string()
+    } else {
+        out
+    }
+}
+
+fn short_hash(input: &str, len: usize) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let hex_str = hex::encode(hasher.finalize());
+    hex_str.chars().take(len).collect()
+}
+
+/// Normalizes harness identifier into canonical form from `docs/PROTOCOL.md`.
+pub fn normalize_harness(raw: Option<&str>) -> String {
+    let Some(s) = raw else {
+        return "other".to_string();
+    };
+    let lower = s.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "claude" | "claude-code" | "claudecode" => "claude-code".to_string(),
+        "codex" | "codex-cli" | "codex-cloud" => "codex".to_string(),
+        "antigravity" | "agy" => "antigravity".to_string(),
+        "cursor" => "cursor".to_string(),
+        "gemini" | "gemini-cli" => "gemini-cli".to_string(),
+        "opencode" => "opencode".to_string(),
+        "human" | "user" => "human".to_string(),
+        "" => "other".to_string(),
+        other => slugify(other, 24),
+    }
+}
+
+/// Resolves `agent_id` following the precedence in `docs/HARNESS_INTEGRATION.md`:
+/// 1. Explicit `--agent` / `agent_id`
+/// 2. `PARLEY_AGENT_ID` env var
+/// 3. Persisted identity file `<store_dir>/identities/<worktree_hash>-<harness>.json`
+/// 4. Deterministic fallback `<harness>-<worktree_slug>-<short_hash>` (persisted on first use)
+pub fn resolve_agent_id(
+    explicit: Option<&str>,
+    harness: &str,
+    worktree: &Path,
+    store_dir: &Path,
+) -> Result<String, AppError> {
+    if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(id.to_string());
+    }
+    if let Ok(env_id) = std::env::var("PARLEY_AGENT_ID") {
+        let trimmed = env_id.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    let norm_harness = normalize_harness(Some(harness));
+    let wt_canon = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    let wt_str = wt_canon.to_string_lossy().into_owned();
+    let wt_hash = short_hash(&wt_str, 8);
+    let wt_slug = wt_canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| slugify(s, 14))
+        .unwrap_or_else(|| "repo".to_string());
+
+    let id_file = store_dir
+        .join("identities")
+        .join(format!("{wt_hash}-{norm_harness}.json"));
+
+    if id_file.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&id_file) {
+            if let Ok(parsed) = serde_json::from_str::<PersistedIdentity>(&raw) {
+                if !parsed.agent_id.trim().is_empty() {
+                    return Ok(parsed.agent_id);
+                }
+            }
+        }
+    }
+
+    let suffix = short_hash(&format!("{wt_str}:{norm_harness}"), 4);
+    let generated = format!("{norm_harness}-{wt_slug}-{suffix}");
+
+    let record = PersistedIdentity {
+        agent_id: generated.clone(),
+        harness: norm_harness,
+        worktree: wt_str,
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+        let _ = atomic_write(&id_file, &bytes);
+    }
+
+    Ok(generated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_resolve_agent_id_deterministic_and_persisted() {
+        let tmp = TempDir::new().unwrap();
+        let store = tmp.path().join("store");
+        let wt = tmp.path().join("my-repo-wt");
+        std::fs::create_dir_all(&wt).unwrap();
+
+        let id1 = resolve_agent_id(None, "codex", &wt, &store).unwrap();
+        let id2 = resolve_agent_id(None, "codex", &wt, &store).unwrap();
+        assert_eq!(id1, id2);
+        assert!(id1.starts_with("codex-my-repo-wt-"));
+
+        let explicit = resolve_agent_id(Some("custom-agent"), "codex", &wt, &store).unwrap();
+        assert_eq!(explicit, "custom-agent");
+    }
+}
