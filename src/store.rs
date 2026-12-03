@@ -492,6 +492,23 @@ impl Store {
               sha256      TEXT NOT NULL,
               ingested_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS telemetry (
+              id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+              ts                 TEXT NOT NULL,
+              agent_id           TEXT,
+              harness            TEXT,
+              surface            TEXT NOT NULL,
+              op                 TEXT NOT NULL,
+              request_tokens     INTEGER NOT NULL DEFAULT 0,
+              response_tokens    INTEGER NOT NULL DEFAULT 0,
+              unbounded_tokens   INTEGER NOT NULL DEFAULT 0,
+              saved_tokens_exact INTEGER NOT NULL DEFAULT 0,
+              outcome            TEXT NOT NULL DEFAULT 'ok',
+              signals_json       TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry(ts);
+            CREATE INDEX IF NOT EXISTS idx_telemetry_agent ON telemetry(agent_id, ts);
             "#,
         )?;
 
@@ -541,6 +558,31 @@ impl Store {
             params![id, ts, actor, event_type, entity_id, payload_str],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Best-effort insert of one telemetry sample into `telemetry` (never fails caller ops).
+    pub fn record_telemetry(&self, rec: &crate::telemetry::TelemetryRecord) {
+        let signals_json = serde_json::to_string(&rec.signals).unwrap_or_else(|_| "{}".to_string());
+        let _ = self.conn.execute(
+            "INSERT INTO telemetry (
+                ts, agent_id, harness, surface, op,
+                request_tokens, response_tokens, unbounded_tokens, saved_tokens_exact,
+                outcome, signals_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                rec.ts,
+                rec.agent_id,
+                rec.harness,
+                rec.surface,
+                rec.op,
+                rec.request_tokens as i64,
+                rec.response_tokens as i64,
+                rec.unbounded_tokens as i64,
+                rec.saved_tokens_exact as i64,
+                rec.outcome,
+                signals_json,
+            ],
+        );
     }
 
     pub fn sweep_leases(&self, now: DateTime<Utc>) -> Result<(), AppError> {

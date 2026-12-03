@@ -224,12 +224,22 @@ fn auto_join_instructions(
             child_repos.join(", ")
         )
     };
-    Some(format!(
+    let instructions = format!(
         "This repository is coordinated with parley and you are registered as `{}`. \
          Call `parley_brief` before exploring or editing, claim files/lanes with `parley_claim` \
          before editing, and finish with `parley_handoff` + `parley_leave`. {peers_line}{child_line}",
         me.agent_id
-    ))
+    );
+    engine.record_telemetry(crate::telemetry::TelemetryRecord::simple(
+        "mcp",
+        "mcp.initialize",
+        Some(&me.agent_id),
+        Some(&me.harness),
+        0,
+        crate::util::estimate_tokens(&instructions),
+        "ok",
+    ));
+    Some(instructions)
 }
 
 fn resolve_target_cwd(session_cwd: &Path, workspace: Option<&str>) -> Result<PathBuf, AppError> {
@@ -300,7 +310,45 @@ fn handle_request(
             Ok(result)
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/list" => {
+            let tools = tool_definitions();
+            let payload = json!({ "tools": tools });
+            let cwd_abs =
+                std::fs::canonicalize(&*session_cwd).unwrap_or_else(|_| session_cwd.to_path_buf());
+            let git = crate::git::detect_git_context(&cwd_abs);
+            if let Ok((enabled, has_db)) = crate::hook::is_parley_enabled_without_creating(
+                &cwd_abs,
+                git.as_ref(),
+                store_override,
+            ) {
+                if enabled && has_db {
+                    if let Ok(engine) = Engine::open(&cwd_abs, store_override) {
+                        let (aid, hid) = engine
+                            .identity(default_agent, default_harness)
+                            .map(|(a, h)| (Some(a), Some(h)))
+                            .unwrap_or_else(|_| {
+                                (
+                                    default_agent.map(str::to_string),
+                                    default_harness.map(str::to_string),
+                                )
+                            });
+                        let resp_tokens = serde_json::to_string(&payload)
+                            .map(|s| crate::util::estimate_tokens(&s))
+                            .unwrap_or(0);
+                        engine.record_telemetry(crate::telemetry::TelemetryRecord::simple(
+                            "mcp",
+                            "mcp.tools_list",
+                            aid.as_deref(),
+                            hid.as_deref(),
+                            0,
+                            resp_tokens,
+                            "ok",
+                        ));
+                    }
+                }
+            }
+            Ok(payload)
+        }
         "tools/call" => {
             let name = params
                 .get("name")
@@ -355,6 +403,15 @@ fn call_tool(
         .or(default_harness);
     let workspace_override = opt_str(&args, "workspace");
 
+    let req_tokens = serde_json::to_string(&args)
+        .map(|s| crate::util::estimate_tokens(&s))
+        .unwrap_or(0);
+    let mut brief_meta: Option<(String, String, crate::brief::BriefTelemetryMeta)> = None;
+    let mut op_signals: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut caller_identity: Option<(String, String)> = None;
+    let mut opened_engine: Option<Engine> = None;
+
     let res: Result<Value, AppError> = (|| {
         let target_cwd = resolve_target_cwd(session_cwd, workspace_override.as_deref())?;
         if name == "parley_discover" {
@@ -363,6 +420,7 @@ fn call_tool(
             return Ok(json!({ "projects": projects }));
         }
         let engine = Engine::open(&target_cwd, store_override)?;
+        caller_identity = engine.identity(agent_override, harness_override).ok();
 
         let mut val = match name {
             "parley_brief" => {
@@ -378,7 +436,7 @@ fn call_tool(
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize);
                 let ack = args.get("ack").and_then(|v| v.as_bool()).unwrap_or(true);
-                let brief = engine.brief(
+                let (brief, meta) = engine.brief_with_meta(
                     agent_override,
                     harness_override,
                     model,
@@ -386,11 +444,16 @@ fn call_tool(
                     summary,
                     parent_agent_id,
                     scope,
-                    mode,
+                    mode.clone(),
                     since_seq,
                     max_tokens,
                     ack,
                 )?;
+                let norm_h = caller_identity
+                    .as_ref()
+                    .map(|(_, h)| h.clone())
+                    .unwrap_or_else(|| "-".to_string());
+                brief_meta = Some((mode, norm_h, meta));
                 serde_json::to_value(&brief).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
             }
             "parley_claim" => {
@@ -414,6 +477,16 @@ fn call_tool(
                             strict,
                             false,
                         )?;
+                        if !r.conflicts.is_empty() {
+                            op_signals.insert("conflicts_detected".into(), r.conflicts.len());
+                        }
+                        if !r.protected_warnings.is_empty() {
+                            op_signals
+                                .insert("protected_warnings".into(), r.protected_warnings.len());
+                        }
+                        if !r.lane_warnings.is_empty() {
+                            op_signals.insert("lane_warnings".into(), r.lane_warnings.len());
+                        }
                         serde_json::to_value(&r).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
                     }
                     "release" => {
@@ -591,6 +664,9 @@ fn call_tool(
                             ratify,
                             false,
                         )?;
+                        if outcome.ratified_fact.is_some() {
+                            op_signals.insert("proposals_ratified".into(), 1);
+                        }
                         Ok(serde_json::to_value(&outcome)
                             .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?)
                     }
@@ -629,6 +705,9 @@ fn call_tool(
                     &watch_globs,
                     on_handoff,
                 )?;
+                if !res.woke_up {
+                    op_signals.insert("wait_timeout".into(), 1);
+                }
                 serde_json::to_value(&res).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
             }
             "parley_handoff" => {
@@ -667,6 +746,12 @@ fn call_tool(
                         })?;
                         let h =
                             engine.accept_handoff(agent_override, harness_override, &handoff_id)?;
+                        if caller_identity
+                            .as_ref()
+                            .is_some_and(|(aid, _)| h.from != *aid)
+                        {
+                            op_signals.insert("handoffs_accepted".into(), 1);
+                        }
                         Ok(json!({ "handoff": h }))
                     }
                     "dismiss" => {
@@ -713,12 +798,59 @@ fn call_tool(
                 }
             }
         }
+        opened_engine = Some(engine);
         Ok(val)
     })();
 
-    match res {
+    let out = match res {
         Ok(val) => {
             let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+            let resp_tokens = crate::util::estimate_tokens(&text);
+            if let Some(ref engine) = opened_engine {
+                let rec = if let Some((mode, norm_h, meta)) = brief_meta {
+                    let aid = caller_identity
+                        .as_ref()
+                        .map(|(a, _)| a.as_str())
+                        .or(agent_override)
+                        .unwrap_or("anonymous");
+                    crate::telemetry::TelemetryRecord::from_brief(
+                        "mcp",
+                        "mcp.parley_brief",
+                        aid,
+                        &norm_h,
+                        &mode,
+                        req_tokens,
+                        resp_tokens,
+                        &meta,
+                    )
+                } else {
+                    let aid = caller_identity
+                        .as_ref()
+                        .map(|(a, _)| a.as_str())
+                        .or(agent_override);
+                    let hid = caller_identity
+                        .as_ref()
+                        .map(|(_, h)| h.as_str())
+                        .or(harness_override);
+                    let outcome = if op_signals.contains_key("wait_timeout") {
+                        "timeout"
+                    } else {
+                        "ok"
+                    };
+                    let mut rec = crate::telemetry::TelemetryRecord::simple(
+                        "mcp",
+                        &format!("mcp.{name}"),
+                        aid,
+                        hid,
+                        req_tokens,
+                        resp_tokens,
+                        outcome,
+                    );
+                    rec.signals = op_signals;
+                    rec
+                };
+                engine.record_telemetry(rec);
+            }
             json!({
                 "content": [{ "type": "text", "text": text }],
                 "structuredContent": val,
@@ -739,13 +871,44 @@ fn call_tool(
             };
             let text =
                 serde_json::to_string_pretty(&err_payload).unwrap_or_else(|_| err.to_string());
+            let resp_tokens = crate::util::estimate_tokens(&text);
+            if name != "parley_discover" {
+                if let Ok(target_cwd) =
+                    resolve_target_cwd(session_cwd, workspace_override.as_deref())
+                {
+                    if let Ok(engine) = Engine::open(&target_cwd, store_override) {
+                        let ident = engine.identity(agent_override, harness_override).ok();
+                        let aid = ident.as_ref().map(|(a, _)| a.as_str()).or(agent_override);
+                        let hid = ident.as_ref().map(|(_, h)| h.as_str()).or(harness_override);
+                        let (outcome, conflict_cnt) = match &err {
+                            AppError::StrictConflict { conflicts, .. } => {
+                                ("blocked", conflicts.len().max(1))
+                            }
+                            _ => ("error", 0),
+                        };
+                        engine.record_telemetry(
+                            crate::telemetry::TelemetryRecord::simple(
+                                "mcp",
+                                &format!("mcp.{name}"),
+                                aid,
+                                hid,
+                                req_tokens,
+                                resp_tokens,
+                                outcome,
+                            )
+                            .with_signal("conflicts_detected", conflict_cnt),
+                        );
+                    }
+                }
+            }
             json!({
                 "content": [{ "type": "text", "text": text }],
                 "structuredContent": err_payload,
                 "isError": true
             })
         }
-    }
+    };
+    out
 }
 
 fn parse_resource_uri(uri: &str) -> (&str, Option<String>) {

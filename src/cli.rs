@@ -103,6 +103,9 @@ pub enum Commands {
     /// Check store, SQLite journal mode, git discovery, and harness integration
     Doctor(DoctorArgs),
 
+    /// Show Parley token spend and positive coordination impact (`--all` across repos)
+    Stats(StatsArgs),
+
     /// Discover Parley-coordinated repositories nearby and across the machine registry
     Discover(DiscoverArgs),
 
@@ -111,6 +114,19 @@ pub enum Commands {
 
     /// Start synchronous JSON-RPC 2.0 stdio MCP server
     Mcp,
+}
+
+#[derive(Debug, Args)]
+pub struct StatsArgs {
+    /// Aggregate telemetry across all discovered Parley-coordinated repositories
+    #[arg(long)]
+    pub all: bool,
+    /// Time window filter (e.g. 24h, 7d, 30m, all, or RFC3339 timestamp)
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Override HOME directory for registry lookup (for testing)
+    #[arg(long)]
+    pub home: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -610,6 +626,20 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 s
             });
         }
+        Commands::Stats(ref args) if args.all => {
+            let since_iso = crate::telemetry::parse_since_window(args.since.as_deref())?;
+            let cfg = crate::config::Config::load(Some(cwd)).unwrap_or_default();
+            let report = crate::telemetry::summarize_all_projects(
+                cwd,
+                args.home.as_deref(),
+                args.since.as_deref(),
+                since_iso.as_deref(),
+                &cfg.telemetry,
+            );
+            return format_output(cli.format, &report, || {
+                crate::telemetry::format_multi_stats_md(&report)
+            });
+        }
         Commands::Discover(args) => {
             let target = args.path.as_deref().unwrap_or(cwd);
             let projects =
@@ -670,7 +700,9 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
     match cli.command {
         Commands::Brief(args) => {
             let ack = !args.no_ack || args.ack;
-            let resp = engine.brief(
+            let (agent_id, norm_h) = engine.identity(agent, harness)?;
+            let mode_used = args.mode.clone();
+            let (resp, meta) = engine.brief_with_meta(
                 agent,
                 harness,
                 args.model,
@@ -683,7 +715,18 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.max_tokens,
                 ack,
             )?;
-            format_output(cli.format, &resp, || format_brief_markdown(&resp))
+            let rendered = format_output(cli.format, &resp, || format_brief_markdown(&resp))?;
+            engine.record_telemetry(crate::telemetry::TelemetryRecord::from_brief(
+                "cli",
+                "cli.brief",
+                &agent_id,
+                &norm_h,
+                &mode_used,
+                0,
+                crate::util::estimate_tokens(&rendered),
+                &meta,
+            ));
+            Ok(rendered)
         }
         Commands::Join(args) => {
             let sess = engine.join(
@@ -695,7 +738,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.parent_agent_id.as_deref(),
                 args.ttl,
             )?;
-            format_output(cli.format, &sess, || {
+            let rendered = format_output(cli.format, &sess, || {
                 format!(
                     "Joined session `{}` (harness: {}, branch: {}, lease_expires_at: {})\n",
                     sess.agent_id,
@@ -703,10 +746,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     sess.branch.as_deref().unwrap_or("-"),
                     sess.lease_expires_at
                 )
-            })
+            })?;
+            record_cli_simple(&engine, agent, harness, "cli.join", &rendered, "ok", &[]);
+            Ok(rendered)
         }
         Commands::Claim(args) => {
-            let res = engine.claim(
+            let res = match engine.claim(
                 agent,
                 harness,
                 args.globs,
@@ -716,8 +761,28 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.force,
                 args.strict,
                 args.check_only,
-            )?;
-            format_output(cli.format, &res, || {
+            ) {
+                Ok(r) => r,
+                Err(err @ AppError::StrictConflict { .. }) => {
+                    let cnt = if let AppError::StrictConflict { ref conflicts, .. } = err {
+                        conflicts.len().max(1)
+                    } else {
+                        1
+                    };
+                    record_cli_simple(
+                        &engine,
+                        agent,
+                        harness,
+                        "cli.claim",
+                        &err.to_string(),
+                        "blocked",
+                        &[("conflicts_detected", cnt)],
+                    );
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
+            let rendered = format_output(cli.format, &res, || {
                 let mut out = String::new();
                 if let Some(ref c) = res.claim {
                     out.push_str(&format!(
@@ -760,7 +825,21 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     }
                 }
                 out
-            })
+            })?;
+            record_cli_simple(
+                &engine,
+                agent,
+                harness,
+                "cli.claim",
+                &rendered,
+                "ok",
+                &[
+                    ("conflicts_detected", res.conflicts.len()),
+                    ("protected_warnings", res.protected_warnings.len()),
+                    ("lane_warnings", res.lane_warnings.len()),
+                ],
+            );
+            Ok(rendered)
         }
         Commands::Release(args) => {
             if !args.all && args.globs.is_empty() {
@@ -775,9 +854,11 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             };
             let released = engine.release(agent, harness, globs, args.all)?;
             let payload = serde_json::json!({ "released_ids": released });
-            format_output(cli.format, &payload, || {
+            let rendered = format_output(cli.format, &payload, || {
                 format!("Released {} claim(s).\n", released.len())
-            })
+            })?;
+            record_cli_simple(&engine, agent, harness, "cli.release", &rendered, "ok", &[]);
+            Ok(rendered)
         }
         Commands::Task(args) => match args.sub {
             TaskSubcommand::Add {
@@ -818,12 +899,14 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     Some(durable),
                     allow_secret_like,
                 )?;
-                format_output(cli.format, &task, || {
+                let rendered = format_output(cli.format, &task, || {
                     format!(
                         "Task `{}` ({}) [{}]: {}\n",
                         task.id, task.kind, task.status, task.title
                     )
-                })
+                })?;
+                record_cli_simple(&engine, agent, harness, "cli.task", &rendered, "ok", &[]);
+                Ok(rendered)
             }
             TaskSubcommand::Update {
                 id,
@@ -863,12 +946,14 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     if durable { Some(true) } else { None },
                     allow_secret_like,
                 )?;
-                format_output(cli.format, &task, || {
+                let rendered = format_output(cli.format, &task, || {
                     format!(
                         "Task `{}` ({}) [{}]: {}\n",
                         task.id, task.kind, task.status, task.title
                     )
-                })
+                })?;
+                record_cli_simple(&engine, agent, harness, "cli.task", &rendered, "ok", &[]);
+                Ok(rendered)
             }
             TaskSubcommand::List { all } => {
                 let tasks = engine.store.list_tasks(all)?;
@@ -926,7 +1011,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.durable,
                 args.allow_secret_like,
             )?;
-            format_output(cli.format, &fact, || {
+            let rendered = format_output(cli.format, &fact, || {
                 format!(
                     "Recorded{} fact `{}` (`{}`){}\n",
                     if fact.pinned { " pinned" } else { "" },
@@ -937,7 +1022,9 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                         .map(|s| format!(" superseding `{s}`"))
                         .unwrap_or_default()
                 )
-            })
+            })?;
+            record_cli_simple(&engine, agent, harness, "cli.fact", &rendered, "ok", &[]);
+            Ok(rendered)
         }
         Commands::Msg(args) => {
             let body = args.body.join(" ");
@@ -952,7 +1039,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.reply_to,
                 args.allow_secret_like,
             )?;
-            format_output(cli.format, &msg, || {
+            let rendered = format_output(cli.format, &msg, || {
                 format!(
                     "Sent message #{} [{}] to `{}`{}\n",
                     msg.seq,
@@ -963,7 +1050,9 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                         .map(|t| format!(" (thread `{t}`)"))
                         .unwrap_or_default()
                 )
-            })
+            })?;
+            record_cli_simple(&engine, agent, harness, "cli.msg", &rendered, "ok", &[]);
+            Ok(rendered)
         }
         Commands::Propose(args) => match args.sub {
             ProposeSubcommand::Create {
@@ -988,12 +1077,14 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     durable,
                     allow_secret_like,
                 )?;
-                format_output(cli.format, &p, || {
+                let rendered = format_output(cli.format, &p, || {
                     format!(
                         "Proposal `{}` [{}] opened (thread `{}`): {}\n",
                         p.id, p.status, p.thread_id, p.title
                     )
-                })
+                })?;
+                record_cli_simple(&engine, agent, harness, "cli.propose", &rendered, "ok", &[]);
+                Ok(rendered)
             }
             ProposeSubcommand::Vote {
                 id,
@@ -1013,7 +1104,8 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     ratify,
                     allow_secret_like,
                 )?;
-                format_output(cli.format, &outcome, || {
+                let ratified_sig = usize::from(outcome.ratified_fact.is_some());
+                let rendered = format_output(cli.format, &outcome, || {
                     let mut md = format!(
                         "Proposal `{}` is now [{}] (round {}/{}){}\n",
                         outcome.proposal.id,
@@ -1030,7 +1122,17 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                         md.push_str(&format!("Hint: {hint}\n"));
                     }
                     md
-                })
+                })?;
+                record_cli_simple(
+                    &engine,
+                    agent,
+                    harness,
+                    "cli.propose",
+                    &rendered,
+                    "ok",
+                    &[("proposals_ratified", ratified_sig)],
+                );
+                Ok(rendered)
             }
             ProposeSubcommand::List { all } => {
                 let list = engine.store.list_proposals(!all)?;
@@ -1059,7 +1161,8 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 &args.watch_globs,
                 args.on_handoff,
             )?;
-            format_output(cli.format, &res, || {
+            let timed_out = !res.woke_up;
+            let rendered = format_output(cli.format, &res, || {
                 if res.woke_up {
                     let mut out = format!(
                         "Woke up at seq {} ({} message(s), {} release(s), {} handoff(s))\n",
@@ -1090,7 +1193,17 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                         res.latest_seq
                     )
                 }
-            })
+            })?;
+            record_cli_simple(
+                &engine,
+                agent,
+                harness,
+                "cli.wait",
+                &rendered,
+                if timed_out { "timeout" } else { "ok" },
+                &[("wait_timeout", usize::from(timed_out))],
+            );
+            Ok(rendered)
         }
         Commands::Handoff(args) => match args.sub {
             HandoffSubcommand::Create {
@@ -1127,28 +1240,44 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     durable,
                     allow_secret_like,
                 )?;
-                format_output(cli.format, &h, || {
+                let rendered = format_output(cli.format, &h, || {
                     format!(
                         "Created handoff `{}` (durable: {}): {}\n",
                         h.id, h.durable, h.summary
                     )
-                })
+                })?;
+                record_cli_simple(&engine, agent, harness, "cli.handoff", &rendered, "ok", &[]);
+                Ok(rendered)
             }
             HandoffSubcommand::Accept { id } => {
+                let caller = engine.identity(agent, harness).ok().map(|(a, _)| a);
                 let h = engine.accept_handoff(agent, harness, &id)?;
-                format_output(cli.format, &h, || {
+                let cross_peer = usize::from(caller.as_deref().is_some_and(|a| h.from != a));
+                let rendered = format_output(cli.format, &h, || {
                     format!(
                         "Accepted handoff `{}` by `{}`\n",
                         h.id,
                         h.accepted_by.as_deref().unwrap_or("-")
                     )
-                })
+                })?;
+                record_cli_simple(
+                    &engine,
+                    agent,
+                    harness,
+                    "cli.handoff",
+                    &rendered,
+                    "ok",
+                    &[("handoffs_accepted", cross_peer)],
+                );
+                Ok(rendered)
             }
             HandoffSubcommand::Dismiss { id } => {
                 let h = engine.dismiss_handoff(agent, harness, &id)?;
-                format_output(cli.format, &h, || {
+                let rendered = format_output(cli.format, &h, || {
                     format!("Dismissed handoff `{}` (now `{}`)\n", h.id, h.status)
-                })
+                })?;
+                record_cli_simple(&engine, agent, harness, "cli.handoff", &rendered, "ok", &[]);
+                Ok(rendered)
             }
             HandoffSubcommand::List { all } => {
                 let list = engine.store.list_handoffs(!all)?;
@@ -1181,13 +1310,22 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 "released_claims": released,
                 "status": "left"
             });
-            format_output(cli.format, &payload, || {
+            let rendered = format_output(cli.format, &payload, || {
                 format!("Session `{agent_id}` left ({released} claim(s) released).\n")
-            })
+            })?;
+            record_cli_simple(&engine, agent, harness, "cli.leave", &rendered, "ok", &[]);
+            Ok(rendered)
         }
         Commands::Status => {
             let report = engine.status()?;
             format_output(cli.format, &report, || format_status_md(&report))
+        }
+        Commands::Stats(args) => {
+            let since_iso = crate::telemetry::parse_since_window(args.since.as_deref())?;
+            let summary = engine.telemetry_summary(since_iso.as_deref());
+            format_output(cli.format, &summary, || {
+                crate::telemetry::format_stats_md(&summary)
+            })
         }
         Commands::Watch(args) => {
             if args.once {
@@ -1204,7 +1342,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             let intent = args
                 .intent
                 .unwrap_or_else(|| format!("with-lock: {}", args.command.join(" ")));
-            engine.claim(
+            if let Err(err) = engine.claim(
                 agent,
                 harness,
                 args.targets.clone(),
@@ -1214,7 +1352,20 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 false,
                 true,
                 false,
-            )?;
+            ) {
+                if let AppError::StrictConflict { ref conflicts, .. } = err {
+                    record_cli_simple(
+                        &engine,
+                        agent,
+                        harness,
+                        "cli.with_lock",
+                        &err.to_string(),
+                        "blocked",
+                        &[("conflicts_detected", conflicts.len().max(1))],
+                    );
+                }
+                return Err(err);
+            }
 
             let status_res = std::process::Command::new(&args.command[0])
                 .args(&args.command[1..])
@@ -1225,8 +1376,10 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
 
             let status = status_res?;
             if status.success() {
+                record_cli_simple(&engine, agent, harness, "cli.with_lock", "", "ok", &[]);
                 Ok(String::new())
             } else {
+                record_cli_simple(&engine, agent, harness, "cli.with_lock", "", "error", &[]);
                 Err(AppError::ChildExit(status.code().unwrap_or(1)))
             }
         }
@@ -1242,6 +1395,33 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         | Commands::Hook(_)
         | Commands::Mcp => unreachable!(),
     }
+}
+
+fn record_cli_simple(
+    engine: &Engine,
+    agent: Option<&str>,
+    harness: Option<&str>,
+    op: &str,
+    response_text: &str,
+    outcome: &str,
+    signals: &[(&str, usize)],
+) {
+    let ident = engine.identity(agent, harness).ok();
+    let aid = ident.as_ref().map(|(a, _)| a.as_str()).or(agent);
+    let hid = ident.as_ref().map(|(_, h)| h.as_str()).or(harness);
+    let mut rec = crate::telemetry::TelemetryRecord::simple(
+        "cli",
+        op,
+        aid,
+        hid,
+        0,
+        crate::util::estimate_tokens(response_text),
+        outcome,
+    );
+    for (k, v) in signals {
+        rec = rec.with_signal(k, *v);
+    }
+    engine.record_telemetry(rec);
 }
 
 fn format_output<T: serde::Serialize, F: FnOnce() -> String>(
@@ -1260,12 +1440,20 @@ fn format_output<T: serde::Serialize, F: FnOnce() -> String>(
 fn format_status_md(s: &StatusReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "## parley status\n- Project ID: `{}`\n- Store: `{}` ({})\n- Branch: `{}`\n- Latest seq: `{}`\n",
+        "## parley status\n- Project ID: `{}`\n- Store: `{}` ({})\n- Branch: `{}`\n- Latest seq: `{}`\n- Token Impact: spend `-{}`, brief_saved `+{}`, modeled_saved `+{}`, est_net `{}`\n",
         s.project_id,
         s.store_dir,
         s.journal_mode,
         s.branch.as_deref().unwrap_or("-"),
-        s.latest_seq
+        s.latest_seq,
+        crate::telemetry::format_compact_tokens(s.telemetry.spend.total_tokens as i64),
+        crate::telemetry::format_compact_tokens(
+            s.telemetry.impact.brief_compression_saved_tokens as i64
+        ),
+        crate::telemetry::format_compact_tokens(
+            s.telemetry.impact.modeled_avoided_rework_tokens as i64
+        ),
+        crate::telemetry::format_compact_tokens(s.telemetry.estimated_net_tokens),
     ));
     out.push_str(&format!("\n### Sessions ({})\n", s.sessions.len()));
     for sess in &s.sessions {

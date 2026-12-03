@@ -21,6 +21,7 @@ pub struct Config {
     pub lanes: BTreeMap<String, Vec<String>>,
     pub protected: ProtectedConfig,
     pub docs: Vec<DocRef>,
+    pub telemetry: TelemetryConfig,
 }
 
 impl Default for Config {
@@ -38,6 +39,7 @@ impl Default for Config {
             lanes: BTreeMap::new(),
             protected: ProtectedConfig::default(),
             docs: Vec::new(),
+            telemetry: TelemetryConfig::default(),
         }
     }
 }
@@ -173,6 +175,30 @@ impl Default for ProposalsConfig {
 pub struct ProtectedConfig {
     pub globs: Vec<String>,
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    pub tokens_per_conflict: usize,
+    pub tokens_per_handoff: usize,
+    pub tokens_per_fact: usize,
+    pub tokens_per_message: usize,
+    pub tokens_per_reality_warning: usize,
+    pub tokens_per_proposal: usize,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            tokens_per_conflict: 2500,
+            tokens_per_handoff: 1500,
+            tokens_per_fact: 600,
+            tokens_per_message: 400,
+            tokens_per_reality_warning: 800,
+            tokens_per_proposal: 1200,
+        }
+    }
 }
 
 impl Config {

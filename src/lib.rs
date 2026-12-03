@@ -13,10 +13,11 @@ pub mod registry;
 pub mod security;
 pub mod setup;
 pub mod store;
+pub mod telemetry;
 pub mod util;
 pub mod watch;
 
-use crate::brief::{build_brief, BriefRequest};
+use crate::brief::{build_brief_with_meta, BriefRequest, BriefTelemetryMeta};
 use crate::config::Config;
 use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
@@ -63,6 +64,7 @@ pub struct StatusReport {
     pub proposals: Vec<Proposal>,
     pub handoffs: Vec<Handoff>,
     pub recent_messages: Vec<Message>,
+    pub telemetry: crate::telemetry::TelemetrySummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,6 +84,7 @@ pub struct WatchSnapshot {
     pub recent_events: Vec<Event>,
     pub cursors: BTreeMap<String, i64>,
     pub dirty_files: Vec<String>,
+    pub telemetry: crate::telemetry::TelemetrySummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -249,8 +252,39 @@ impl Engine {
         max_tokens: Option<usize>,
         ack: bool,
     ) -> Result<BriefResponse, AppError> {
+        self.brief_with_meta(
+            agent_override,
+            harness,
+            model,
+            task_id,
+            summary,
+            parent_agent_id,
+            scope,
+            mode,
+            since_seq,
+            max_tokens,
+            ack,
+        )
+        .map(|(resp, _)| resp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn brief_with_meta(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        model: Option<String>,
+        task_id: Option<String>,
+        summary: Option<String>,
+        parent_agent_id: Option<String>,
+        scope: Vec<String>,
+        mode: String,
+        since_seq: Option<i64>,
+        max_tokens: Option<usize>,
+        ack: bool,
+    ) -> Result<(BriefResponse, BriefTelemetryMeta), AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
-        let resp = build_brief(
+        let res = build_brief_with_meta(
             &self.store,
             &self.config,
             self.git.as_ref(),
@@ -273,7 +307,7 @@ impl Engine {
             },
         )?;
         self.touch_registry();
-        Ok(resp)
+        Ok(res)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -735,6 +769,21 @@ impl Engine {
         );
     }
 
+    pub fn record_telemetry(&self, rec: crate::telemetry::TelemetryRecord) {
+        self.store.record_telemetry(&rec);
+    }
+
+    pub fn telemetry_summary(&self, since_iso: Option<&str>) -> crate::telemetry::TelemetrySummary {
+        let root = self.repo_root().map(|p| p.to_string_lossy().into_owned());
+        crate::telemetry::summarize_store_read_only(
+            &self.store_dir,
+            Some(&self.project_id),
+            root.as_deref(),
+            since_iso,
+            &self.config.telemetry,
+        )
+    }
+
     pub fn status(&self) -> Result<StatusReport, AppError> {
         if let Some(root) = self.repo_root() {
             let _ = durable::ingest_durable(&self.store, root);
@@ -755,6 +804,7 @@ impl Engine {
             proposals: self.store.list_proposals(false)?,
             handoffs: self.store.list_handoffs(false)?,
             recent_messages: self.store.list_messages_since(since)?,
+            telemetry: self.telemetry_summary(None),
         })
     }
 
@@ -791,6 +841,7 @@ impl Engine {
                 .repo_root()
                 .map(crate::git::worktree_dirty_paths)
                 .unwrap_or_default(),
+            telemetry: self.telemetry_summary(None),
         })
     }
 

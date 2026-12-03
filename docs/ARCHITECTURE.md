@@ -137,7 +137,15 @@ Default TTLs: `session_ttl_seconds = 1200`, `claim_ttl_seconds = 1200`, `stale_g
 
 ---
 
-## 8. Security & Secret Hygiene
+## 8. Token Spend & Coordination Impact Telemetry
+
+- **Exact Spend & Compression Accounting**: Every MCP, CLI, and enabled hook call records request/response tokens (`~4 chars/token`) plus brief pre-truncation/unscoped `unbounded_tokens` and `saved_tokens_exact = unbounded - bounded`, alongside inefficiency counters (`empty_briefs`, `wait_timeouts`, `truncated_briefs`).
+- **Positive Impact Signals**: Captures `silent_hook_checks` (solo or conflict-free hooks emitting zero stdout), `docs_filtered_out`, prevented conflicts, accepted cross-peer handoffs, delivered cross-peer pinned facts/messages/requests, `stop_inbox_catches`, reality warnings, and ratified proposals. Avoided rework is modeled separately via `[telemetry]` weights in `.parley/config.toml` so exact vs. modeled ROI stay transparent.
+- **Read-Only Historical Backfill & Dashboards**: `parley stats [--all] [--since <window>]` and `parley watch` open `state.db` read-only and backfill older pre-telemetry events from the `events` log when live telemetry is absent or partial.
+
+---
+
+## 9. Security & Secret Hygiene
 
 - Scans `statement`, `body`, `title`, `acceptance`, `repro_cmd`, `summary`, `remaining`, `risks`, and `note` fields against AWS keys, GitHub tokens, OpenAI/Anthropic keys, PEM private keys, `Bearer` tokens, and credentialed URLs.
 - Supports `reject` (exit code `4`, default), `redact` (`[REDACTED:<kind>]`), or `warn`.
