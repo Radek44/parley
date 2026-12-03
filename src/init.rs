@@ -533,7 +533,7 @@ fn ensure_gitignore_line(
     } else {
         String::new()
     };
-    if existing.lines().any(|l| l.trim() == line) {
+    if gitignore_has_pattern(&existing, line) {
         return Ok(());
     }
     let updated = if existing.is_empty() {
@@ -548,4 +548,52 @@ fn ensure_gitignore_line(
     }
     actions.push(format!("add `{line}` to {}", path.display()));
     Ok(())
+}
+
+/// Normalizes a gitignore pattern for equivalence checks: `/.parley/local/`,
+/// `.parley/local/`, and `.parley/local` all refer to the same root-level entry
+/// for a pattern containing a slash.
+fn normalize_gitignore_pattern(p: &str) -> &str {
+    p.trim().trim_start_matches('/').trim_end_matches('/')
+}
+
+fn gitignore_has_pattern(existing: &str, line: &str) -> bool {
+    let want = normalize_gitignore_pattern(line);
+    existing
+        .lines()
+        .map(normalize_gitignore_pattern)
+        .any(|l| !l.is_empty() && l == want)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gitignore_pattern_variants_are_equivalent() {
+        for existing in [
+            "/.parley/local/\n",
+            ".parley/local/\n",
+            ".parley/local\n",
+            "  /.parley/local  \n",
+        ] {
+            assert!(
+                gitignore_has_pattern(existing, ".parley/local/"),
+                "{existing:?} should match"
+            );
+        }
+        assert!(!gitignore_has_pattern("/.parley/\n", ".parley/local/"));
+        assert!(!gitignore_has_pattern("", ".parley/local/"));
+    }
+
+    #[test]
+    fn ensure_gitignore_line_does_not_duplicate_anchored_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "target/\n/.parley/local/\n").unwrap();
+        let mut actions = Vec::new();
+        ensure_gitignore_line(dir.path(), ".parley/local/", false, &mut actions).unwrap();
+        assert!(actions.is_empty());
+        let after = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert_eq!(after, "target/\n/.parley/local/\n");
+    }
 }
