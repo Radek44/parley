@@ -384,12 +384,12 @@ fn current_list_len(snap: &WatchSnapshot, tab: usize) -> usize {
 }
 
 fn clamp_selection(snap: &WatchSnapshot, state: &mut WatchState) {
-    for tab in 0..TAB_TITLES.len() {
+    for (tab, selected) in state.selected.iter_mut().enumerate().take(TAB_TITLES.len()) {
         let len = current_list_len(snap, tab);
         if len == 0 {
-            state.selected[tab] = 0;
-        } else if state.selected[tab] >= len {
-            state.selected[tab] = len - 1;
+            *selected = 0;
+        } else if *selected >= len {
+            *selected = len - 1;
         }
     }
 }
