@@ -1,0 +1,50 @@
+schema_version = 2
+
+[storage]
+mode = "local"
+
+[leases]
+session_ttl_seconds = 1200
+claim_ttl_seconds = 1200
+stale_grace_seconds = 600
+
+[brief]
+default_max_tokens = 900
+delta_max_tokens = 300
+git_cache_ttl_seconds = 5
+
+[claims]
+enforcement = "advisory"
+
+[security]
+scan_secrets = true
+secret_action = "reject"
+
+[sync]
+cross_machine_mode = "branch"
+orphan_branch = "parley-sync"
+
+[proposals]
+default_max_rounds = 3
+
+[lanes]
+tui = ["src/watch.rs"]
+core = ["src/store.rs", "src/model.rs", "src/brief.rs", "src/util.rs", "src/durable.rs", "src/security.rs"]
+cli-mcp = ["src/cli.rs", "src/mcp.rs", "src/lib.rs", "src/main.rs", "src/setup.rs", "src/init.rs"]
+tests-docs = ["tests/**", "docs/**", "README.md"]
+
+[protected]
+globs = ["Cargo.toml", "src/model.rs", "docs/PROTOCOL.md"]
+note = "Shared manifest/schema/protocol contract — open a parley_propose or coordinate before editing."
+
+[[docs]]
+path = "docs/ARCHITECTURE.md"
+summary = "Hybrid SQLite/durable storage, 6-tier brief, leases, lanes, and consensus architecture"
+
+[[docs]]
+path = "docs/PROTOCOL.md"
+summary = "Canonical JSON schemas, CLI contract, exit codes, and stdio MCP server specification"
+
+[[docs]]
+path = "docs/HARNESS_INTEGRATION.md"
+summary = "Cross-harness setup for Antigravity, Codex, Claude Code, and Cursor"

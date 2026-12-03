@@ -1,0 +1,24 @@
+{
+  "hooks": {
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "command": "parley leave --harness claude-code",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "parley brief --harness claude-code --format md",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}
