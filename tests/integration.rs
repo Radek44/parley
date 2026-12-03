@@ -888,7 +888,7 @@ fn test_stdio_mcp_server_end_to_end() {
         }),
     );
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
 
     let brief_resp = send_and_recv(
         &mut stdin,
@@ -3592,4 +3592,400 @@ fn test_stats_backfills_legacy_db_without_telemetry_table() {
     let one_val: Value = serde_json::from_str(&one_out).unwrap();
     assert_eq!(one_val["source"], "event_backfill");
     assert!(one_val["impact"]["proposals_ratified"].as_u64().unwrap() >= 1);
+}
+
+fn write_executable_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).unwrap();
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+#[test]
+fn test_cross_harness_spawn_wait_send_retrigger_and_stop() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let target_dir = tmp.path().join("target-folder");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let fake_home = tmp.path().join("parley-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+    let target_str = target_dir.to_string_lossy().into_owned();
+    let target_canon = std::fs::canonicalize(&target_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let mock_claude = tmp.path().join("mock-claude.sh");
+    let args_log = tmp.path().join("claude-args.log");
+    write_executable_script(
+        &mock_claude,
+        &format!(
+            r#"#!/usr/bin/env sh
+pwd >> "{0}"
+printf '%s\n' "$*" >> "{0}"
+case " $* " in
+  *" --resume "*)
+    echo '{{"type":"result","session_id":"claude-sid-1","result":"Follow-up complete on thread"}}'
+    ;;
+  *)
+    echo '{{"type":"result","session_id":"claude-sid-1","result":"Initial analysis done"}}'
+    ;;
+esac
+"#,
+            args_log.display()
+        ),
+    );
+
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    std::fs::write(
+        repo.join(".parley/config.toml"),
+        format!(
+            "schema_version = 2\n\n[harnesses.claude-code]\nbin = \"{}\"\ncapabilities = [\"architecture\", \"review\"]\n",
+            mock_claude.display()
+        ),
+    )
+    .unwrap();
+    git(&repo, &["add", ".parley/config.toml"]);
+    git(&repo, &["commit", "-m", "add mock claude harness"]);
+    assert_eq!(
+        run_parley_env(&repo, &["enable"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+
+    // Spawn worker asynchronously targeting separate `target-folder`.
+    let (code, spawn_out, err) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-orch",
+            "--harness",
+            "codex",
+            "spawn",
+            "--to",
+            "claude-code",
+            "--workspace",
+            &target_str,
+            "--role",
+            "reviewer",
+            "Inspect target folder",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let spawned: Value = serde_json::from_str(&spawn_out).unwrap();
+    let worker_agent = spawned["agent_id"].as_str().unwrap().to_string();
+    let thread_id = spawned["thread_id"].as_str().unwrap().to_string();
+    assert_eq!(spawned["workspace"], target_canon);
+
+    // Wait on worker's thread until detached runner posts turn-1 reply.
+    let (code, wait_out, err) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-orch",
+            "--harness",
+            "codex",
+            "wait",
+            "--thread",
+            &thread_id,
+            "--since-seq",
+            "0",
+            "--timeout",
+            "15",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let wait_val: Value = serde_json::from_str(&wait_out).unwrap();
+    assert!(wait_val["woke_up"] == true, "{wait_val}");
+    assert!(
+        wait_val["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["from"] == worker_agent
+                && m["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Initial analysis done")),
+        "{wait_val}"
+    );
+
+    // Verify `parley workers` reflects idle turn 1 & captured native_session_id.
+    let (code, w_out, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "workers"],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let workers: Value = serde_json::from_str(&w_out).unwrap();
+    let w0 = workers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["agent_id"] == worker_agent)
+        .unwrap();
+    assert_eq!(w0["status"], "idle");
+    assert_eq!(w0["turns"], 1);
+    assert_eq!(w0["native_session_id"], "claude-sid-1");
+
+    // Re-trigger via MCP `parley_agent(action: "send", wait: true)`.
+    let mut child = Command::new(bin())
+        .current_dir(&repo)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .env("PARLEY_HOME", &home_str)
+        .args(["--agent", "codex-orch", "--harness", "codex", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+    writeln!(stdin, "{}", serde_json::to_string(&init).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+
+    let send_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "parley_agent",
+            "arguments": {
+                "action": "send",
+                "worker_id": worker_agent,
+                "message": "Now verify edge case",
+                "wait": true
+            }
+        }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&send_req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    drop(stdin);
+    let _ = child.wait();
+
+    let send_resp: Value = serde_json::from_str(&line).unwrap();
+    let w_after = &send_resp["result"]["structuredContent"]["worker"];
+    assert_eq!(w_after["turns"], 2, "{send_resp}");
+    assert_eq!(w_after["status"], "idle", "{send_resp}");
+    assert_eq!(
+        w_after["last_output"], "Follow-up complete on thread",
+        "{send_resp}"
+    );
+
+    let logged = std::fs::read_to_string(&args_log).unwrap();
+    assert!(
+        logged.contains(&target_canon),
+        "expected cwd={target_canon} in {logged}"
+    );
+    assert!(
+        logged.contains("--resume claude-sid-1"),
+        "expected --resume claude-sid-1 in {logged}"
+    );
+
+    // Have worker hold a claim, then verify `parley workers --stop` marks stopped & releases claim.
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                &worker_agent,
+                "--harness",
+                "claude-code",
+                "claim",
+                "src/x.rs"
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+    let (code, stop_out, err) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-orch",
+            "--harness",
+            "codex",
+            "workers",
+            "--stop",
+            &worker_agent,
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let stop_val: Value = serde_json::from_str(&stop_out).unwrap();
+    assert_eq!(stop_val["status"], "stopped");
+    let st = status_json(&repo);
+    assert!(
+        st["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["agent_id"] != worker_agent || c["status"] != "active"),
+        "{st}"
+    );
+}
+
+#[test]
+fn test_capabilities_auto_routing_and_queued_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let fake_home = tmp.path().join("parley-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+
+    let mock_rust = tmp.path().join("mock-rust.sh");
+    write_executable_script(
+        &mock_rust,
+        "#!/usr/bin/env sh\necho '{\"session_id\":\"rust-s1\",\"result\":\"Audited unsafe block\"}'\n",
+    );
+
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    std::fs::write(
+        repo.join(".parley/config.toml"),
+        format!(
+            "schema_version = 2\n\n[harnesses.rust-specialist]\nbin = \"{}\"\ncapabilities = [\"rust-unsafe-audit\", \"tokio\"]\nspawn_args = [\"{{workspace}}\", \"{{prompt}}\"]\n",
+            mock_rust.display()
+        ),
+    )
+    .unwrap();
+    git(&repo, &["add", ".parley/config.toml"]);
+    git(&repo, &["commit", "-m", "add custom rust specialist"]);
+    assert_eq!(
+        run_parley_env(&repo, &["enable"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+
+    // Peer joins declaring role and capabilities.
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "claude-arch",
+                "--harness",
+                "claude-code",
+                "join",
+                "--role",
+                "architect",
+                "--capability",
+                "security",
+                "--capability",
+                "review",
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+
+    let (code, cap_out, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "capabilities"],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let caps: Value = serde_json::from_str(&cap_out).unwrap();
+    let rust_drv = caps["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["harness"] == "rust-specialist")
+        .expect("rust-specialist in capabilities");
+    assert_eq!(rust_drv["available"], true);
+    assert_eq!(rust_drv["mode"], "custom");
+    let peer = caps["active_peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["agent_id"] == "claude-arch")
+        .unwrap();
+    assert_eq!(peer["role"], "architect");
+
+    // Auto-route by capability (`--capability rust-unsafe-audit`).
+    let (code, sp_out, err) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "claude-arch",
+            "--harness",
+            "claude-code",
+            "spawn",
+            "--capability",
+            "rust-unsafe-audit",
+            "--wait",
+            "Audit src/lib.rs",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let sp: Value = serde_json::from_str(&sp_out).unwrap();
+    assert_eq!(sp["harness"], "rust-specialist");
+    assert_eq!(sp["status"], "idle");
+    assert_eq!(sp["turns"], 1);
+    assert_eq!(sp["last_output"], "Audited unsafe block");
+
+    // Queued fallback for interactive harness (`--queue`) creates task + targeted thread msg.
+    let (code, q_out, err) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "claude-arch",
+            "--harness",
+            "claude-code",
+            "spawn",
+            "--to",
+            "antigravity",
+            "--queue",
+            "Check visual layout in browser",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let q: Value = serde_json::from_str(&q_out).unwrap();
+    assert_eq!(q["status"], "queued");
+    assert!(q["task_id"].as_str().unwrap().starts_with("REQ-"));
+    let q_agent = q["agent_id"].as_str().unwrap();
+
+    // Target peer calling `parley brief` sees both the queued request and unread thread msg.
+    let (code, b_out, err) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            q_agent,
+            "--harness",
+            "antigravity",
+            "brief",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let b: Value = serde_json::from_str(&b_out).unwrap();
+    assert!(b["unread_messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["body"] == "Check visual layout in browser"));
 }

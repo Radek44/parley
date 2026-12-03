@@ -1,6 +1,7 @@
 pub mod brief;
 pub mod cli;
 pub mod config;
+pub mod driver;
 pub mod durable;
 pub mod error;
 pub mod git;
@@ -23,7 +24,8 @@ use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
 use crate::identity::{detect_harness_from_env, normalize_harness, resolve_agent_id};
 use crate::model::{
-    BriefResponse, Event, Fact, Handoff, Message, Proposal, ProposalVoteOutcome, Session, Task,
+    BriefResponse, CapabilitiesReport, Event, Fact, Handoff, Message, PeerSummary, Proposal,
+    ProposalVoteOutcome, Session, Task, Worker,
 };
 use crate::store::{
     derive_project_id, resolve_store_dir, ClaimAcquireRequest, ClaimAcquireResult,
@@ -33,6 +35,26 @@ use crate::store::{
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// Input specification for spawning a cross-harness worker (`parley spawn` / `parley_agent`).
+#[derive(Debug, Clone, Default)]
+pub struct SpawnWorkerRequest {
+    pub agent_override: Option<String>,
+    pub harness_override: Option<String>,
+    pub target_harness: Option<String>,
+    pub capability: Option<String>,
+    pub workspace: Option<String>,
+    pub agent_id: Option<String>,
+    pub role: Option<String>,
+    pub capabilities: Vec<String>,
+    pub model: Option<String>,
+    pub task_id: Option<String>,
+    pub worktree_branch: Option<String>,
+    pub permission_mode: Option<String>,
+    pub prompt: String,
+    pub queue: bool,
+    pub wait: bool,
+}
 
 /// High-level coordination engine shared by the `parley` CLI and stdio MCP server.
 pub struct Engine {
@@ -64,6 +86,8 @@ pub struct StatusReport {
     pub proposals: Vec<Proposal>,
     pub handoffs: Vec<Handoff>,
     pub recent_messages: Vec<Message>,
+    #[serde(default)]
+    pub workers: Vec<Worker>,
     pub telemetry: crate::telemetry::TelemetrySummary,
 }
 
@@ -84,6 +108,8 @@ pub struct WatchSnapshot {
     pub recent_events: Vec<Event>,
     pub cursors: BTreeMap<String, i64>,
     pub dirty_files: Vec<String>,
+    #[serde(default)]
+    pub workers: Vec<Worker>,
     pub telemetry: crate::telemetry::TelemetrySummary,
 }
 
@@ -773,6 +799,445 @@ impl Engine {
         self.store.record_telemetry(&rec);
     }
 
+    pub fn set_profile(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        role: Option<&str>,
+        capabilities: &[String],
+    ) -> Result<(), AppError> {
+        if role.is_none() && capabilities.is_empty() {
+            return Ok(());
+        }
+        let (agent_id, _) = self.identity(agent_override, harness)?;
+        self.store
+            .set_session_profile(&agent_id, role, capabilities)
+    }
+
+    pub fn capabilities(&self) -> Result<CapabilitiesReport, AppError> {
+        let harnesses = driver::list_harness_capabilities(&self.config);
+        let sessions = self.store.list_sessions(false)?;
+        let active_peers = sessions
+            .into_iter()
+            .map(|s| PeerSummary {
+                agent_id: s.agent_id,
+                harness: s.harness,
+                model: s.model,
+                branch: s.branch,
+                task_id: s.task_id,
+                parent_agent_id: s.parent_agent_id,
+                role: s.role,
+                capabilities: s.capabilities,
+                status: s.status,
+                claims: Vec::new(),
+            })
+            .collect();
+        let workers = self.store.list_workers(false)?;
+        Ok(CapabilitiesReport {
+            harnesses,
+            active_peers,
+            workers,
+        })
+    }
+
+    pub fn list_workers(&self, include_stopped: bool) -> Result<Vec<Worker>, AppError> {
+        self.store.list_workers(include_stopped)
+    }
+
+    pub fn get_worker(&self, id_or_agent: &str) -> Result<Option<Worker>, AppError> {
+        self.store.get_worker(id_or_agent)
+    }
+
+    fn effective_config_for_workspace(&self, workspace: &Path) -> Config {
+        let mut merged = Config::load(Some(workspace)).unwrap_or_else(|_| self.config.clone());
+        for (k, v) in &self.config.harnesses {
+            merged
+                .harnesses
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+        merged
+    }
+
+    pub fn spawn_worker(&self, req: SpawnWorkerRequest) -> Result<Worker, AppError> {
+        let (parent_id, _) = self.identity(
+            req.agent_override.as_deref(),
+            req.harness_override.as_deref(),
+        )?;
+        let base_ws = match req
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => {
+                let pb = PathBuf::from(p);
+                if pb.is_absolute() {
+                    pb
+                } else {
+                    self.cwd.join(pb)
+                }
+            }
+            None => self.repo_root().unwrap_or(&self.cwd).to_path_buf(),
+        };
+        if !base_ws.is_dir() {
+            return Err(AppError::InvalidInput(format!(
+                "worker workspace `{}` does not exist or is not a directory",
+                base_ws.display()
+            )));
+        }
+        let target_ws = if let Some(ref br) = req.worktree_branch {
+            let repo_for_wt = detect_git_context(&base_ws)
+                .map(|g| g.repo_root)
+                .or_else(|| self.repo_root().map(Path::to_path_buf))
+                .unwrap_or_else(|| base_ws.clone());
+            driver::create_isolated_worktree(&repo_for_wt, br)?
+        } else {
+            std::fs::canonicalize(&base_ws).unwrap_or(base_ws)
+        };
+
+        let merged_cfg = self.effective_config_for_workspace(&target_ws);
+        let target_harness = if let Some(h) = req
+            .target_harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            normalize_harness(Some(h))
+        } else if let Some(cap) = req
+            .capability
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            driver::select_harness_for_capability(&merged_cfg, cap)?
+        } else {
+            return Err(AppError::InvalidInput(
+                "specify `harness` or `capability` to spawn a worker".into(),
+            ));
+        };
+
+        let drv = driver::resolve_driver(&merged_cfg, &target_harness);
+        let worker_id = crate::util::new_ulid();
+        let short_suffix: String = worker_id
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let agent_id = req
+            .agent_id
+            .unwrap_or_else(|| format!("{target_harness}-w-{short_suffix}"));
+        if self.store.get_worker(&agent_id)?.is_some() {
+            return Err(AppError::InvalidInput(format!(
+                "worker agent `{agent_id}` already exists; pass a unique `agent_id` or use `parley send`"
+            )));
+        }
+
+        let target_git = detect_git_context(&target_ws);
+        let target_branch = target_git.and_then(|g| g.branch);
+        let thread_id = format!("agent-{}", worker_id.to_ascii_lowercase());
+        let caps = if !req.capabilities.is_empty() {
+            req.capabilities
+        } else {
+            drv.profile.capabilities.clone()
+        };
+        let is_queued = req.queue || !drv.available;
+
+        let task_id = if let Some(tid) = req.task_id {
+            Some(tid)
+        } else if is_queued {
+            let auto_task = self.store.upsert_task(
+                TaskUpsertRequest {
+                    id: Some(format!(
+                        "REQ-{}",
+                        &worker_id[worker_id.len().saturating_sub(6)..]
+                    )),
+                    kind: Some("request".to_string()),
+                    title: Some(format!(
+                        "Cross-harness dispatch to `{agent_id}` ({target_harness})"
+                    )),
+                    status: Some("open".to_string()),
+                    owner: Some(agent_id.clone()),
+                    scope: None,
+                    repro_cmd: None,
+                    depends_on: None,
+                    acceptance: None,
+                    doc_refs: None,
+                    durable: Some(false),
+                    updated_by: parent_id.clone(),
+                    allow_secret_like: false,
+                },
+                self.repo_root(),
+            )?;
+            Some(auto_task.id)
+        } else {
+            None
+        };
+
+        let log_path = self
+            .store_dir
+            .join("workers")
+            .join(format!("{agent_id}.log"))
+            .to_string_lossy()
+            .into_owned();
+        let now_str = crate::util::fmt_ts(crate::util::now_utc());
+        let worker = Worker {
+            id: worker_id.clone(),
+            agent_id: agent_id.clone(),
+            harness: target_harness.clone(),
+            model: req.model.or_else(|| drv.profile.default_model.clone()),
+            role: req.role,
+            capabilities: caps.clone(),
+            parent_agent_id: parent_id.clone(),
+            workspace: target_ws.to_string_lossy().into_owned(),
+            branch: target_branch.clone(),
+            thread_id: thread_id.clone(),
+            task_id: task_id.clone(),
+            native_session_id: None,
+            pid: None,
+            status: if is_queued {
+                "queued".to_string()
+            } else {
+                "running".to_string()
+            },
+            turns: 0,
+            permission_mode: req
+                .permission_mode
+                .or_else(|| drv.profile.default_permission_mode.clone()),
+            last_prompt: Some(req.prompt.clone()),
+            last_output: None,
+            last_error: None,
+            log_path: Some(log_path),
+            created_at: now_str.clone(),
+            updated_at: now_str,
+        };
+
+        // Pre-register the worker as a peer session with its parent and capabilities.
+        let _ = self.store.upsert_session(
+            &agent_id,
+            &target_harness,
+            worker.model.as_deref(),
+            &worker.workspace,
+            worker.branch.as_deref(),
+            worker.task_id.as_deref(),
+            Some("cross-harness worker"),
+            Some(&parent_id),
+            None,
+            false,
+        );
+        let _ = self
+            .store
+            .set_session_profile(&agent_id, worker.role.as_deref(), &caps);
+
+        let worker = self.store.create_worker(&worker)?;
+
+        // Post initial prompt on the shared coordination thread.
+        let _ = self.store.send_message(MessageSendRequest {
+            from: parent_id.clone(),
+            to: vec![format!("@{agent_id}")],
+            kind: if is_queued {
+                "question".to_string()
+            } else {
+                "info".to_string()
+            },
+            body: req.prompt.clone(),
+            refs: Vec::new(),
+            thread_id: Some(thread_id),
+            reply_to: None,
+            allow_secret_like: false,
+        });
+        self.touch_registry();
+
+        if is_queued {
+            return Ok(worker);
+        }
+
+        let wrapped = driver::build_worker_prompt(&worker, &req.prompt, true);
+        let cfg_dir = self.repo_root().or(Some(self.cwd.as_path()));
+        if req.wait {
+            return self.run_worker_turn_blocking(&worker.id, &wrapped, false, cfg_dir);
+        }
+
+        let pid =
+            driver::spawn_detached_runner(&self.store_dir, cfg_dir, &worker, &wrapped, false)?;
+        self.store
+            .update_worker_running(&worker.id, pid, &req.prompt)?;
+        Ok(self.store.get_worker(&worker.id)?.unwrap_or(worker))
+    }
+
+    pub fn send_worker(
+        &self,
+        agent_override: Option<&str>,
+        harness_override: Option<&str>,
+        id_or_agent: &str,
+        message: &str,
+        wait: bool,
+    ) -> Result<Worker, AppError> {
+        let (caller_id, _) = self.identity(agent_override, harness_override)?;
+        let worker = self
+            .store
+            .get_worker(id_or_agent)?
+            .ok_or_else(|| AppError::InvalidInput(format!("worker `{id_or_agent}` not found")))?;
+        if worker.status == "running" {
+            return Err(AppError::InvalidInput(format!(
+                "worker `{}` is currently running a turn; wait on thread `{}` or check `parley workers` first",
+                worker.agent_id, worker.thread_id
+            )));
+        }
+        if worker.status == "stopped" {
+            return Err(AppError::InvalidInput(format!(
+                "worker `{}` is stopped; spawn a new worker instead",
+                worker.agent_id
+            )));
+        }
+
+        let _ = self.store.send_message(MessageSendRequest {
+            from: caller_id,
+            to: vec![format!("@{}", worker.agent_id)],
+            kind: "question".to_string(),
+            body: message.to_string(),
+            refs: Vec::new(),
+            thread_id: Some(worker.thread_id.clone()),
+            reply_to: None,
+            allow_secret_like: false,
+        });
+
+        if worker.status == "queued" {
+            return Ok(self.store.get_worker(&worker.id)?.unwrap_or(worker));
+        }
+
+        let is_resume = worker.native_session_id.is_some();
+        let wrapped = driver::build_worker_prompt(&worker, message, !is_resume);
+        let cfg_dir = self.repo_root().or(Some(self.cwd.as_path()));
+        if wait {
+            return self.run_worker_turn_blocking(&worker.id, &wrapped, is_resume, cfg_dir);
+        }
+
+        let pid =
+            driver::spawn_detached_runner(&self.store_dir, cfg_dir, &worker, &wrapped, is_resume)?;
+        self.store.update_worker_running(&worker.id, pid, message)?;
+        Ok(self.store.get_worker(&worker.id)?.unwrap_or(worker))
+    }
+
+    pub fn stop_worker(
+        &self,
+        agent_override: Option<&str>,
+        harness_override: Option<&str>,
+        id_or_agent: &str,
+    ) -> Result<Worker, AppError> {
+        let _ = self.identity(agent_override, harness_override)?;
+        let worker = self
+            .store
+            .get_worker(id_or_agent)?
+            .ok_or_else(|| AppError::InvalidInput(format!("worker `{id_or_agent}` not found")))?;
+        if let Some(pid) = worker.pid {
+            driver::terminate_pid(pid);
+        }
+        let stopped = self.store.stop_worker_record(&worker.id)?;
+        let _ = self
+            .store
+            .leave_session(&stopped.agent_id, Some("stopped by parent"));
+        self.touch_registry();
+        Ok(stopped)
+    }
+
+    pub fn run_worker_turn_blocking(
+        &self,
+        worker_id: &str,
+        prompt: &str,
+        is_resume: bool,
+        config_dir: Option<&Path>,
+    ) -> Result<Worker, AppError> {
+        let worker = self
+            .store
+            .get_worker(worker_id)?
+            .ok_or_else(|| AppError::InvalidInput(format!("worker `{worker_id}` not found")))?;
+        let mut merged_cfg = self.effective_config_for_workspace(Path::new(&worker.workspace));
+        if let Some(dir) = config_dir {
+            if let Ok(caller_cfg) = Config::load(Some(dir)) {
+                for (k, v) in caller_cfg.harnesses {
+                    merged_cfg.harnesses.entry(k).or_insert(v);
+                }
+            }
+        }
+        let outcome =
+            driver::execute_worker_turn(&worker, &merged_cfg, &self.store_dir, prompt, is_resume);
+
+        let new_status = if outcome.success { "idle" } else { "failed" };
+        let updated = self.store.update_worker_turn_result(
+            &worker.id,
+            new_status,
+            outcome.native_session_id.as_deref(),
+            if outcome.output.is_empty() {
+                None
+            } else {
+                Some(outcome.output.as_str())
+            },
+            outcome.error.as_deref(),
+            outcome.success,
+        )?;
+
+        // Renew session and post response back to parent on the worker's coordination thread.
+        let _ = self.store.upsert_session(
+            &updated.agent_id,
+            &updated.harness,
+            updated.model.as_deref(),
+            &updated.workspace,
+            updated.branch.as_deref(),
+            updated.task_id.as_deref(),
+            Some("cross-harness worker"),
+            Some(&updated.parent_agent_id),
+            None,
+            false,
+        );
+        let reply_body = if outcome.success {
+            outcome.output.clone()
+        } else {
+            format!(
+                "Worker turn failed: {}",
+                outcome
+                    .error
+                    .as_deref()
+                    .unwrap_or("unknown execution error")
+            )
+        };
+        if let Err(err) = self.store.send_message(MessageSendRequest {
+            from: updated.agent_id.clone(),
+            to: vec![format!("@{}", updated.parent_agent_id)],
+            kind: if outcome.success {
+                "info".to_string()
+            } else {
+                "blocker".to_string()
+            },
+            body: reply_body.clone(),
+            refs: Vec::new(),
+            thread_id: Some(updated.thread_id.clone()),
+            reply_to: None,
+            allow_secret_like: true,
+        }) {
+            eprintln!(
+                "parley worker {}: send_message error: {err}",
+                updated.agent_id
+            );
+        }
+        self.record_telemetry(crate::telemetry::TelemetryRecord::simple(
+            "worker",
+            if is_resume {
+                "worker.resume"
+            } else {
+                "worker.spawn"
+            },
+            Some(&updated.agent_id),
+            Some(&updated.harness),
+            crate::util::estimate_tokens(prompt),
+            crate::util::estimate_tokens(&reply_body),
+            if outcome.success { "ok" } else { "error" },
+        ));
+        self.touch_registry();
+        Ok(updated)
+    }
+
     pub fn telemetry_summary(&self, since_iso: Option<&str>) -> crate::telemetry::TelemetrySummary {
         let root = self.repo_root().map(|p| p.to_string_lossy().into_owned());
         crate::telemetry::summarize_store_read_only(
@@ -804,6 +1269,7 @@ impl Engine {
             proposals: self.store.list_proposals(false)?,
             handoffs: self.store.list_handoffs(false)?,
             recent_messages: self.store.list_messages_since(since)?,
+            workers: self.store.list_workers(true)?,
             telemetry: self.telemetry_summary(None),
         })
     }
@@ -841,6 +1307,7 @@ impl Engine {
                 .repo_root()
                 .map(crate::git::worktree_dirty_paths)
                 .unwrap_or_default(),
+            workers: self.store.list_workers(false)?,
             telemetry: self.telemetry_summary(None),
         })
     }

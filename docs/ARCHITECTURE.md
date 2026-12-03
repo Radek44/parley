@@ -145,7 +145,14 @@ Default TTLs: `session_ttl_seconds = 1200`, `claim_ttl_seconds = 1200`, `stale_g
 
 ---
 
-## 9. Security & Secret Hygiene
+## 9. Cross-Harness Agent Dispatch & Persistent Threads
+
+- **Capability Profiles (`[harnesses.*]`) & Peer Advertising**: Built-in drivers (`claude-code`, `codex`, `antigravity`, `cursor`) plus user/repo `[harnesses.*]` profiles (`~/.parley/harnesses.toml` and `.parley/config.toml`) declare specializations alongside live session `role` and `capabilities`. `parley capabilities` / `parley_agent(action: "capabilities")` lets any agent route work by `--capability` or inspect active specialists.
+- **Persistent Multi-Turn Threads Across Harnesses**: `parley spawn` / `parley_agent(action: "spawn")` launches a detached runner (`claude -p --output-format json` / `--resume`, `codex exec --json` / `exec resume`, or custom templated CLIs) inside the target folder or an isolated git worktree, storing the harness's `native_session_id` in SQLite (`workers` table) and posting turn results back to `@<parent>` on a dedicated Parley `thread_id` so `parley wait` wakes immediately. Follow-up `parley send` calls resume the same remote session across turns; interactive harnesses without headless CLIs fall back cleanly to `queued` tasks + targeted thread messages.
+
+---
+
+## 10. Security & Secret Hygiene
 
 - Scans `statement`, `body`, `title`, `acceptance`, `repro_cmd`, `summary`, `remaining`, `risks`, and `note` fields against AWS keys, GitHub tokens, OpenAI/Anthropic keys, PEM private keys, `Bearer` tokens, and credentialed URLs.
 - Supports `reject` (exit code `4`, default), `redact` (`[REDACTED:<kind>]`), or `warn`.

@@ -270,6 +270,8 @@ pub fn build_brief_with_meta(
                     branch: s.branch.clone(),
                     task_id: s.task_id.clone(),
                     parent_agent_id: s.parent_agent_id.clone(),
+                    role: s.role.clone(),
+                    capabilities: s.capabilities.clone(),
                     status: s.status.clone(),
                     claims: peer_claims,
                 }
@@ -966,8 +968,18 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                     .collect::<Vec<_>>()
                     .join("; ")
             };
+            let role_part = p
+                .role
+                .as_deref()
+                .map(|r| format!(", role: `{r}`"))
+                .unwrap_or_default();
+            let caps_part = if p.capabilities.is_empty() {
+                String::new()
+            } else {
+                format!(", skills: [{}]", p.capabilities.join(", "))
+            };
             out.push_str(&format!(
-                "- **{}** ({}, status: `{}`, branch: `{}`, task: `{}`): {}\n",
+                "- **{}** ({}{role_part}{caps_part}, status: `{}`, branch: `{}`, task: `{}`): {}\n",
                 p.agent_id, p.harness, p.status, branch, task, claims_str
             ));
         }

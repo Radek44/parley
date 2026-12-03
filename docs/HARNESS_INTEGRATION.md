@@ -96,7 +96,21 @@ Global `parley mcp` instances inspect the caller's working directory on `initial
 1. **MCP Config**: Register `parley mcp --harness antigravity`.
 2. **Portable Skill (`.agents/skills/parley/SKILL.md`)**: Installed by `parley init --skill`.
 
-### 3.4 Generic / Shell-Only Harnesses
+### 3.4 Cross-Harness Delegation (`parley spawn` / `parley send` / `parley_agent`)
+
+Agents in one harness can delegate specialized tasks to agents in another harness (e.g., Antigravity -> Codex for test/implementation sprints, Codex -> Claude Code for architectural review, or any peer -> Antigravity for browser QA) and iterate across multiple turns:
+
+```bash
+parley capabilities
+parley spawn --to codex --workspace ../other-repo "Write integration tests for auth refresh"
+parley wait --thread <thread_id> --timeout 60
+parley send codex-w-a1b2 --wait "Also test expired refresh tokens"
+parley workers --stop codex-w-a1b2
+```
+
+Configure custom binaries, models, permission modes, or template CLIs under `[harnesses.<name>]` in `<repo>/.parley/config.toml` or `~/.parley/harnesses.toml`.
+
+### 3.5 Generic / Shell-Only Harnesses
 
 ```bash
 parley brief --harness other --format md

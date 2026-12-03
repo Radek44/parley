@@ -96,6 +96,13 @@ parley wait --watch-glob src/auth/** --on-handoff --timeout 30
 parley handoff create --summary "Rotation complete" --verified-cmd "cargo test" --durable
 parley leave
 
+# Cross-harness delegation, specialization routing & persistent multi-turn threads
+parley capabilities
+parley spawn --to codex --workspace ../other-repo "Add integration tests for API client"
+parley spawn --capability debugging --worktree-branch fix/race "Investigate flaky test"
+parley send codex-w-a1b2 --wait "Now run cargo test --offline and report"
+parley workers
+
 # Live human monitoring TUI (single repo, multi-repo lobby, and one-shot snapshot)
 parley watch
 parley watch --all

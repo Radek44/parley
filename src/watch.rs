@@ -269,6 +269,22 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
         }
     }
 
+    if !snap.workers.is_empty() {
+        out.push_str("\n### Workers\n");
+        for w in &snap.workers {
+            out.push_str(&format!(
+                "- `{}` ({}) [{}] turns={} parent=`{}` thread=`{}` ws=`{}`\n",
+                w.agent_id,
+                w.harness,
+                w.status,
+                w.turns,
+                w.parent_agent_id,
+                w.thread_id,
+                w.workspace
+            ));
+        }
+    }
+
     out
 }
 
@@ -772,6 +788,11 @@ fn render_header(
         .iter()
         .filter(|t| t.kind == "request" && t.status != "done" && t.status != "cancelled")
         .count();
+    let live_workers = snap
+        .workers
+        .iter()
+        .filter(|w| matches!(w.status.as_str(), "running" | "idle" | "queued"))
+        .count();
     let unclaimed_cnt = unclaimed_dirty_files(snap).len();
 
     let mut spans = vec![
@@ -840,6 +861,12 @@ fn render_header(
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::raw(" "));
+    }
+    if live_workers > 0 {
+        spans.push(Span::styled(
+            format!("wkr:{live_workers}  "),
+            Style::default().fg(Color::Cyan),
+        ));
     }
     if unclaimed_cnt > 0 {
         spans.push(Span::styled(

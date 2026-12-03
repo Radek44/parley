@@ -109,6 +109,22 @@ pub enum Commands {
     /// Discover Parley-coordinated repositories nearby and across the machine registry
     Discover(DiscoverArgs),
 
+    /// List harness capabilities, specializations, active peers, and workers
+    Capabilities,
+
+    /// Delegate work to an agent in another harness (or by capability) in a target workspace
+    Spawn(SpawnArgs),
+
+    /// Send a follow-up message to re-trigger a cross-harness worker on its existing session
+    Send(SendArgs),
+
+    /// List, inspect logs, or stop cross-harness workers
+    Workers(WorkersArgs),
+
+    /// Internal detached worker runner
+    #[command(name = "_worker-run", hide = true)]
+    WorkerRun(WorkerRunArgs),
+
     /// Run silent-when-solo harness lifecycle hooks
     Hook(HookArgs),
 
@@ -247,6 +263,12 @@ pub struct BriefArgs {
     pub summary: Option<String>,
     #[arg(long = "parent")]
     pub parent_agent_id: Option<String>,
+    /// Declared role for this session (e.g. reviewer, implementer, architect)
+    #[arg(long)]
+    pub role: Option<String>,
+    /// Declared specialization/capability tags (repeatable)
+    #[arg(long = "capability")]
+    pub capabilities: Vec<String>,
     /// Advance read cursor (default: true)
     #[arg(long, conflicts_with = "no_ack")]
     pub ack: bool,
@@ -266,7 +288,91 @@ pub struct JoinArgs {
     #[arg(long = "parent")]
     pub parent_agent_id: Option<String>,
     #[arg(long)]
+    pub role: Option<String>,
+    #[arg(long = "capability")]
+    pub capabilities: Vec<String>,
+    #[arg(long)]
     pub ttl: Option<i64>,
+}
+
+#[derive(Debug, Args)]
+pub struct SpawnArgs {
+    /// Target harness (`claude-code`, `codex`, `antigravity`, `cursor`, or custom profile)
+    #[arg(long = "to", alias = "target-harness")]
+    pub to_harness: Option<String>,
+    /// Auto-select harness matching this capability (e.g. `debugging`, `tests`, `browser-qa`)
+    #[arg(long)]
+    pub capability: Option<String>,
+    /// Target directory or worktree where the worker executes
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    /// Custom agent_id for the spawned worker
+    #[arg(long = "id")]
+    pub worker_agent_id: Option<String>,
+    /// Role label for the worker
+    #[arg(long)]
+    pub role: Option<String>,
+    /// Declared capability tags for the worker (repeatable)
+    #[arg(long = "worker-capability")]
+    pub worker_capabilities: Vec<String>,
+    /// Model override for the target harness
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Link worker to an existing task ID
+    #[arg(long)]
+    pub task: Option<String>,
+    /// Create/reuse an isolated sibling git worktree on this branch
+    #[arg(long)]
+    pub worktree_branch: Option<String>,
+    /// Permission/sandbox mode passed to the harness driver
+    #[arg(long)]
+    pub permission_mode: Option<String>,
+    /// Force queued task+message mode instead of spawning a subprocess
+    #[arg(long)]
+    pub queue: bool,
+    /// Block until turn 1 finishes and print worker output
+    #[arg(long)]
+    pub wait: bool,
+    /// Prompt instructing the delegated worker
+    #[arg(required = true)]
+    pub prompt: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SendArgs {
+    /// Worker ID or worker agent_id
+    pub worker: String,
+    /// Block until the re-triggered turn finishes
+    #[arg(long)]
+    pub wait: bool,
+    /// Follow-up message/instruction sent to the worker
+    #[arg(required = true)]
+    pub message: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkersArgs {
+    /// Include stopped workers
+    #[arg(long)]
+    pub all: bool,
+    /// Terminate and release a running/idle worker by ID or agent_id
+    #[arg(long)]
+    pub stop: Option<String>,
+    /// Print recent runner log output for a worker ID or agent_id
+    #[arg(long)]
+    pub logs: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerRunArgs {
+    #[arg(long)]
+    pub worker_id: String,
+    #[arg(long)]
+    pub prompt_file: PathBuf,
+    #[arg(long)]
+    pub config_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub resume: bool,
 }
 
 #[derive(Debug, Args)]
@@ -715,6 +821,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.max_tokens,
                 ack,
             )?;
+            let _ = engine.set_profile(agent, harness, args.role.as_deref(), &args.capabilities);
             let rendered = format_output(cli.format, &resp, || format_brief_markdown(&resp))?;
             engine.record_telemetry(crate::telemetry::TelemetryRecord::from_brief(
                 "cli",
@@ -729,7 +836,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             Ok(rendered)
         }
         Commands::Join(args) => {
-            let sess = engine.join(
+            let mut sess = engine.join(
                 agent,
                 harness,
                 args.model.as_deref(),
@@ -738,6 +845,15 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.parent_agent_id.as_deref(),
                 args.ttl,
             )?;
+            if args.role.is_some() || !args.capabilities.is_empty() {
+                engine.set_profile(agent, harness, args.role.as_deref(), &args.capabilities)?;
+                if args.role.is_some() {
+                    sess.role = args.role;
+                }
+                if !args.capabilities.is_empty() {
+                    sess.capabilities = args.capabilities;
+                }
+            }
             let rendered = format_output(cli.format, &sess, || {
                 format!(
                     "Joined session `{}` (harness: {}, branch: {}, lease_expires_at: {})\n",
@@ -1387,6 +1503,89 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             let report = engine.doctor();
             format_output(cli.format, &report, || format_doctor_md(&report))
         }
+        Commands::Capabilities => {
+            let report = engine.capabilities()?;
+            let rendered = format_output(cli.format, &report, || format_capabilities_md(&report))?;
+            record_cli_simple(
+                &engine,
+                agent,
+                harness,
+                "cli.capabilities",
+                &rendered,
+                "ok",
+                &[],
+            );
+            Ok(rendered)
+        }
+        Commands::Spawn(args) => {
+            let worker = engine.spawn_worker(crate::SpawnWorkerRequest {
+                agent_override: agent.map(str::to_string),
+                harness_override: harness.map(str::to_string),
+                target_harness: args.to_harness,
+                capability: args.capability,
+                workspace: args.workspace.map(|p| p.to_string_lossy().into_owned()),
+                agent_id: args.worker_agent_id,
+                role: args.role,
+                capabilities: args.worker_capabilities,
+                model: args.model,
+                task_id: args.task,
+                worktree_branch: args.worktree_branch,
+                permission_mode: args.permission_mode,
+                prompt: args.prompt.join(" "),
+                queue: args.queue,
+                wait: args.wait,
+            })?;
+            let rendered = format_output(cli.format, &worker, || format_worker_md(&worker))?;
+            record_cli_simple(&engine, agent, harness, "cli.spawn", &rendered, "ok", &[]);
+            Ok(rendered)
+        }
+        Commands::Send(args) => {
+            let worker = engine.send_worker(
+                agent,
+                harness,
+                &args.worker,
+                &args.message.join(" "),
+                args.wait,
+            )?;
+            let rendered = format_output(cli.format, &worker, || format_worker_md(&worker))?;
+            record_cli_simple(&engine, agent, harness, "cli.send", &rendered, "ok", &[]);
+            Ok(rendered)
+        }
+        Commands::Workers(args) => {
+            if let Some(ref target) = args.stop {
+                let stopped = engine.stop_worker(agent, harness, target)?;
+                let rendered = format_output(cli.format, &stopped, || format_worker_md(&stopped))?;
+                record_cli_simple(&engine, agent, harness, "cli.workers", &rendered, "ok", &[]);
+                return Ok(rendered);
+            }
+            if let Some(ref target) = args.logs {
+                let worker = engine.get_worker(target)?.ok_or_else(|| {
+                    AppError::InvalidInput(format!("worker `{target}` not found"))
+                })?;
+                let log_contents = worker
+                    .log_path
+                    .as_deref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_else(|| "(no log output yet)\n".to_string());
+                let payload = serde_json::json!({ "worker": worker, "log": log_contents });
+                return format_output(cli.format, &payload, || log_contents.clone());
+            }
+            let workers = engine.list_workers(args.all)?;
+            let rendered = format_output(cli.format, &workers, || format_workers_md(&workers))?;
+            record_cli_simple(&engine, agent, harness, "cli.workers", &rendered, "ok", &[]);
+            Ok(rendered)
+        }
+        Commands::WorkerRun(args) => {
+            let prompt = std::fs::read_to_string(&args.prompt_file)?;
+            let _ = std::fs::remove_file(&args.prompt_file);
+            let _ = engine.run_worker_turn_blocking(
+                &args.worker_id,
+                &prompt,
+                args.resume,
+                args.config_dir.as_deref(),
+            )?;
+            Ok(String::new())
+        }
         Commands::Setup(_)
         | Commands::Init(_)
         | Commands::Enable
@@ -1395,6 +1594,96 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         | Commands::Hook(_)
         | Commands::Mcp => unreachable!(),
     }
+}
+
+fn format_capabilities_md(c: &crate::model::CapabilitiesReport) -> String {
+    let mut out = String::from("## parley capabilities\n\n### Harness Drivers\n");
+    for h in &c.harnesses {
+        let bin = h.bin_path.as_deref().unwrap_or("-");
+        let caps = if h.capabilities.is_empty() {
+            "-".to_string()
+        } else {
+            h.capabilities.join(", ")
+        };
+        let notes = h
+            .notes
+            .as_deref()
+            .map(|n| format!(" — {n}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- **{}** (`{}`, available: `{}`, bin: `{}`) | skills: [{}]{notes}\n",
+            h.harness, h.mode, h.available, bin, caps
+        ));
+    }
+    if !c.active_peers.is_empty() {
+        out.push_str("\n### Active Peers\n");
+        for p in &c.active_peers {
+            let role = p.role.as_deref().unwrap_or("-");
+            let caps = if p.capabilities.is_empty() {
+                "-".to_string()
+            } else {
+                p.capabilities.join(", ")
+            };
+            out.push_str(&format!(
+                "- `{}` ({}, role: `{}`, skills: [{}], branch: `{}`)\n",
+                p.agent_id,
+                p.harness,
+                role,
+                caps,
+                p.branch.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    if !c.workers.is_empty() {
+        out.push('\n');
+        out.push_str(&format_workers_md(&c.workers));
+    }
+    out
+}
+
+fn format_worker_md(w: &crate::model::Worker) -> String {
+    let mut out = format!(
+        "## Worker `{}` (`{}` | harness: `{}` | status: `{}` | turns: `{}`)\n\
+         - Parent: `{}` | Thread: `{}` | Workspace: `{}`\n",
+        w.agent_id, w.id, w.harness, w.status, w.turns, w.parent_agent_id, w.thread_id, w.workspace
+    );
+    if let Some(ref sid) = w.native_session_id {
+        out.push_str(&format!("- Native session: `{sid}`\n"));
+    }
+    if let Some(ref tid) = w.task_id {
+        out.push_str(&format!("- Task: `{tid}`\n"));
+    }
+    if let Some(ref output) = w.last_output {
+        out.push_str(&format!("- Last output:\n{}\n", output));
+    }
+    if let Some(ref err) = w.last_error {
+        out.push_str(&format!("- Last error: {err}\n"));
+    }
+    out
+}
+
+fn format_workers_md(workers: &[crate::model::Worker]) -> String {
+    if workers.is_empty() {
+        return "No managed workers.\n".to_string();
+    }
+    let mut out = String::from("### Managed Workers\n");
+    for w in workers {
+        out.push_str(&format!(
+            "- `{}` ({}) [{}] turns={} parent=`{}` thread=`{}` ws=`{}`{}\n",
+            w.agent_id,
+            w.harness,
+            w.status,
+            w.turns,
+            w.parent_agent_id,
+            w.thread_id,
+            w.workspace,
+            w.native_session_id
+                .as_deref()
+                .map(|s| format!(" session=`{s}`"))
+                .unwrap_or_default()
+        ));
+    }
+    out
 }
 
 fn record_cli_simple(
