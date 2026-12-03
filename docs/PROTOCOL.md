@@ -100,10 +100,11 @@ This document specifies the data formats, SQLite schema, durable Markdown format
 
 - `votes[].stance`: `"agree"` | `"counter"` | `"object"`
 - `status`: `"open"` | `"ratified"` | `"needs_human"` | `"withdrawn"`
+- Voting returns a `ProposalVoteOutcome` (`proposal`, optional `ratified_fact`, `quorum_reached`, optional `hint` when all active peers agree and ratification can be finalized).
 
 ### 2.5 `BriefResponse`
 
-Includes `agent_id`, `mode`, `cursor`, `next_cursor`, `estimated_tokens`, `truncated`, `omitted`, `conflicts`, `pinned_facts`, `open_proposals`, `peers`, `unread_messages`, `pending_handoffs`, `tasks`, `facts`, `relevant_docs`, and `reality_warnings`.
+Includes `agent_id`, `mode`, `cursor`, `next_cursor`, `estimated_tokens`, `truncated`, `omitted`, `conflicts`, `pinned_facts`, `open_proposals`, `peers`, `unread_messages`, `pending_handoffs`, `incoming_requests`, `tasks`, `facts`, `relevant_docs`, and `reality_warnings`.
 
 ---
 
@@ -190,6 +191,7 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | `parley promote <id>` | Export a live fact, task, handoff, or proposal to `.parley/`. |
 | `parley leave` | Leave session cleanly and release active claims. |
 | `parley status` | Full diagnostic view for humans. |
+| `parley watch` | Live 5-tab terminal UI (`--interval <ms>`, `--once`) to monitor peers, conversations, proposals (with `a` human ratify shortcut), tasks/requests, handoffs, and events. |
 | `parley doctor` | Inspect store health, `project_id`, WAL mode, git discovery, or global harness setup (`--global`). |
 | `parley mcp` | Start synchronous JSON-RPC 2.0 stdio MCP server with dynamic per-call `workspace` routing. |
 

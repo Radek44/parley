@@ -1,6 +1,6 @@
 [package]
 name = "parley"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Parley: local-first, harness-agnostic coordination CLI and stdio MCP server for independent AI coding agents"
 license = "MIT"
@@ -17,8 +17,10 @@ path = "src/main.rs"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.28"
 globset = "0.4"
 hex = "0.4"
+ratatui = "0.29"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

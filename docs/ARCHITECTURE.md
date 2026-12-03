@@ -90,8 +90,8 @@ Live store path precedence:
 
 ## 5. Lanes, Protected Paths & Virtual Resource Claims
 
-- **Named Lanes (`[lanes]` in `.parley/config.toml`)**: `parley claim lane:quest-data` keeps `lane:quest-data` AND expands its configured globs (e.g., `src/rpg/data/**`), so claiming a lane automatically conflicts with direct edits to files inside that lane.
-- **Virtual Resources (`resource:<slug>`)**: Non-file exclusive locks such as `resource:full-gate` or `resource:godot-gpu` serialize heavy test runs or shared hardware across harnesses and sibling clones sharing `PARLEY_DIR`.
+- **Named Lanes (`[lanes]` in `.parley/config.toml`)**: `parley claim lane:quest-data` keeps `lane:quest-data` AND expands its configured globs (e.g., `src/rpg/data/**`), so claiming a lane automatically conflicts with direct edits to files inside that lane. Glob overlap checks compare literal within-segment prefixes and suffixes (so `tests/maps*.test.js` and `tests/engine*.test.js` stay disjoint).
+- **Virtual Resources (`resource:<slug>`)**: Non-file exclusive locks such as `resource:full-gate`, `resource:godot-gpu`, or `resource:git-commit` (recommended when multiple agents share one working tree and stage lane-scoped commits) serialize heavy test runs, commits, or shared hardware across harnesses and sibling clones sharing `PARLEY_DIR`.
 - **Protected Hotspots (`[protected]` in `.parley/config.toml`)**: Claiming paths matching `protected.globs` emits a `protected_warnings` alert with the configured coordination note.
 
 ---
@@ -115,16 +115,16 @@ Default TTLs: `session_ttl_seconds = 1200`, `claim_ttl_seconds = 1200`, `stale_g
 
 - Agents open discussions with `parley_message` (`thread_id`) or `parley_propose`.
 - **`parley_wait` / `parley wait`**: Blocks efficiently (150ms SQLite poll up to `timeout_seconds`) until a peer replies in the thread or a proposal updates.
-- **Anti-Loop Escalation**: Peers vote `agree`, `counter`, or `object`. Opposing stances increment `round`. Reaching `max_rounds` (default `3`) or passing `escalate: true` transitions the proposal to `needs_human` (surfaced in Tier 1 of `parley brief`), preventing infinite agent debate loops. Ratifying with `agree` + `ratify: true` records/supersedes the keyed `Fact` automatically.
+- **Anti-Loop Escalation & Quorum Hints**: Peers vote `agree`, `counter`, or `object`. Opposing stances increment `round`. Reaching `max_rounds` (default `3`) or passing `escalate: true` transitions the proposal to `needs_human` (surfaced in Tier 1 of `parley brief`), preventing infinite agent debate loops. When all active peers vote `agree` without ratifying, `vote_proposal` emits `quorum_reached: true` and an actionable ratification `hint`. Ratifying with `agree` + `ratify: true` (or pressing `a` in `parley watch`) records/supersedes the keyed `Fact` automatically.
 
 ---
 
 ## 7. Token-Budgeted 6-Tier Brief & Scoped Docs
 
 1. **Tier 1 (Never Truncated)**: Claim `conflicts`, `pinned_facts`, `needs_human` proposals, unread `@me` `blocker` messages.
-2. **Tier 2**: Direct unread `@me` messages, `open` proposals, `pending` handoffs.
+2. **Tier 2**: Direct unread `@me` messages, `open` proposals, `pending` handoffs, and `incoming_requests` (cross-lane `kind == "request"` tasks targeting the caller or overlapping their claims/scope).
 3. **Tier 3**: Active & `stale` peers with their claims.
-4. **Tier 4**: Broadcast/topic messages + open `task` and cross-lane `request` items.
+4. **Tier 4**: Broadcast/topic messages + remaining open `task` and outbound `request` items.
 5. **Tier 5**: Non-pinned active facts + scoped `relevant_docs` pointers from `[[docs]]` in `.parley/config.toml` (only docs whose `scope` overlaps the caller's claims/scope, or empty-scope global docs).
 6. **Tier 6**: Scoped Git reality warnings (`unclaimed_dirty`, `foreign_dirty`, `stale_evidence`) across the caller's worktree and active/stale peer worktrees only.
 

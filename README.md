@@ -89,6 +89,10 @@ parley fact auth.ttl "Access tokens expire in 15m" --scope src/auth/** --pinned 
 parley propose create --key auth.alg --title "Use EdDSA" --body "Switch JWT signing to Ed25519"
 parley handoff create --summary "Rotation complete" --verified-cmd "cargo test" --durable
 parley leave
+
+# Live human monitoring TUI (and non-interactive snapshot)
+parley watch
+parley watch --once --format json
 ```
 
 ---

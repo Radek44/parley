@@ -328,6 +328,16 @@ pub struct BriefProposal {
     pub votes_summary: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProposalVoteOutcome {
+    pub proposal: Proposal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ratified_fact: Option<Fact>,
+    pub quorum_reached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
 /// Token-budgeted projection returned by `parley_brief` and `parley brief --format json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BriefResponse {
@@ -347,6 +357,8 @@ pub struct BriefResponse {
     pub peers: Vec<PeerSummary>,
     pub unread_messages: Vec<BriefMessage>,
     pub pending_handoffs: Vec<BriefHandoff>,
+    #[serde(default)]
+    pub incoming_requests: Vec<BriefTask>,
     pub tasks: Vec<BriefTask>,
     pub facts: Vec<BriefFact>,
     #[serde(default)]
