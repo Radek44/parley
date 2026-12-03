@@ -124,6 +124,7 @@ Core tables:
 - `handoffs(id, sender, recipient, task_id, branch, summary, payload_json, status, durable, created_at, accepted_by)`
 - `cursors(agent_id, last_seq, updated_at)`
 - `durable_ingest(rel_path, sha256, ingested_at)`
+- `telemetry(id, ts, agent_id, harness, surface, op, request_tokens, response_tokens, unbounded_tokens, saved_tokens_exact, outcome, signals_json)`
 
 ---
 
@@ -162,6 +163,14 @@ path = "docs/DEV.md"
 section = "Test suites"
 summary = "Full gate stages, --quick flags, and timing budgets"
 scope = []
+
+[telemetry]
+tokens_per_conflict = 2500
+tokens_per_handoff = 1500
+tokens_per_fact = 600
+tokens_per_message = 400
+tokens_per_reality_warning = 800
+tokens_per_proposal = 1200
 ```
 
 Durable records are written as one YAML-frontmatter Markdown file per record under:
@@ -198,6 +207,7 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | `parley leave` | Leave session cleanly and release active claims. |
 | `parley status` | Full diagnostic view for humans. |
 | `parley watch` | Live 5-tab terminal UI (`--interval <ms>`, `--once`, `--all` multi-repo discovery lobby) to monitor peers, conversations, proposals (with `a` human ratify shortcut), tasks/requests, handoffs, and events. |
+| `parley stats` | Token spend (negative overhead) and positive coordination impact summary (`--all` across repos, `--since <24h\|7d\|30m\|all\|RFC3339>`, `--home`). |
 | `parley doctor` | Inspect store health, `project_id`, WAL mode, git discovery, or global harness setup (`--global`). |
 | `parley mcp` | Start synchronous JSON-RPC 2.0 stdio MCP server with dynamic per-call `workspace` routing. |
 

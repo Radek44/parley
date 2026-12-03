@@ -33,13 +33,39 @@ pub struct BriefRequest {
     pub ack: bool,
 }
 
+/// Measured token/impact metadata captured when building one `BriefResponse`.
+#[derive(Debug, Clone, Default)]
+pub struct BriefTelemetryMeta {
+    pub unbounded_tokens: usize,
+    pub saved_tokens_exact: usize,
+    pub docs_filtered: usize,
+    pub cross_peer_pinned_facts: usize,
+    pub cross_peer_messages: usize,
+    pub cross_peer_handoffs: usize,
+    pub cross_peer_requests: usize,
+    pub reality_warnings: usize,
+    pub conflicts_surfaced: usize,
+    pub truncated: bool,
+    pub empty_brief: bool,
+}
+
 pub fn build_brief(
+    store: &Store,
+    config: &Config,
+    git: Option<&GitContext>,
+    cwd: &Path,
+    req: BriefRequest,
+) -> Result<BriefResponse, AppError> {
+    build_brief_with_meta(store, config, git, cwd, req).map(|(resp, _)| resp)
+}
+
+pub fn build_brief_with_meta(
     store: &Store,
     config: &Config,
     git: Option<&GitContext>,
     _cwd: &Path,
     req: BriefRequest,
-) -> Result<BriefResponse, AppError> {
+) -> Result<(BriefResponse, BriefTelemetryMeta), AppError> {
     let mode = req.mode.to_ascii_lowercase();
     if mode != "full" && mode != "delta" {
         return Err(AppError::InvalidInput(format!(
@@ -109,9 +135,13 @@ pub fn build_brief(
     let active_facts = store.list_active_facts()?;
     let mut pinned_facts: Vec<BriefFact> = Vec::new();
     let mut unpinned_raw: Vec<(u8, Fact)> = Vec::new();
+    let mut cross_peer_pinned_facts = 0usize;
 
     for f in active_facts {
         if f.pinned {
+            if f.author != req.agent_id {
+                cross_peer_pinned_facts += 1;
+            }
             pinned_facts.push(BriefFact {
                 key: f.key,
                 statement: f.statement,
@@ -291,6 +321,11 @@ pub fn build_brief(
     } else {
         select_relevant_docs(config, &caller_globs)
     };
+    let docs_filtered = if mode == "delta" && cursor > 0 {
+        0
+    } else {
+        config.docs.len().saturating_sub(all_relevant_docs.len())
+    };
 
     // Tier 6: Git Reality Reconciliation (scoped strictly to caller + active/stale peer worktrees).
     let facts_for_reality = store.list_active_facts()?;
@@ -344,6 +379,31 @@ pub fn build_brief(
     };
 
     let mut used_tokens = estimate_json_tokens(&resp).max(40);
+    let docs_unbounded_tokens: usize = if mode == "delta" && cursor > 0 {
+        0
+    } else {
+        config.docs.iter().map(estimate_json_tokens).sum()
+    };
+    let unbounded_tokens = estimate_json_tokens(&resp)
+        + tier2_direct.iter().map(estimate_json_tokens).sum::<usize>()
+        + tier2_proposals
+            .iter()
+            .map(estimate_json_tokens)
+            .sum::<usize>()
+        + all_handoffs.iter().map(estimate_json_tokens).sum::<usize>()
+        + all_incoming_requests
+            .iter()
+            .map(estimate_json_tokens)
+            .sum::<usize>()
+        + all_peers.iter().map(estimate_json_tokens).sum::<usize>()
+        + tier4_broadcast
+            .iter()
+            .map(estimate_json_tokens)
+            .sum::<usize>()
+        + all_tasks.iter().map(estimate_json_tokens).sum::<usize>()
+        + all_facts.iter().map(estimate_json_tokens).sum::<usize>()
+        + docs_unbounded_tokens
+        + all_reality.iter().map(estimate_json_tokens).sum::<usize>();
 
     // Tier 2a: Direct unread messages.
     for msg in tier2_direct {
@@ -464,6 +524,38 @@ pub fn build_brief(
     resp.truncated = !resp.omitted.is_empty();
     resp.estimated_tokens = estimate_json_tokens(&resp);
 
+    let cross_peer_messages = resp
+        .unread_messages
+        .iter()
+        .filter(|m| m.from != req.agent_id)
+        .count();
+    let cross_peer_handoffs = resp
+        .pending_handoffs
+        .iter()
+        .filter(|h| h.from != req.agent_id)
+        .count();
+    let empty_brief = mode == "delta"
+        && resp.conflicts.is_empty()
+        && resp.open_proposals.is_empty()
+        && resp.unread_messages.is_empty()
+        && resp.pending_handoffs.is_empty()
+        && resp.incoming_requests.is_empty()
+        && resp.reality_warnings.is_empty();
+
+    let meta = BriefTelemetryMeta {
+        unbounded_tokens: unbounded_tokens.max(resp.estimated_tokens),
+        saved_tokens_exact: unbounded_tokens.saturating_sub(resp.estimated_tokens),
+        docs_filtered,
+        cross_peer_pinned_facts,
+        cross_peer_messages,
+        cross_peer_handoffs,
+        cross_peer_requests: resp.incoming_requests.len(),
+        reality_warnings: resp.reality_warnings.len(),
+        conflicts_surfaced: resp.conflicts.len(),
+        truncated: resp.truncated,
+        empty_brief,
+    };
+
     if req.ack && latest_seq > cursor {
         store.advance_cursor(&req.agent_id, latest_seq)?;
     }
@@ -473,7 +565,7 @@ pub fn build_brief(
         store.write_brief_md_projection(&md);
     }
 
-    Ok(resp)
+    Ok((resp, meta))
 }
 
 fn to_brief_proposal(p: &Proposal) -> BriefProposal {

@@ -171,61 +171,70 @@ fn relation_for(cwd_abs: &Path, root_str: &str) -> &'static str {
     }
 }
 
+fn probe_and_insert_dir(
+    dir: &Path,
+    require_quick_marker: bool,
+    map: &mut BTreeMap<String, RegistryEntry>,
+) {
+    if require_quick_marker {
+        let has_marker = dir.join(".parley").join("config.toml").is_file()
+            || dir.join(".git").join("parley").join("state.db").is_file()
+            || dir.join(".git").join("parley").join("enabled").is_file();
+        if !has_marker {
+            return;
+        }
+    }
+    let git = detect_git_context(dir);
+    if !require_quick_marker && git.is_none() && !dir.join(".parley").is_dir() {
+        return;
+    }
+    let repo_root = git.as_ref().map(|g| g.repo_root.as_path()).unwrap_or(dir);
+    let cfg = Config::load(Some(repo_root)).unwrap_or_default();
+    let project_id = derive_project_id(&cfg, git.as_ref(), repo_root);
+    if map.contains_key(&project_id) {
+        return;
+    }
+    let store_dir = if let Some(ref g) = git {
+        let candidate = g.common_dir.join("parley");
+        if candidate.join("state.db").is_file() || candidate.join("enabled").is_file() {
+            candidate
+        } else {
+            g.worktree_root.join(".parley").join("local")
+        }
+    } else {
+        resolve_store_dir(None, dir, None, &cfg, &project_id, None)
+    };
+    if !is_entry_enabled(repo_root, &store_dir) {
+        return;
+    }
+    if !store_dir.join("state.db").is_file() && !repo_root.join(".parley").is_dir() {
+        return;
+    }
+    map.insert(
+        project_id.clone(),
+        RegistryEntry {
+            project_id,
+            repo_root: repo_root.to_string_lossy().into_owned(),
+            store_dir: store_dir.to_string_lossy().into_owned(),
+            branch: git.and_then(|g| g.branch),
+            active_peers: 0,
+            open_proposals: 0,
+            open_tasks: 0,
+            latest_seq: 0,
+            updated_at: fmt_ts(now_utc()),
+        },
+    );
+}
+
 fn scan_immediate_subdirs(cwd_abs: &Path, map: &mut BTreeMap<String, RegistryEntry>) {
     let Ok(entries) = std::fs::read_dir(cwd_abs) else {
         return;
     };
     for dir_entry in entries.flatten() {
         let sub = dir_entry.path();
-        if !sub.is_dir() {
-            continue;
+        if sub.is_dir() {
+            probe_and_insert_dir(&sub, true, map);
         }
-        let has_marker = sub.join(".parley").join("config.toml").is_file()
-            || sub.join(".git").join("parley").join("state.db").is_file()
-            || sub.join(".git").join("parley").join("enabled").is_file();
-        if !has_marker {
-            continue;
-        }
-        let git = detect_git_context(&sub);
-        let repo_root = git
-            .as_ref()
-            .map(|g| g.repo_root.as_path())
-            .unwrap_or(sub.as_path());
-        let cfg = Config::load(Some(repo_root)).unwrap_or_default();
-        let project_id = derive_project_id(&cfg, git.as_ref(), repo_root);
-        if map.contains_key(&project_id) {
-            continue;
-        }
-        let store_dir = if let Some(ref g) = git {
-            let candidate = g.common_dir.join("parley");
-            if candidate.join("state.db").is_file() || candidate.join("enabled").is_file() {
-                candidate
-            } else {
-                g.worktree_root.join(".parley").join("local")
-            }
-        } else {
-            resolve_store_dir(None, &sub, None, &cfg, &project_id, None)
-        };
-        if !is_entry_enabled(repo_root, &store_dir) {
-            continue;
-        }
-        if !store_dir.join("state.db").is_file() && !repo_root.join(".parley").is_dir() {
-            continue;
-        }
-        map.insert(
-            project_id.clone(),
-            RegistryEntry {
-                project_id,
-                repo_root: repo_root.to_string_lossy().into_owned(),
-                store_dir: store_dir.to_string_lossy().into_owned(),
-                branch: git.and_then(|g| g.branch),
-                active_peers: 0,
-                open_proposals: 0,
-                open_tasks: 0,
-                latest_seq: 0,
-                updated_at: fmt_ts(now_utc()),
-            },
-        );
     }
 }
 
@@ -240,6 +249,7 @@ pub fn discover_projects(
         .map(|p| load_registry(&p).projects)
         .unwrap_or_default();
 
+    probe_and_insert_dir(&cwd_abs, false, &mut map);
     scan_immediate_subdirs(&cwd_abs, &mut map);
 
     let mut out = Vec::new();

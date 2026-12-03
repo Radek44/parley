@@ -132,6 +132,18 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
         open_reqs,
         snap.store_dir
     ));
+    out.push_str(&format!(
+        "- Token Impact (`{}`): spend `-{}`, brief_saved `+{}`, modeled_saved `+{}`, est_net `{}`\n",
+        snap.telemetry.source,
+        crate::telemetry::format_compact_tokens(snap.telemetry.spend.total_tokens as i64),
+        crate::telemetry::format_compact_tokens(
+            snap.telemetry.impact.brief_compression_saved_tokens as i64
+        ),
+        crate::telemetry::format_compact_tokens(
+            snap.telemetry.impact.modeled_avoided_rework_tokens as i64
+        ),
+        crate::telemetry::format_compact_tokens(snap.telemetry.estimated_net_tokens),
+    ));
     let unclaimed = unclaimed_dirty_files(snap);
     if !unclaimed.is_empty() {
         out.push_str(&format!(
@@ -801,6 +813,21 @@ fn render_header(
                 Color::Magenta
             } else {
                 Color::Gray
+            }),
+        ),
+        Span::styled(
+            format!(
+                "tok:-{}/+{} (net {})  ",
+                crate::telemetry::format_compact_tokens(snap.telemetry.spend.total_tokens as i64),
+                crate::telemetry::format_compact_tokens(
+                    snap.telemetry.impact.estimated_total_saved_tokens as i64
+                ),
+                crate::telemetry::format_compact_tokens(snap.telemetry.estimated_net_tokens),
+            ),
+            Style::default().fg(if snap.telemetry.estimated_net_tokens >= 0 {
+                Color::Green
+            } else {
+                Color::Yellow
             }),
         ),
     ];

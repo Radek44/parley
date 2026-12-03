@@ -3109,3 +3109,487 @@ fn test_discover_and_mcp_skip_disabled_repos() {
     let root_instr = root_resp["result"]["instructions"].as_str().unwrap_or("");
     assert!(!root_instr.contains(&repo_canon), "{root_instr}");
 }
+
+#[test]
+fn test_token_telemetry_spend_savings_and_stats_all() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let fake_home = tmp.path().join("parley-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+    let repo_canon = std::fs::canonicalize(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Configure durable docs so scope filtering saves measurable tokens on brief.
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    std::fs::write(
+        repo.join(".parley/config.toml"),
+        r#"schema_version = 2
+
+[[docs]]
+path = "docs/GLOBAL.md"
+section = "Overview"
+summary = "Shared repo guidelines"
+scope = []
+
+[[docs]]
+path = "docs/OTHER_LANE.md"
+section = "Details"
+summary = "Large unrelated lane guide that should be filtered out for other callers"
+scope = ["src/other/**"]
+"#,
+    )
+    .unwrap();
+    git(&repo, &["add", ".parley/config.toml"]);
+    git(&repo, &["commit", "-m", "add parley config"]);
+    let wt_peer = tmp.path().join("wt-peer");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "peer-branch",
+            wt_peer.to_str().unwrap(),
+        ],
+    );
+
+    assert_eq!(
+        run_parley_env(&repo, &["enable"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+
+    // Peer records a pinned fact, claims src/hot.rs, and creates a handoff from separate worktree.
+    assert_eq!(
+        run_parley_env(
+            &wt_peer,
+            &[
+                "--agent",
+                "codex-peer",
+                "--harness",
+                "codex",
+                "fact",
+                "build.rule",
+                "Always run tests before merging",
+                "--pinned",
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley_env(
+            &wt_peer,
+            &[
+                "--agent",
+                "codex-peer",
+                "--harness",
+                "codex",
+                "claim",
+                "src/hot.rs",
+                "--intent",
+                "Editing hotspot",
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+    let (_, h_out, _) = run_parley_env(
+        &wt_peer,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-peer",
+            "--harness",
+            "codex",
+            "handoff",
+            "create",
+            "--summary",
+            "Ready for review",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    let h_val: Value = serde_json::from_str(&h_out).unwrap();
+    let handoff_id = h_val["id"].as_str().unwrap().to_string();
+
+    // Drive Claude Code MCP session: initialize, tools/list, full brief, empty delta brief,
+    // conflicting claim, 1s wait timeout, and handoff accept.
+    let mut child = Command::new(bin())
+        .current_dir(&repo)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .env("PARLEY_HOME", &home_str)
+        .args(["--agent", "claude-me", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |req: Value| -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let _ = send(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "clientInfo": { "name": "claude-code", "version": "1.0.0" } }
+    }));
+    let _ = send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    }));
+    let _ = send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "parley_brief",
+            "arguments": { "mode": "full", "scope": ["src/mine.rs"] }
+        }
+    }));
+    let _ = send(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "parley_handoff",
+            "arguments": { "action": "accept", "handoff_id": handoff_id }
+        }
+    }));
+    // Delta brief once handoff is cleared and no new events/conflicts exist triggers empty_brief accounting.
+    let _ = send(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": { "name": "parley_brief", "arguments": { "mode": "delta" } }
+    }));
+    let _ = send(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "parley_claim",
+            "arguments": { "globs": ["src/hot.rs"], "intent": "Check overlap" }
+        }
+    }));
+    let _ = send(json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": { "name": "parley_wait", "arguments": { "timeout_seconds": 1 } }
+    }));
+    drop(stdin);
+    let _ = child.wait();
+
+    // Hook silent check + hook conflict check.
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "claude-me",
+                "--harness",
+                "claude-code",
+                "hook",
+                "pre-edit",
+                "--file",
+                "src/clean.rs"
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "claude-me",
+                "--harness",
+                "claude-code",
+                "hook",
+                "pre-edit",
+                "--file",
+                "src/hot.rs"
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+
+    let (code, stats_out, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "stats"],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let stats: Value = serde_json::from_str(&stats_out).unwrap();
+    assert_eq!(stats["source"], "live_telemetry");
+    assert!(
+        stats["spend"]["mcp_schema_tokens"].as_u64().unwrap() > 0,
+        "{stats}"
+    );
+    assert!(
+        stats["spend"]["mcp_init_tokens"].as_u64().unwrap() > 0,
+        "{stats}"
+    );
+    assert!(
+        stats["spend"]["brief_tokens"].as_u64().unwrap() > 0,
+        "{stats}"
+    );
+    assert!(
+        stats["spend"]["empty_briefs"].as_u64().unwrap() >= 1,
+        "{stats}"
+    );
+    assert!(
+        stats["spend"]["wait_timeouts"].as_u64().unwrap() >= 1,
+        "{stats}"
+    );
+    assert!(
+        stats["impact"]["brief_compression_saved_tokens"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{stats}"
+    );
+    assert!(
+        stats["impact"]["docs_filtered_out"].as_u64().unwrap() >= 1,
+        "{stats}"
+    );
+    assert!(
+        stats["impact"]["conflicts_prevented"].as_u64().unwrap() >= 1,
+        "{stats}"
+    );
+    assert!(
+        stats["impact"]["handoffs_accepted"].as_u64().unwrap() >= 1,
+        "{stats}"
+    );
+    assert!(
+        stats["impact"]["silent_hook_checks"].as_u64().unwrap() >= 1,
+        "{stats}"
+    );
+    assert!(
+        stats["impact"]["cross_peer_facts_delivered"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "{stats}"
+    );
+
+    let (code, all_out, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "stats", "--all", "--home", &home_str],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let all_val: Value = serde_json::from_str(&all_out).unwrap();
+    assert!(all_val["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["repo_root"] == repo_canon));
+    assert!(
+        all_val["totals"]["spend"]["total_tokens"].as_u64().unwrap()
+            >= stats["spend"]["total_tokens"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn test_stats_backfills_legacy_db_without_telemetry_table() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let fake_home = tmp.path().join("parley-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+    let repo_canon = std::fs::canonicalize(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    assert_eq!(
+        run_parley_env(&repo, &["enable"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "codex-a",
+                "--harness",
+                "codex",
+                "fact",
+                "k1",
+                "legacy fact",
+                "--pinned"
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "codex-a",
+                "--harness",
+                "codex",
+                "msg",
+                "--to",
+                "@claude-b",
+                "hello"
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+    let (_, h_out, _) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-a",
+            "--harness",
+            "codex",
+            "handoff",
+            "create",
+            "--summary",
+            "legacy handoff",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    let handoff_id = serde_json::from_str::<Value>(&h_out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "claude-b",
+                "--harness",
+                "claude-code",
+                "handoff",
+                "accept",
+                &handoff_id
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+    let (_, p_out, _) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-a",
+            "--harness",
+            "codex",
+            "propose",
+            "create",
+            "--key",
+            "legacy.prop",
+            "--title",
+            "Use X",
+            "--body",
+            "Details",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    let prop_id = serde_json::from_str::<Value>(&p_out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "claude-b",
+                "--harness",
+                "claude-code",
+                "propose",
+                "vote",
+                &prop_id,
+                "--stance",
+                "agree",
+                "--ratify"
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+
+    // Simulate a pre-0.5.1 DB by removing the telemetry table completely.
+    let db_path = repo.join(".git/parley/state.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DROP TABLE IF EXISTS telemetry", []).unwrap();
+    }
+
+    // Read-only `stats --all` works without opening/migrating the DB.
+    let (code, all_out, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "stats", "--all", "--home", &home_str],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let all_val: Value = serde_json::from_str(&all_out).unwrap();
+    let entry = all_val["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["repo_root"] == repo_canon)
+        .expect("repo in stats --all");
+    assert_eq!(entry["source"], "event_backfill");
+    assert!(entry["backfilled_events"].as_u64().unwrap() > 0, "{entry}");
+    assert!(
+        entry["spend"]["total_tokens"].as_u64().unwrap() > 0,
+        "{entry}"
+    );
+    assert!(
+        entry["impact"]["handoffs_accepted"].as_u64().unwrap() >= 1,
+        "{entry}"
+    );
+    assert!(
+        entry["impact"]["proposals_ratified"].as_u64().unwrap() >= 1,
+        "{entry}"
+    );
+
+    // Single-repo `stats` matches as well.
+    let (code, one_out, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "stats"],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let one_val: Value = serde_json::from_str(&one_out).unwrap();
+    assert_eq!(one_val["source"], "event_backfill");
+    assert!(one_val["impact"]["proposals_ratified"].as_u64().unwrap() >= 1);
+}

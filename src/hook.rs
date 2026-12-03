@@ -2,12 +2,13 @@ use crate::brief::format_brief_markdown;
 use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
 use crate::init::{resolve_enablement, DISABLED_MARKER, ENABLED_MARKER};
-use crate::util::normalize_repo_path;
+use crate::telemetry::TelemetryRecord;
+use crate::util::{estimate_tokens, normalize_repo_path};
 use crate::Engine;
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
-fn is_parley_enabled_without_creating(
+pub(crate) fn is_parley_enabled_without_creating(
     cwd: &Path,
     git: Option<&GitContext>,
     store_override: Option<&Path>,
@@ -49,7 +50,8 @@ pub fn run_hook_session_start(
         return Ok(String::new());
     }
     let engine = Engine::open_for_cli(cwd, store_override)?;
-    let brief = engine.brief(
+    let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    let (brief, meta) = engine.brief_with_meta(
         agent,
         harness,
         None,
@@ -62,7 +64,18 @@ pub fn run_hook_session_start(
         None,
         true,
     )?;
-    Ok(format_brief_markdown(&brief))
+    let out = format_brief_markdown(&brief);
+    engine.record_telemetry(TelemetryRecord::from_brief(
+        "hook",
+        "hook.session_start",
+        &agent_id,
+        &norm_h,
+        "full",
+        0,
+        estimate_tokens(&out),
+        &meta,
+    ));
+    Ok(out)
 }
 
 fn extract_hook_file_from_stdin() -> Option<String> {
@@ -110,7 +123,8 @@ pub fn run_hook_pre_edit(
     };
 
     let engine = Engine::open_for_cli(cwd, store_override)?;
-    let res = engine.claim(
+    let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    let res = match engine.claim(
         agent,
         harness,
         vec![rel_path],
@@ -120,8 +134,43 @@ pub fn run_hook_pre_edit(
         false,
         block,
         true,
-    )?;
+    ) {
+        Ok(r) => r,
+        Err(err @ AppError::StrictConflict { .. }) => {
+            let cnt = if let AppError::StrictConflict { ref conflicts, .. } = err {
+                conflicts.len().max(1)
+            } else {
+                1
+            };
+            engine.record_telemetry(
+                TelemetryRecord::simple(
+                    "hook",
+                    "hook.pre_edit",
+                    Some(&agent_id),
+                    Some(&norm_h),
+                    0,
+                    estimate_tokens(&err.to_string()),
+                    "blocked",
+                )
+                .with_signal("conflicts_detected", cnt),
+            );
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
     if res.conflicts.is_empty() {
+        engine.record_telemetry(
+            TelemetryRecord::simple(
+                "hook",
+                "hook.pre_edit",
+                Some(&agent_id),
+                Some(&norm_h),
+                0,
+                0,
+                "silent",
+            )
+            .with_signal("silent_hook_checks", 1),
+        );
         return Ok(String::new());
     }
     let owners: Vec<String> = res
@@ -136,10 +185,23 @@ pub fn run_hook_pre_edit(
             )
         })
         .collect();
-    Ok(format!(
+    let out = format!(
         "PARLEY CONFLICT: active exclusive claim(s) overlap this file — {}\n",
         owners.join("; ")
-    ))
+    );
+    engine.record_telemetry(
+        TelemetryRecord::simple(
+            "hook",
+            "hook.pre_edit",
+            Some(&agent_id),
+            Some(&norm_h),
+            0,
+            estimate_tokens(&out),
+            "warning",
+        )
+        .with_signal("conflicts_detected", res.conflicts.len()),
+    );
+    Ok(out)
 }
 
 /// Silent-when-solo Stop hook: surfaces unread direct messages, incoming requests, or unvoted proposals.
@@ -155,9 +217,39 @@ pub fn run_hook_stop(
         return Ok(String::new());
     }
     let engine = Engine::open_for_cli(cwd, store_override)?;
+    let (agent_id, norm_h) = engine.identity(agent, harness)?;
     match engine.inbox_hint(agent, harness)? {
-        Some(hint) => Ok(format!("PARLEY INBOX: {hint}\n")),
-        None => Ok(String::new()),
+        Some(hint) => {
+            let out = format!("PARLEY INBOX: {hint}\n");
+            engine.record_telemetry(
+                TelemetryRecord::simple(
+                    "hook",
+                    "hook.stop",
+                    Some(&agent_id),
+                    Some(&norm_h),
+                    0,
+                    estimate_tokens(&out),
+                    "ok",
+                )
+                .with_signal("stop_inbox_catches", 1),
+            );
+            Ok(out)
+        }
+        None => {
+            engine.record_telemetry(
+                TelemetryRecord::simple(
+                    "hook",
+                    "hook.stop",
+                    Some(&agent_id),
+                    Some(&norm_h),
+                    0,
+                    0,
+                    "silent",
+                )
+                .with_signal("silent_hook_checks", 1),
+            );
+            Ok(String::new())
+        }
     }
 }
 
@@ -174,7 +266,7 @@ pub fn run_hook_session_end(
         return Ok(String::new());
     }
     let engine = Engine::open_for_cli(cwd, store_override)?;
-    let (agent_id, _) = engine.identity(agent, harness)?;
+    let (agent_id, norm_h) = engine.identity(agent, harness)?;
     let is_live = engine
         .store
         .list_sessions(false)?
@@ -182,6 +274,15 @@ pub fn run_hook_session_end(
         .any(|s| s.agent_id == agent_id);
     if is_live {
         let _ = engine.leave(agent, harness, None)?;
+        engine.record_telemetry(TelemetryRecord::simple(
+            "hook",
+            "hook.session_end",
+            Some(&agent_id),
+            Some(&norm_h),
+            0,
+            0,
+            "ok",
+        ));
     }
     Ok(String::new())
 }

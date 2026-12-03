@@ -101,6 +101,10 @@ parley watch
 parley watch --all
 parley watch --once --format json
 parley discover ~/code
+
+# Token spend & coordination impact telemetry
+parley stats --since 24h
+parley stats --all
 ```
 
 ---
