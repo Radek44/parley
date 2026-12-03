@@ -72,6 +72,80 @@ pub struct InitReport {
     pub actions: Vec<String>,
 }
 
+/// Marker files inside the live store dir. They live in the git common dir (or the
+/// shared project store), so they apply to every worktree and branch of the repo.
+pub const ENABLED_MARKER: &str = "enabled";
+pub const DISABLED_MARKER: &str = "disabled";
+
+/// Whether this repo opted into parley coordination, and why.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Enablement {
+    pub enabled: bool,
+    /// `disabled_marker`, `enabled_marker`, `durable_config`, `existing_store`, or `none`.
+    pub reason: String,
+    pub store_dir: String,
+}
+
+/// Decides enablement without creating or opening the store, so it is safe to call
+/// from MCP `initialize` in arbitrary repositories. Precedence: an explicit
+/// `parley disable` wins, then `parley enable`/`init`'s marker, then a committed
+/// `.parley/config.toml`, then a pre-existing live store (repos set up before markers).
+pub fn resolve_enablement(
+    cwd: &Path,
+    git: Option<&GitContext>,
+    store_override: Option<&Path>,
+) -> Result<Enablement, AppError> {
+    let repo_root = git.map(|g| g.repo_root.as_path());
+    let cfg = Config::load(repo_root)?;
+    let root = git.map(|g| g.worktree_root.as_path()).unwrap_or(cwd);
+    let project_id = derive_project_id(&cfg, git, root);
+    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, &project_id, None);
+
+    let reason = if store_dir.join(DISABLED_MARKER).exists() {
+        "disabled_marker"
+    } else if store_dir.join(ENABLED_MARKER).exists() {
+        "enabled_marker"
+    } else if repo_root.is_some_and(|r| r.join(".parley").join("config.toml").is_file()) {
+        "durable_config"
+    } else if store_dir.join("state.db").is_file() {
+        "existing_store"
+    } else {
+        "none"
+    };
+    Ok(Enablement {
+        enabled: !matches!(reason, "disabled_marker" | "none"),
+        reason: reason.to_string(),
+        store_dir: store_dir.to_string_lossy().into_owned(),
+    })
+}
+
+/// `parley enable` / `parley disable`: toggles only the store markers (no scaffolding).
+pub fn set_enabled(
+    cwd: &Path,
+    git: Option<&GitContext>,
+    store_override: Option<&Path>,
+    enabled: bool,
+) -> Result<Enablement, AppError> {
+    let current = resolve_enablement(cwd, git, store_override)?;
+    let store_dir = Path::new(&current.store_dir);
+    std::fs::create_dir_all(store_dir)?;
+    let (add, remove) = if enabled {
+        (ENABLED_MARKER, DISABLED_MARKER)
+    } else {
+        (DISABLED_MARKER, ENABLED_MARKER)
+    };
+    remove_if_exists(&store_dir.join(remove))?;
+    atomic_write(&store_dir.join(add), b"")?;
+    resolve_enablement(cwd, git, store_override)
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), AppError> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 pub fn run_init(
     cwd: &Path,
     git: Option<&GitContext>,
@@ -97,8 +171,11 @@ pub fn run_init(
     if !opts.dry_run {
         let store = Store::open(&store_dir, cfg)?;
         let _ = store.set_meta("project_id", &project_id);
+        remove_if_exists(&store_dir.join(DISABLED_MARKER))?;
+        atomic_write(&store_dir.join(ENABLED_MARKER), b"")?;
     }
     actions.push(format!("initialize live store at {}", store_dir.display()));
+    actions.push("mark repository parley-enabled".to_string());
 
     let agents_md = root.join("AGENTS.md");
     upsert_marker_file(&agents_md, MANAGED_SNIPPET, opts.dry_run, &mut actions)?;
@@ -227,6 +304,14 @@ fn uninstall_managed(
             }
             actions.push(format!("purge live store {}", store_dir.display()));
         }
+    } else if store_dir.exists() {
+        // The store survives, so mark it disabled; otherwise `existing_store` would keep
+        // auto-joining agents into a repo the user just uninstalled parley from.
+        if !opts.dry_run {
+            remove_if_exists(&store_dir.join(ENABLED_MARKER))?;
+            atomic_write(&store_dir.join(DISABLED_MARKER), b"")?;
+        }
+        actions.push("mark repository parley-disabled".to_string());
     }
 
     Ok(())
