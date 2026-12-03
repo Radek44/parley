@@ -26,13 +26,25 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn run_parley(dir: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(bin())
-        .current_dir(dir)
-        .env_remove("PARLEY_AGENT_ID")
-        .env_remove("PARLEY_DIR")
-        .args(args)
-        .output()
-        .expect("run parley");
+    run_parley_env(dir, args, &[])
+}
+
+/// Runs parley with a scrubbed identity environment (so results don't depend on
+/// whether the test runner itself is inside an agent harness) plus `envs`.
+fn run_parley_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new(bin());
+    cmd.current_dir(dir);
+    for k in [
+        "PARLEY_AGENT_ID",
+        "PARLEY_DIR",
+        "PARLEY_HARNESS",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd.envs(envs.iter().copied());
+    let out = cmd.args(args).output().expect("run parley");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -395,6 +407,7 @@ scope = []
     }
 
     // Tight token budget still preserves pinned_facts and filters relevant_docs by scope.
+    // (Budget leaves room for `agy`, which is now an active peer because writes register.)
     let (code, out, _) = run_parley(
         &main_repo,
         &[
@@ -406,7 +419,7 @@ scope = []
             "--scope",
             "src/render/**",
             "--max-tokens",
-            "320",
+            "420",
         ],
     );
     assert_eq!(code, 0);
@@ -2284,4 +2297,257 @@ fn test_subagent_parent_and_distinct_harness_quorum() {
         .find(|s| s["agent_id"] == "worker-codex")
         .unwrap();
     assert_eq!(worker["parent_agent_id"], "lead-codex");
+}
+
+fn init_plain_repo(tmp: &TempDir) -> std::path::PathBuf {
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Repo\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    repo
+}
+
+fn status_json(repo: &Path) -> Value {
+    let (code, out, err) = run_parley(repo, &["--format", "json", "status"]);
+    assert_eq!(code, 0, "stderr={err}");
+    serde_json::from_str(&out).unwrap()
+}
+
+fn active_session_ids(st: &Value) -> Vec<String> {
+    st["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["status"] == "active")
+        .map(|s| s["agent_id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn test_write_only_agent_registers_session() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    // An agent that only records a fact (never briefs/joins) must still be visible.
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--harness",
+            "antigravity",
+            "fact",
+            "build.cmd",
+            "cargo build",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let st = status_json(&repo);
+    let ids = active_session_ids(&st);
+    assert_eq!(ids.len(), 1, "sessions={ids:?}");
+    assert!(ids[0].starts_with("antigravity-"), "sessions={ids:?}");
+}
+
+#[test]
+fn test_cli_reuses_agent_identity_instead_of_ghost() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    // The agent joins through its own channel (MCP / explicit harness).
+    let (code, _, err) = run_parley(&repo, &["--harness", "claude-code", "join"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let agent = active_session_ids(&status_json(&repo)).pop().unwrap();
+
+    // Its shell runs `parley with-lock` without --harness, with CLAUDECODE=1 set.
+    let snap = tmp.path().join("inside.json");
+    let inner = format!("{} --format json status > {}", bin(), snap.display());
+    let (code, _, err) = run_parley_env(
+        &repo,
+        &["with-lock", "resource:cargo-test", "--", "sh", "-c", &inner],
+        &[("CLAUDECODE", "1")],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let inside: Value = serde_json::from_str(&std::fs::read_to_string(&snap).unwrap()).unwrap();
+    let lock_owner = inside["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["globs"][0] == "resource:cargo-test")
+        .map(|c| c["agent_id"].as_str().unwrap().to_string());
+    assert_eq!(lock_owner.as_deref(), Some(agent.as_str()));
+
+    // Undetectable harness, single agent session in the worktree: still reused.
+    let (code, _, err) = run_parley(&repo, &["with-lock", "resource:x", "--", "true"]);
+    assert_eq!(code, 0, "stderr={err}");
+
+    let ids = active_session_ids(&status_json(&repo));
+    assert_eq!(ids, vec![agent.clone()], "no other-* ghost expected");
+
+    // Explicit --harness is never overridden.
+    let (code, _, _) = run_parley(&repo, &["--harness", "codex", "join"]);
+    assert_eq!(code, 0);
+    assert_eq!(active_session_ids(&status_json(&repo)).len(), 2);
+}
+
+fn reality_kinds(brief: &Value) -> Vec<String> {
+    brief["reality_warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn test_branch_switch_and_shared_worktree_warnings() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+
+    let brief = |agent: &str| -> Value {
+        let (code, out, err) = run_parley(
+            &repo,
+            &[
+                "--format",
+                "json",
+                "--agent",
+                agent,
+                "--harness",
+                "codex",
+                "brief",
+            ],
+        );
+        assert_eq!(code, 0, "stderr={err}");
+        serde_json::from_str(&out).unwrap()
+    };
+
+    // Solo agent on its own checkout: no workspace warnings.
+    let b = brief("alpha");
+    let kinds = reality_kinds(&b);
+    assert!(!kinds.contains(&"shared_worktree".to_string()), "{kinds:?}");
+    assert!(!kinds.contains(&"branch_changed".to_string()), "{kinds:?}");
+
+    // A second agent joins the same checkout and switches the branch.
+    brief("beta");
+    git(&repo, &["checkout", "-b", "feature/beta"]);
+
+    let b = brief("alpha");
+    let kinds = reality_kinds(&b);
+    assert!(kinds.contains(&"shared_worktree".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"branch_changed".to_string()), "{kinds:?}");
+    let changed = b["reality_warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["kind"] == "branch_changed")
+        .unwrap();
+    let detail = changed["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("`main`") && detail.contains("`feature/beta`"),
+        "{detail}"
+    );
+
+    let (_, md, _) = run_parley(&repo, &["--agent", "alpha", "--harness", "codex", "brief"]);
+    assert!(md.contains("shared_worktree"), "{md}");
+}
+
+/// Spawns `parley mcp` in `dir` with no `--harness`, sends `initialize` carrying
+/// `clientInfo`, and returns the result object.
+fn mcp_initialize(dir: &Path, client_name: &str) -> Value {
+    let mut child = Command::new(bin())
+        .current_dir(dir)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parley mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": client_name, "version": "1.0.0" }
+        }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    drop(stdin);
+    let _ = child.wait();
+    let resp: Value = serde_json::from_str(&line).expect("valid json-rpc response");
+    resp["result"].clone()
+}
+
+#[test]
+fn test_mcp_initialize_auto_joins_only_in_enabled_repo() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let store_dir = repo.join(".git").join("parley");
+
+    // Not enabled: handshake succeeds, but no instructions and no store side effects.
+    let result = mcp_initialize(&repo, "claude-code");
+    assert_eq!(result["serverInfo"]["name"], "parley");
+    assert!(result.get("instructions").is_none(), "{result}");
+    assert!(!store_dir.join("state.db").exists());
+
+    // Merely using the CLI (which creates the live store) is not an opt-in.
+    status_json(&repo);
+    assert!(store_dir.join("state.db").exists());
+    let result = mcp_initialize(&repo, "claude-code");
+    assert!(result.get("instructions").is_none(), "{result}");
+    assert!(active_session_ids(&status_json(&repo)).is_empty());
+
+    // `parley enable` is enough (no scaffolding needed).
+    let (code, out, err) = run_parley(&repo, &["--format", "json", "enable"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let en: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(en["enabled"], true);
+    assert_eq!(en["reason"], "enabled_marker");
+
+    let result = mcp_initialize(&repo, "claude-code");
+    let instructions = result["instructions"].as_str().expect("instructions");
+    assert!(instructions.contains("parley_brief"), "{instructions}");
+    let st = status_json(&repo);
+    let ids = active_session_ids(&st);
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert!(ids[0].starts_with("claude-code-"), "{ids:?}");
+    assert!(
+        instructions.contains(&ids[0]),
+        "instructions should name the agent: {instructions}"
+    );
+
+    // A second client sees the first as an active peer.
+    let result = mcp_initialize(&repo, "codex-mcp-client");
+    let instructions = result["instructions"].as_str().unwrap();
+    assert!(instructions.contains(&ids[0]), "{instructions}");
+    let ids = active_session_ids(&status_json(&repo));
+    assert!(ids.iter().any(|i| i.starts_with("codex-")), "{ids:?}");
+
+    // `parley disable` silences auto-join even though the store exists.
+    let (code, out, _) = run_parley(&repo, &["--format", "json", "disable"]);
+    assert_eq!(code, 0);
+    let en: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(en["enabled"], false);
+    let result = mcp_initialize(&repo, "cursor-vscode");
+    assert!(result.get("instructions").is_none(), "{result}");
+    let ids = active_session_ids(&status_json(&repo));
+    assert!(!ids.iter().any(|i| i.starts_with("cursor-")), "{ids:?}");
+
+    // `parley init` re-enables.
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+    assert!(store_dir.join("enabled").exists());
+    assert!(!store_dir.join("disabled").exists());
 }

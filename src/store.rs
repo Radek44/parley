@@ -293,6 +293,9 @@ struct CachedGitStatus {
     paths: Vec<String>,
 }
 
+/// A session branch switch as `(from, to)`; `None` means detached HEAD.
+pub type BranchChange = (Option<String>, Option<String>);
+
 pub struct Store {
     conn: Connection,
     store_dir: PathBuf,
@@ -627,11 +630,13 @@ impl Store {
             task_id: Option<String>,
             summary: Option<String>,
             parent_agent_id: Option<String>,
+            worktree: String,
+            branch: Option<String>,
         }
         let existing: Option<ExistingSessionRow> = self
             .conn
             .query_row(
-                "SELECT status, joined_at, model, task_id, summary, parent_agent_id FROM sessions WHERE agent_id = ?1",
+                "SELECT status, joined_at, model, task_id, summary, parent_agent_id, worktree, branch FROM sessions WHERE agent_id = ?1",
                 params![agent_id],
                 |row| {
                     Ok(ExistingSessionRow {
@@ -641,10 +646,20 @@ impl Store {
                         task_id: row.get(3)?,
                         summary: row.get(4)?,
                         parent_agent_id: row.get(5)?,
+                        worktree: row.get(6)?,
+                        branch: row.get(7)?,
                     })
                 },
             )
             .optional()?;
+
+        // A live session whose worktree stayed the same but whose branch moved means
+        // someone (possibly a peer sharing the checkout) switched the branch under it.
+        let branch_change: Option<BranchChange> = existing.as_ref().and_then(|prev| {
+            let live = prev.status == "active" || prev.status == "stale";
+            (live && prev.worktree == worktree && prev.branch.as_deref() != branch)
+                .then(|| (prev.branch.clone(), branch.map(str::to_string)))
+        });
 
         let (joined_at, is_new_join, final_model, final_task, final_summary, final_parent) =
             match existing {
@@ -726,6 +741,15 @@ impl Store {
             )?;
         }
 
+        if let Some((from, to)) = &branch_change {
+            self.append_event(
+                agent_id,
+                "session.branch_changed",
+                Some(agent_id),
+                &serde_json::json!({ "worktree": worktree, "from": from, "to": to }),
+            )?;
+        }
+
         let ev_type = if is_new_join {
             "session.joined"
         } else {
@@ -776,6 +800,25 @@ impl Store {
             &serde_json::json!({ "released_claims": released, "summary": summary }),
         )?;
         Ok(released)
+    }
+
+    /// Extends the lease of an already-active session without emitting an event.
+    /// Returns `false` (and does nothing) when the session is missing, not active, or
+    /// its worktree/branch changed — callers then fall back to [`Store::upsert_session`].
+    pub fn renew_session_quiet(
+        &self,
+        agent_id: &str,
+        worktree: &str,
+        branch: Option<&str>,
+    ) -> Result<bool, AppError> {
+        let now = now_utc();
+        let exp = fmt_ts(now + Duration::seconds(self.config.leases.session_ttl_seconds.max(1)));
+        let n = self.conn.execute(
+            "UPDATE sessions SET last_seen_at = ?1, lease_expires_at = ?2 \
+             WHERE agent_id = ?3 AND status = 'active' AND worktree = ?4 AND branch IS ?5",
+            params![fmt_ts(now), exp, agent_id, worktree, branch],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn list_sessions(&self, include_inactive: bool) -> Result<Vec<Session>, AppError> {
@@ -2087,6 +2130,29 @@ impl Store {
 
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
+    }
+
+    /// Branch switches recorded for `agent_id`'s session after `since_seq`, oldest first,
+    /// as `(from, to)` pairs.
+    pub fn branch_changes_since(
+        &self,
+        agent_id: &str,
+        since_seq: i64,
+    ) -> Result<Vec<BranchChange>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload FROM events WHERE seq > ?1 AND actor = ?2 AND type = 'session.branch_changed' ORDER BY seq ASC",
+        )?;
+        let payloads: Vec<String> = stmt
+            .query_map(params![since_seq, agent_id], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(payloads
+            .iter()
+            .filter_map(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+            .map(|v| {
+                let field = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+                (field("from"), field("to"))
+            })
+            .collect())
     }
 
     fn matching_claim_releases_since(

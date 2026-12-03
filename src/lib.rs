@@ -18,7 +18,7 @@ use crate::brief::{build_brief, BriefRequest};
 use crate::config::Config;
 use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
-use crate::identity::{normalize_harness, resolve_agent_id};
+use crate::identity::{detect_harness_from_env, normalize_harness, resolve_agent_id};
 use crate::model::{
     BriefResponse, Event, Fact, Handoff, Message, Proposal, ProposalVoteOutcome, Session, Task,
 };
@@ -39,6 +39,11 @@ pub struct Engine {
     pub config: Config,
     pub store_dir: PathBuf,
     pub store: Store,
+    /// When true (CLI invocations), a missing `--harness`/`--agent` is inferred from the
+    /// environment and from the single active agent session in this worktree, so shell
+    /// calls like `parley with-lock` act as the agent that ran them instead of spawning
+    /// an `other-*` ghost session. MCP keeps this off: the client identifies itself.
+    pub infer_identity: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,6 +123,7 @@ impl Engine {
             config,
             store_dir,
             store,
+            infer_identity: false,
         })
     }
 
@@ -141,13 +147,83 @@ impl Engine {
         explicit: Option<&str>,
         harness: Option<&str>,
     ) -> Result<String, AppError> {
-        let h = normalize_harness(harness);
-        let wt = self
-            .git
+        Ok(self.identity(explicit, harness)?.0)
+    }
+
+    fn worktree_path(&self) -> &Path {
+        self.git
             .as_ref()
             .map(|g| g.worktree_root.as_path())
-            .unwrap_or(&self.cwd);
-        resolve_agent_id(explicit, &h, wt, &self.store_dir)
+            .unwrap_or(&self.cwd)
+    }
+
+    /// Resolves `(agent_id, normalized_harness)` for a call. See [`Engine::infer_identity`].
+    pub fn identity(
+        &self,
+        explicit: Option<&str>,
+        harness: Option<&str>,
+    ) -> Result<(String, String), AppError> {
+        let explicit = explicit.map(str::trim).filter(|s| !s.is_empty());
+        let env_agent = std::env::var("PARLEY_AGENT_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        if self.infer_identity && explicit.is_none() && env_agent.is_none() && harness.is_none() {
+            let detected = detect_harness_from_env();
+            if let Some(sess) = self.sole_worktree_session(detected.as_deref())? {
+                return Ok((sess.agent_id, sess.harness));
+            }
+            let h = detected.unwrap_or_else(|| normalize_harness(None));
+            let id = resolve_agent_id(None, &h, self.worktree_path(), &self.store_dir)?;
+            return Ok((id, h));
+        }
+        let h = normalize_harness(harness);
+        let id = resolve_agent_id(explicit, &h, self.worktree_path(), &self.store_dir)?;
+        Ok((id, h))
+    }
+
+    /// The single active agent session registered in this worktree (optionally for one
+    /// harness). `other`/`human` sessions are ignored; ambiguity returns `None`.
+    fn sole_worktree_session(&self, harness: Option<&str>) -> Result<Option<Session>, AppError> {
+        let wt = self.worktree_str();
+        let mut candidates: Vec<Session> = self
+            .store
+            .list_sessions(false)?
+            .into_iter()
+            .filter(|s| s.status == "active" && s.worktree == wt)
+            .filter(|s| s.harness != "other" && s.harness != "human")
+            .filter(|s| harness.is_none_or(|h| s.harness == h))
+            .collect();
+        if candidates.len() == 1 {
+            Ok(candidates.pop())
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Registers (or quietly renews) the caller's session on any write, so an agent
+    /// that only records facts/tasks/messages is still visible to peers.
+    fn touch_session(&self, agent_id: &str, harness: &str) -> Result<(), AppError> {
+        let wt = self.worktree_str();
+        let branch = self.branch();
+        if self
+            .store
+            .renew_session_quiet(agent_id, &wt, branch.as_deref())?
+        {
+            return Ok(());
+        }
+        self.store.upsert_session(
+            agent_id,
+            harness,
+            None,
+            &wt,
+            branch.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -165,8 +241,7 @@ impl Engine {
         max_tokens: Option<usize>,
         ack: bool,
     ) -> Result<BriefResponse, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         build_brief(
             &self.store,
             &self.config,
@@ -202,8 +277,7 @@ impl Engine {
         parent_agent_id: Option<&str>,
         ttl_seconds: Option<i64>,
     ) -> Result<Session, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.store.upsert_session(
             &agent_id,
             &norm_h,
@@ -231,8 +305,7 @@ impl Engine {
         strict: bool,
         check_only: bool,
     ) -> Result<ClaimAcquireResult, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         if !check_only {
             self.store.upsert_session(
                 &agent_id,
@@ -270,8 +343,7 @@ impl Engine {
         globs: Option<Vec<String>>,
         release_all: bool,
     ) -> Result<Vec<String>, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, _) = self.identity(agent_override, harness)?;
         self.store
             .release_claims(&agent_id, globs.as_deref(), release_all, self.repo_root())
     }
@@ -294,8 +366,8 @@ impl Engine {
         durable: Option<bool>,
         allow_secret_like: bool,
     ) -> Result<Task, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
         let task = self.store.upsert_task(
             TaskUpsertRequest {
                 id,
@@ -336,8 +408,8 @@ impl Engine {
         durable: bool,
         allow_secret_like: bool,
     ) -> Result<Fact, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
         let fact = self.store.record_fact(
             FactRecordRequest {
                 id: None,
@@ -375,8 +447,8 @@ impl Engine {
         reply_to: Option<String>,
         allow_secret_like: bool,
     ) -> Result<Message, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
         self.store.send_message(MessageSendRequest {
             from: agent_id,
             to,
@@ -403,8 +475,8 @@ impl Engine {
         durable: bool,
         allow_secret_like: bool,
     ) -> Result<Proposal, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
         let prop = self.store.create_proposal(
             ProposalCreateRequest {
                 id: None,
@@ -442,8 +514,8 @@ impl Engine {
         ratify: bool,
         allow_secret_like: bool,
     ) -> Result<ProposalVoteOutcome, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
         let outcome = self.store.vote_proposal(
             ProposalVoteRequest {
                 proposal_id,
@@ -483,8 +555,7 @@ impl Engine {
         watch_globs: &[String],
         on_handoff: bool,
     ) -> Result<WaitResult, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, _) = self.identity(agent_override, harness)?;
         let seq = match since_seq {
             Some(s) => s,
             None => self.store.latest_seq()?,
@@ -519,8 +590,8 @@ impl Engine {
         durable: bool,
         allow_secret_like: bool,
     ) -> Result<Handoff, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
         let handoff = self.store.create_handoff(
             HandoffCreateRequest {
                 id: None,
@@ -553,8 +624,8 @@ impl Engine {
         harness: Option<&str>,
         handoff_id: &str,
     ) -> Result<Handoff, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
         let h = self.store.accept_handoff(handoff_id, &agent_id)?;
         if h.durable {
             if let Some(root) = self.repo_root() {
@@ -570,8 +641,8 @@ impl Engine {
         harness: Option<&str>,
         handoff_id: &str,
     ) -> Result<Handoff, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
         let h = self.store.dismiss_handoff(handoff_id, &agent_id)?;
         if h.durable {
             if let Some(root) = self.repo_root() {
@@ -586,8 +657,7 @@ impl Engine {
         agent_override: Option<&str>,
         harness: Option<&str>,
     ) -> Result<Option<String>, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, _) = self.identity(agent_override, harness)?;
         self.store.compute_inbox_hint(&agent_id)
     }
 
@@ -597,8 +667,8 @@ impl Engine {
         harness: Option<&str>,
         id: &str,
     ) -> Result<PathBuf, AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
         let root = self.repo_root().unwrap_or(&self.cwd);
         durable::promote_record(&self.store, root, id, &agent_id, &self.config)
     }
@@ -609,8 +679,7 @@ impl Engine {
         harness: Option<&str>,
         summary: Option<&str>,
     ) -> Result<(String, usize), AppError> {
-        let norm_h = normalize_harness(harness);
-        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let (agent_id, _) = self.identity(agent_override, harness)?;
         let released = self.store.leave_session(&agent_id, summary)?;
         Ok((agent_id, released))
     }

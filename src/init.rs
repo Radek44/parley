@@ -72,6 +72,80 @@ pub struct InitReport {
     pub actions: Vec<String>,
 }
 
+/// Marker files inside the live store dir. They live in the git common dir (or the
+/// shared project store), so they apply to every worktree and branch of the repo.
+pub const ENABLED_MARKER: &str = "enabled";
+pub const DISABLED_MARKER: &str = "disabled";
+
+/// Whether this repo opted into parley coordination, and why.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Enablement {
+    pub enabled: bool,
+    /// `disabled_marker`, `enabled_marker`, `durable_config`, or `none`.
+    pub reason: String,
+    pub store_dir: String,
+}
+
+/// Decides enablement without opening or creating the store database, so it is safe
+/// to call from MCP `initialize` in arbitrary repositories (store-dir resolution may
+/// still create the empty `<git-common-dir>/parley` directory while probing it).
+/// Precedence: an explicit `parley disable` wins, then `parley enable`/`init`'s marker,
+/// then a committed `.parley/config.toml`. A bare live store does NOT count: any CLI
+/// call creates one, so it says nothing about whether the user opted in.
+pub fn resolve_enablement(
+    cwd: &Path,
+    git: Option<&GitContext>,
+    store_override: Option<&Path>,
+) -> Result<Enablement, AppError> {
+    let repo_root = git.map(|g| g.repo_root.as_path());
+    let cfg = Config::load(repo_root)?;
+    let root = git.map(|g| g.worktree_root.as_path()).unwrap_or(cwd);
+    let project_id = derive_project_id(&cfg, git, root);
+    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, &project_id, None);
+
+    let reason = if store_dir.join(DISABLED_MARKER).exists() {
+        "disabled_marker"
+    } else if store_dir.join(ENABLED_MARKER).exists() {
+        "enabled_marker"
+    } else if repo_root.is_some_and(|r| r.join(".parley").join("config.toml").is_file()) {
+        "durable_config"
+    } else {
+        "none"
+    };
+    Ok(Enablement {
+        enabled: !matches!(reason, "disabled_marker" | "none"),
+        reason: reason.to_string(),
+        store_dir: store_dir.to_string_lossy().into_owned(),
+    })
+}
+
+/// `parley enable` / `parley disable`: toggles only the store markers (no scaffolding).
+pub fn set_enabled(
+    cwd: &Path,
+    git: Option<&GitContext>,
+    store_override: Option<&Path>,
+    enabled: bool,
+) -> Result<Enablement, AppError> {
+    let current = resolve_enablement(cwd, git, store_override)?;
+    let store_dir = Path::new(&current.store_dir);
+    std::fs::create_dir_all(store_dir)?;
+    let (add, remove) = if enabled {
+        (ENABLED_MARKER, DISABLED_MARKER)
+    } else {
+        (DISABLED_MARKER, ENABLED_MARKER)
+    };
+    remove_if_exists(&store_dir.join(remove))?;
+    atomic_write(&store_dir.join(add), b"")?;
+    resolve_enablement(cwd, git, store_override)
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), AppError> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 pub fn run_init(
     cwd: &Path,
     git: Option<&GitContext>,
@@ -97,8 +171,11 @@ pub fn run_init(
     if !opts.dry_run {
         let store = Store::open(&store_dir, cfg)?;
         let _ = store.set_meta("project_id", &project_id);
+        remove_if_exists(&store_dir.join(DISABLED_MARKER))?;
+        atomic_write(&store_dir.join(ENABLED_MARKER), b"")?;
     }
     actions.push(format!("initialize live store at {}", store_dir.display()));
+    actions.push("mark repository parley-enabled".to_string());
 
     let agents_md = root.join("AGENTS.md");
     upsert_marker_file(&agents_md, MANAGED_SNIPPET, opts.dry_run, &mut actions)?;
@@ -227,6 +304,14 @@ fn uninstall_managed(
             }
             actions.push(format!("purge live store {}", store_dir.display()));
         }
+    } else if store_dir.exists() {
+        // The store survives, so mark it disabled; a committed `.parley/config.toml`
+        // would otherwise keep auto-joining agents into a repo parley was removed from.
+        if !opts.dry_run {
+            remove_if_exists(&store_dir.join(ENABLED_MARKER))?;
+            atomic_write(&store_dir.join(DISABLED_MARKER), b"")?;
+        }
+        actions.push("mark repository parley-disabled".to_string());
     }
 
     Ok(())
@@ -533,7 +618,7 @@ fn ensure_gitignore_line(
     } else {
         String::new()
     };
-    if existing.lines().any(|l| l.trim() == line) {
+    if gitignore_has_pattern(&existing, line) {
         return Ok(());
     }
     let updated = if existing.is_empty() {
@@ -548,4 +633,52 @@ fn ensure_gitignore_line(
     }
     actions.push(format!("add `{line}` to {}", path.display()));
     Ok(())
+}
+
+/// Normalizes a gitignore pattern for equivalence checks: `/.parley/local/`,
+/// `.parley/local/`, and `.parley/local` all refer to the same root-level entry
+/// for a pattern containing a slash.
+fn normalize_gitignore_pattern(p: &str) -> &str {
+    p.trim().trim_start_matches('/').trim_end_matches('/')
+}
+
+fn gitignore_has_pattern(existing: &str, line: &str) -> bool {
+    let want = normalize_gitignore_pattern(line);
+    existing
+        .lines()
+        .map(normalize_gitignore_pattern)
+        .any(|l| !l.is_empty() && l == want)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gitignore_pattern_variants_are_equivalent() {
+        for existing in [
+            "/.parley/local/\n",
+            ".parley/local/\n",
+            ".parley/local\n",
+            "  /.parley/local  \n",
+        ] {
+            assert!(
+                gitignore_has_pattern(existing, ".parley/local/"),
+                "{existing:?} should match"
+            );
+        }
+        assert!(!gitignore_has_pattern("/.parley/\n", ".parley/local/"));
+        assert!(!gitignore_has_pattern("", ".parley/local/"));
+    }
+
+    #[test]
+    fn ensure_gitignore_line_does_not_duplicate_anchored_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "target/\n/.parley/local/\n").unwrap();
+        let mut actions = Vec::new();
+        ensure_gitignore_line(dir.path(), ".parley/local/", false, &mut actions).unwrap();
+        assert!(actions.is_empty());
+        let after = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert_eq!(after, "target/\n/.parley/local/\n");
+    }
 }

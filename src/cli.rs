@@ -49,6 +49,12 @@ pub enum Commands {
     /// Bootstrap workspace integration files, live store, and optional durable/hooks/skill setup
     Init(InitArgs),
 
+    /// Mark this repo parley-enabled so MCP clients auto-join on startup (all worktrees)
+    Enable,
+
+    /// Opt this repo out of MCP auto-join without removing any files or state
+    Disable,
+
     /// Join/renew session and print bounded situational brief
     Brief(BriefArgs),
 
@@ -502,6 +508,23 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             let report = run_global_doctor(args.home.as_deref())?;
             return format_output(cli.format, &report, || format_global_doctor_md(&report));
         }
+        Commands::Enable | Commands::Disable => {
+            let git = crate::git::detect_git_context(cwd);
+            let enable = matches!(cli.command, Commands::Enable);
+            let report = crate::init::set_enabled(cwd, git.as_ref(), cli.store.as_deref(), enable)?;
+            return format_output(cli.format, &report, || {
+                format!(
+                    "parley {} for this repository ({}; store: {})\n",
+                    if report.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    report.reason,
+                    report.store_dir
+                )
+            });
+        }
         Commands::Init(args) => {
             let git = crate::git::detect_git_context(cwd);
             let report = run_init(
@@ -545,7 +568,8 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         _ => {}
     }
 
-    let engine = Engine::open(cwd, cli.store.as_deref())?;
+    let mut engine = Engine::open(cwd, cli.store.as_deref())?;
+    engine.infer_identity = true;
     let agent = cli.agent.as_deref();
     let harness = cli.harness.as_deref();
 
@@ -1116,7 +1140,11 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             let report = engine.doctor();
             format_output(cli.format, &report, || format_doctor_md(&report))
         }
-        Commands::Setup(_) | Commands::Init(_) | Commands::Mcp => unreachable!(),
+        Commands::Setup(_)
+        | Commands::Init(_)
+        | Commands::Enable
+        | Commands::Disable
+        | Commands::Mcp => unreachable!(),
     }
 }
 

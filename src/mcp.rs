@@ -30,6 +30,8 @@ pub fn run_mcp_server(
     let reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
     let mut session_cwd = default_cwd.to_path_buf();
+    // `--harness` wins; otherwise `initialize` may fill it from `clientInfo.name`.
+    let mut harness: Option<String> = default_harness.map(str::to_string);
 
     for line_res in reader.lines() {
         let line = line_res?;
@@ -59,7 +61,7 @@ pub fn run_mcp_server(
             &mut session_cwd,
             store_override,
             default_agent,
-            default_harness,
+            &mut harness,
             &req.method,
             req.params,
         ) {
@@ -138,6 +140,59 @@ fn extract_init_root(params: &Value) -> Option<PathBuf> {
     None
 }
 
+/// In a parley-enabled git repo, registers this client's session during the MCP
+/// handshake and returns `instructions` telling the model it is coordinated. Returns
+/// `None` (no session, no instructions) outside git repos, in repos that have not
+/// opted in, or on any error, so `initialize` itself never fails because of parley state.
+fn auto_join_instructions(
+    cwd: &Path,
+    store_override: Option<&Path>,
+    agent: Option<&str>,
+    harness: Option<&str>,
+) -> Option<String> {
+    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let git = crate::git::detect_git_context(&cwd)?;
+    let enablement = crate::init::resolve_enablement(&cwd, Some(&git), store_override).ok()?;
+    if !enablement.enabled {
+        return None;
+    }
+    let engine = Engine::open(&cwd, store_override).ok()?;
+    let me = engine
+        .join(agent, harness, None, None, None, None, None)
+        .ok()?;
+    let peers: Vec<String> = engine
+        .store
+        .list_sessions(false)
+        .ok()?
+        .into_iter()
+        .filter(|s| s.agent_id != me.agent_id && s.status == "active")
+        .map(|s| {
+            let same_tree = if s.worktree == me.worktree {
+                ", same worktree"
+            } else {
+                ""
+            };
+            format!(
+                "`{}` ({}, branch {}{same_tree})",
+                s.agent_id,
+                s.harness,
+                s.branch.as_deref().unwrap_or("-")
+            )
+        })
+        .collect();
+    let peers_line = if peers.is_empty() {
+        "No other agents are active right now.".to_string()
+    } else {
+        format!("Active peers: {}.", peers.join(", "))
+    };
+    Some(format!(
+        "This repository is coordinated with parley and you are registered as `{}`. \
+         Call `parley_brief` before exploring or editing, claim files/lanes with `parley_claim` \
+         before editing, and finish with `parley_handoff` + `parley_leave`. {peers_line}",
+        me.agent_id
+    ))
+}
+
 fn resolve_target_cwd(session_cwd: &Path, workspace: Option<&str>) -> Result<PathBuf, AppError> {
     let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(session_cwd.to_path_buf());
@@ -168,16 +223,23 @@ fn handle_request(
     session_cwd: &mut PathBuf,
     store_override: Option<&Path>,
     default_agent: Option<&str>,
-    default_harness: Option<&str>,
+    harness: &mut Option<String>,
     method: &str,
     params: Value,
 ) -> Result<Value, (i32, String)> {
+    let default_harness = harness.as_deref();
     match method {
         "initialize" => {
             if let Some(root) = extract_init_root(&params) {
                 *session_cwd = root;
             }
-            Ok(json!({
+            if harness.is_none() {
+                *harness = params
+                    .pointer("/clientInfo/name")
+                    .and_then(|v| v.as_str())
+                    .and_then(crate::identity::harness_from_client_name);
+            }
+            let mut result = json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {
                     "tools": {},
@@ -187,7 +249,16 @@ fn handle_request(
                     "name": "parley",
                     "version": env!("CARGO_PKG_VERSION")
                 }
-            }))
+            });
+            if let Some(text) = auto_join_instructions(
+                session_cwd,
+                store_override,
+                default_agent,
+                harness.as_deref(),
+            ) {
+                result["instructions"] = Value::String(text);
+            }
+            Ok(result)
         }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),

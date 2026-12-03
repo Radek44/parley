@@ -333,7 +333,14 @@ pub fn build_brief(
         tasks: Vec::new(),
         facts: Vec::new(),
         relevant_docs: Vec::new(),
-        reality_warnings: Vec::new(),
+        // Workspace warnings are cheap and safety-critical, so they bypass the budget.
+        reality_warnings: workspace_warnings(
+            store,
+            &req.agent_id,
+            &req.worktree,
+            cursor,
+            &sessions,
+        )?,
     };
 
     let mut used_tokens = estimate_json_tokens(&resp).max(40);
@@ -543,6 +550,59 @@ fn is_message_relevant(m: &Message, agent_id: &str) -> bool {
         let trimmed = t.trim();
         trimmed == "#all" || trimmed.starts_with('#') || is_direct_target(trimmed, agent_id)
     })
+}
+
+/// Warnings about the caller's checkout itself: its branch was switched since the
+/// caller last acknowledged a brief, or other live sessions share the same worktree
+/// (so `git checkout` / commits by one agent land on the others).
+fn workspace_warnings(
+    store: &Store,
+    my_agent_id: &str,
+    my_worktree: &str,
+    cursor: i64,
+    sessions: &[Session],
+) -> Result<Vec<RealityWarning>, AppError> {
+    let mut warnings = Vec::new();
+
+    let changes = store.branch_changes_since(my_agent_id, cursor)?;
+    if let (Some((first_from, _)), Some((_, last_to))) = (changes.first(), changes.last()) {
+        let show = |b: &Option<String>| b.clone().unwrap_or_else(|| "(detached)".to_string());
+        warnings.push(RealityWarning {
+            kind: "branch_changed".to_string(),
+            worktree: Some(my_worktree.to_string()),
+            paths: Vec::new(),
+            total_count: 0,
+            detail: Some(format!(
+                "branch changed from `{}` to `{}` since your last brief; verify before committing",
+                show(first_from),
+                show(last_to)
+            )),
+        });
+    }
+
+    let my_canon = canonical_str(my_worktree);
+    let sharers: Vec<String> = sessions
+        .iter()
+        .filter(|s| s.agent_id != my_agent_id)
+        .filter(|s| s.status == "active" || s.status == "stale")
+        .filter(|s| canonical_str(&s.worktree) == my_canon)
+        .map(|s| s.agent_id.clone())
+        .collect();
+    if !sharers.is_empty() {
+        let n = sharers.len();
+        warnings.push(RealityWarning {
+            kind: "shared_worktree".to_string(),
+            worktree: Some(my_worktree.to_string()),
+            paths: Vec::new(),
+            total_count: 0,
+            detail: Some(format!(
+                "{n} other active session(s) share this worktree: {}; a checkout or commit by one affects all. Prefer separate `git worktree`s",
+                sharers.join(", ")
+            )),
+        });
+    }
+
+    Ok(warnings)
 }
 
 /// Inspects ONLY the caller's worktree plus worktrees owned by active/stale sessions
@@ -866,6 +926,15 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         out.push_str("\n### Git Reality Warnings\n");
         for w in &b.reality_warnings {
             let wt = w.worktree.as_deref().unwrap_or("repo");
+            if w.paths.is_empty() && w.total_count == 0 {
+                out.push_str(&format!(
+                    "- `{}` ({}): {}\n",
+                    w.kind,
+                    wt,
+                    w.detail.as_deref().unwrap_or("")
+                ));
+                continue;
+            }
             out.push_str(&format!(
                 "- `{}` ({}, {} files): `{}`{}\n",
                 w.kind,
