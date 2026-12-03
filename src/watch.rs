@@ -12,11 +12,12 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, Wrap,
+    Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
 };
 use ratatui::{Frame, Terminal};
 use std::collections::BTreeMap;
 use std::io::{self, Stdout};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const TAB_LABELS: [&str; 5] = ["Overview", "Chat", "Proposals", "Tasks", "Activity"];
@@ -259,14 +260,18 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
     out
 }
 
-/// Runs the interactive terminal UI until the user exits with `q`, `Esc`, or `Ctrl+C`.
-pub fn run_watch_tui(engine: &crate::Engine, interval_ms: u64) -> Result<(), AppError> {
+fn install_panic_guard() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
         default_hook(info);
     }));
+}
+
+/// Runs the interactive terminal UI until the user exits with `q`, `Esc`, or `Ctrl+C`.
+pub fn run_watch_tui(engine: &crate::Engine, interval_ms: u64) -> Result<(), AppError> {
+    install_panic_guard();
 
     let mut guard = TerminalGuard::enter()?;
     let refresh_every = Duration::from_millis(interval_ms.max(100));
@@ -298,6 +303,223 @@ pub fn run_watch_tui(engine: &crate::Engine, interval_ms: u64) -> Result<(), App
     }
 
     Ok(())
+}
+
+/// Runs the multi-repository discovery lobby UI (`parley watch --all`), allowing drilling into any repo.
+pub fn run_watch_all_tui(cwd: &Path, interval_ms: u64) -> Result<(), AppError> {
+    install_panic_guard();
+
+    let mut guard = TerminalGuard::enter()?;
+    let refresh_every = Duration::from_millis(interval_ms.max(100));
+    let mut projects = crate::registry::discover_projects(cwd, None, true);
+    let mut lobby_sel = 0usize;
+    let mut lobby_last_refresh = Instant::now();
+    let mut lobby_toast: Option<(String, Instant)> = None;
+    let mut active_repo: Option<(crate::Engine, WatchSnapshot, WatchState)> = None;
+
+    loop {
+        if let Some((ref engine, ref mut snap, ref mut state)) = active_repo {
+            clamp_selection(snap, state);
+            guard
+                .terminal
+                .draw(|f| draw_ui(f, snap, state, refresh_every))
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("draw tui: {e}")))?;
+
+            let timeout = refresh_every.saturating_sub(state.last_refresh.elapsed());
+            let mut close_repo = false;
+            if event::poll(timeout).map_err(|e| AppError::Internal(anyhow::anyhow!("poll: {e}")))? {
+                if let TermEvent::Key(key) = event::read()
+                    .map_err(|e| AppError::Internal(anyhow::anyhow!("read key: {e}")))?
+                {
+                    if matches!(key.code, KeyCode::Backspace) {
+                        close_repo = true;
+                    } else if handle_key(key, engine, snap, state)? {
+                        break;
+                    }
+                }
+            }
+            if close_repo {
+                active_repo = None;
+                projects = crate::registry::discover_projects(cwd, None, true);
+                lobby_last_refresh = Instant::now();
+                continue;
+            }
+            if state.last_refresh.elapsed() >= refresh_every {
+                *snap = engine.watch_snapshot(200, 100)?;
+                state.last_refresh = Instant::now();
+            }
+            continue;
+        }
+
+        if !projects.is_empty() && lobby_sel >= projects.len() {
+            lobby_sel = projects.len() - 1;
+        }
+        let toast_msg = lobby_toast
+            .as_ref()
+            .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(4))
+            .map(|(s, _)| s.as_str());
+        guard
+            .terminal
+            .draw(|f| draw_lobby_ui(f, cwd, &projects, lobby_sel, toast_msg, refresh_every))
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("draw tui: {e}")))?;
+
+        let timeout = refresh_every.saturating_sub(lobby_last_refresh.elapsed());
+        if event::poll(timeout).map_err(|e| AppError::Internal(anyhow::anyhow!("poll: {e}")))? {
+            if let TermEvent::Key(key) =
+                event::read().map_err(|e| AppError::Internal(anyhow::anyhow!("read key: {e}")))?
+            {
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('c'))
+                {
+                    break;
+                }
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !projects.is_empty() && lobby_sel + 1 < projects.len() {
+                            lobby_sel += 1;
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        lobby_sel = lobby_sel.saturating_sub(1);
+                    }
+                    KeyCode::Char('r') => {
+                        projects = crate::registry::discover_projects(cwd, None, true);
+                        lobby_last_refresh = Instant::now();
+                        lobby_toast = Some(("Refreshed repository list".into(), Instant::now()));
+                    }
+                    KeyCode::Enter => {
+                        if let Some(proj) = projects.get(lobby_sel) {
+                            match crate::Engine::open(Path::new(&proj.repo_root), None).and_then(
+                                |eng| {
+                                    let snap = eng.watch_snapshot(200, 100)?;
+                                    Ok((eng, snap))
+                                },
+                            ) {
+                                Ok((eng, snap)) => {
+                                    active_repo = Some((eng, snap, WatchState::new()));
+                                }
+                                Err(e) => {
+                                    lobby_toast =
+                                        Some((format!("Open failed: {e}"), Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if lobby_last_refresh.elapsed() >= refresh_every {
+            projects = crate::registry::discover_projects(cwd, None, true);
+            lobby_last_refresh = Instant::now();
+        }
+    }
+
+    Ok(())
+}
+
+fn draw_lobby_ui(
+    f: &mut Frame<'_>,
+    cwd: &Path,
+    projects: &[crate::registry::DiscoveredProject],
+    selected: usize,
+    toast: Option<&str>,
+    refresh_every: Duration,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(8),
+            Constraint::Length(1),
+        ])
+        .split(f.area());
+
+    let banner = Paragraph::new(vec![
+        Line::from(vec![
+            Span::styled(
+                " parley watch --all ",
+                Style::default()
+                    .bg(Color::Blue)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                "  cwd: {}  |  {} repo(s) discovered  |  poll: {}ms",
+                cwd.display(),
+                projects.len(),
+                refresh_every.as_millis()
+            )),
+        ]),
+        Line::from(toast.map(|t| format!("  ! {t}")).unwrap_or_else(|| {
+            "  Select a coordinated repository and press Enter to inspect.".to_string()
+        })),
+    ]);
+    f.render_widget(banner, chunks[0]);
+
+    let rows: Vec<Row> = projects
+        .iter()
+        .map(|p| {
+            Row::new(vec![
+                Cell::from(p.repo_root.clone()),
+                Cell::from(p.relation.clone()),
+                Cell::from(p.branch.as_deref().unwrap_or("-").to_string()),
+                Cell::from(p.active_peers.to_string()),
+                Cell::from(p.open_proposals.to_string()),
+                Cell::from(p.open_tasks.to_string()),
+                Cell::from(p.latest_seq.to_string()),
+            ])
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(24),
+            Constraint::Length(9),
+            Constraint::Length(16),
+            Constraint::Length(6),
+            Constraint::Length(9),
+            Constraint::Length(6),
+            Constraint::Length(6),
+        ],
+    )
+    .header(
+        Row::new(vec![
+            "Repo",
+            "Relation",
+            "Branch",
+            "Peers",
+            "Proposals",
+            "Tasks",
+            "Seq",
+        ])
+        .style(
+            Style::default()
+                .add_modifier(Modifier::BOLD)
+                .fg(Color::Cyan),
+        ),
+    )
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Discovered Parley Repositories"),
+    )
+    .row_highlight_style(SEL_STYLE);
+
+    let mut table_state = TableState::default();
+    if !projects.is_empty() {
+        table_state.select(Some(selected.min(projects.len() - 1)));
+    }
+    f.render_stateful_widget(table, chunks[1], &mut table_state);
+
+    let footer = Paragraph::new(
+        " ↑/↓ Select  Enter Open repo  Backspace Return to lobby  r Refresh  q/Esc Quit ",
+    )
+    .style(Style::default().fg(Color::DarkGray));
+    f.render_widget(footer, chunks[2]);
 }
 
 fn handle_key(

@@ -59,6 +59,7 @@ When multiple independent agents work on the same codebase across different harn
    - **Opt-in durable tier** (`<repo-root>/.parley/`): One YAML-frontmatter Markdown file per decision, task, handoff, or proposal for clean git merges and cross-machine / cloud-agent handoffs.
 3. **Seven clean primitives**: `Session`, `Claim` (paths, `lane:<slug>`, `resource:<slug>`), `Task` (tasks & cross-lane `request`s), `Fact` (keyed, supersedable, optionally `pinned` to Tier 1), `Message` (targeted & threaded), `Proposal` (multi-round consensus with `needs_human` escalation), and `Handoff`.
 4. **Token discipline with scoped doc pointers**: `parley brief` stays bounded (~900 tokens) while surfacing scope-matching `[[docs]]` pointers (`path#section` + 1-line summary) so agents read deeper references only when relevant.
+5. **Five-layer zero-prompt discovery**: `parley setup` installs global always-on 4-line micro-rules and silent-when-solo lifecycle hooks (`parley hook`); `parley enable` marks a repo for automatic MCP `initialize` registration + `instructions`; and `~/.parley/registry.json` (`parley discover`, `parley_discover`, `parley watch --all`) lets parent/orchestrator sessions spot active child repos without dirtying solo repositories.
 
 ---
 
@@ -95,9 +96,11 @@ parley wait --watch-glob src/auth/** --on-handoff --timeout 30
 parley handoff create --summary "Rotation complete" --verified-cmd "cargo test" --durable
 parley leave
 
-# Live human monitoring TUI (and non-interactive snapshot)
+# Live human monitoring TUI (single repo, multi-repo lobby, and one-shot snapshot)
 parley watch
+parley watch --all
 parley watch --once --format json
+parley discover ~/code
 ```
 
 ---

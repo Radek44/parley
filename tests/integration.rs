@@ -888,7 +888,7 @@ fn test_stdio_mcp_server_end_to_end() {
         }),
     );
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
 
     let brief_resp = send_and_recv(
         &mut stdin,
@@ -2550,4 +2550,562 @@ fn test_mcp_initialize_auto_joins_only_in_enabled_repo() {
     assert_eq!(run_parley(&repo, &["init"]).0, 0);
     assert!(store_dir.join("enabled").exists());
     assert!(!store_dir.join("disabled").exists());
+}
+
+#[test]
+fn test_registry_and_discover_child_repos() {
+    let tmp = TempDir::new().unwrap();
+    let parent = tmp.path().join("workspace");
+    let fake_home = tmp.path().join("parley-home");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+
+    let repo_a = parent.join("repo-a");
+    let repo_b = parent.join("repo-b");
+    for repo in [&repo_a, &repo_b] {
+        std::fs::create_dir_all(repo).unwrap();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        git(repo, &["config", "user.name", "Tester"]);
+        std::fs::write(repo.join("README.md"), "# hi\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "init"]);
+    }
+
+    // Enable repo-a and register an active peer in its store with PARLEY_HOME isolated.
+    assert_eq!(
+        run_parley_env(&repo_a, &["enable"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+    assert_eq!(
+        run_parley_env(
+            &repo_a,
+            &["--agent", "codex-a", "--harness", "codex", "join"],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+
+    // Discover from parent folder without creating parent/.parley.
+    let (code, out, err) = run_parley_env(
+        &parent,
+        &["--format", "json", "discover"],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(!parent.join(".parley").exists());
+
+    let discovered: Value = serde_json::from_str(&out).unwrap();
+    let projects = discovered.as_array().unwrap();
+    let canon_a = std::fs::canonicalize(&repo_a)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let entry_a = projects
+        .iter()
+        .find(|p| p["repo_root"] == canon_a)
+        .expect("repo-a discovered");
+    assert_eq!(entry_a["relation"], "child");
+    assert!(entry_a["active_peers"].as_u64().unwrap() >= 1);
+    let canon_b = std::fs::canonicalize(&repo_b)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(!projects.iter().any(|p| p["repo_root"] == canon_b));
+
+    // Spawn MCP server at parent (outside any git repo) with isolated PARLEY_HOME.
+    let mut child = Command::new(bin())
+        .current_dir(&parent)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .env("PARLEY_HOME", &home_str)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parley mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "claude-code", "version": "1.0.0" }
+        }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&init_req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let init_resp: Value = serde_json::from_str(&line).unwrap();
+    let instructions = init_resp["result"]["instructions"]
+        .as_str()
+        .expect("orchestrator instructions should announce active child repo");
+    assert!(instructions.contains("repo-a"), "{instructions}");
+    assert!(instructions.contains("parley_discover"), "{instructions}");
+
+    let disc_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "parley_discover", "arguments": {} }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&disc_req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let disc_resp: Value = serde_json::from_str(&line).unwrap();
+    let mcp_projects = disc_resp["result"]["structuredContent"]["projects"]
+        .as_array()
+        .unwrap();
+    assert!(mcp_projects.iter().any(|p| p["repo_root"] == canon_a));
+    assert!(!parent.join(".parley").exists());
+
+    drop(stdin);
+    let _ = child.wait();
+}
+
+#[test]
+fn test_hook_silent_when_solo_and_active_when_enabled() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let fake_home = tmp.path().join("parley-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+    let store_dir = repo.join(".git").join("parley");
+
+    // On an unenabled solo repo: every hook exits 0 with empty stdout and creates no .git/parley.
+    for args in [
+        &["hook", "session-start"][..],
+        &["hook", "pre-edit", "--file", "src/a.rs"][..],
+        &["hook", "stop"][..],
+        &["hook", "session-end"][..],
+    ] {
+        let (code, out, err) = run_parley_env(&repo, args, &[("PARLEY_HOME", &home_str)]);
+        assert_eq!(code, 0, "args={args:?} stderr={err}");
+        assert!(
+            out.is_empty(),
+            "expected silent output for {args:?}, got: {out}"
+        );
+        assert!(!store_dir.exists(), ".git/parley should not be created");
+    }
+
+    // Enable repo and have peer acquire exclusive claim + send message.
+    assert_eq!(
+        run_parley_env(&repo, &["enable"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "codex-peer",
+                "--harness",
+                "codex",
+                "claim",
+                "src/a.rs",
+                "--intent",
+                "Editing a.rs"
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "codex-peer",
+                "--harness",
+                "codex",
+                "msg",
+                "--to",
+                "@claude-me",
+                "Heads up"
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+
+    // session-start surfaces active peer brief.
+    let (code, start_out, err) = run_parley_env(
+        &repo,
+        &[
+            "--agent",
+            "claude-me",
+            "--harness",
+            "claude-code",
+            "hook",
+            "session-start",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(start_out.contains("codex-peer"), "{start_out}");
+
+    // Reset cursor via fresh peer msg so `stop` detects unread message.
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "codex-peer",
+                "--harness",
+                "codex",
+                "msg",
+                "--to",
+                "@claude-me",
+                "Ping before stop"
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+
+    // pre-edit warns without --block, fails with exit 3 on --block.
+    let (code, warn_out, _) = run_parley_env(
+        &repo,
+        &[
+            "--agent",
+            "claude-me",
+            "--harness",
+            "claude-code",
+            "hook",
+            "pre-edit",
+            "--file",
+            "src/a.rs",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0);
+    assert!(warn_out.contains("codex-peer"), "{warn_out}");
+
+    let (code_block, _, _) = run_parley_env(
+        &repo,
+        &[
+            "--agent",
+            "claude-me",
+            "--harness",
+            "claude-code",
+            "hook",
+            "pre-edit",
+            "--file",
+            "src/a.rs",
+            "--block",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code_block, 3);
+
+    // stop surfaces unread messages.
+    let (code, stop_out, _) = run_parley_env(
+        &repo,
+        &[
+            "--agent",
+            "claude-me",
+            "--harness",
+            "claude-code",
+            "hook",
+            "stop",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0);
+    assert!(stop_out.contains("unread"), "{stop_out}");
+
+    // session-end leaves cleanly.
+    let (code, _, _) = run_parley_env(
+        &repo,
+        &[
+            "--agent",
+            "claude-me",
+            "--harness",
+            "claude-code",
+            "hook",
+            "session-end",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0);
+    assert!(!active_session_ids(&status_json(&repo)).contains(&"claude-me".to_string()));
+}
+
+#[test]
+fn test_setup_global_rules_and_claude_hooks_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".gemini/config")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".cursor")).unwrap();
+
+    // Pre-populate user rules & custom Claude hook that must be preserved.
+    std::fs::write(fake_home.join(".claude/CLAUDE.md"), "# User Claude Rules\n").unwrap();
+    std::fs::write(fake_home.join(".codex/AGENTS.md"), "# User Codex Rules\n").unwrap();
+    std::fs::write(fake_home.join(".gemini/GEMINI.md"), "# User Gemini Rules\n").unwrap();
+    std::fs::write(
+        fake_home.join(".claude/settings.json"),
+        r#"{
+  "theme": "dark",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "custom-bash-guard" }]
+      }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+
+    let home_str = fake_home.to_string_lossy().into_owned();
+    let (code, _, stderr) = run_parley(
+        tmp.path(),
+        &[
+            "setup",
+            "--claude",
+            "--codex",
+            "--antigravity",
+            "--cursor",
+            "--home",
+            &home_str,
+            "--no-install-bin",
+            "--bin-path",
+            "/usr/local/bin/parley",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    for rel in [".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md"] {
+        let content = std::fs::read_to_string(fake_home.join(rel)).unwrap();
+        assert!(content.contains("# User "), "{rel}: {content}");
+        assert!(
+            content.contains("<!-- parley:start -->"),
+            "{rel}: {content}"
+        );
+    }
+    let cursor_rule = std::fs::read_to_string(fake_home.join(".cursor/rules/parley.mdc")).unwrap();
+    assert!(cursor_rule.contains("alwaysApply: true"));
+    assert!(cursor_rule.contains("<!-- parley:start -->"));
+
+    let settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["theme"], "dark");
+    assert!(settings["hooks"]["SessionStart"].is_array());
+    assert!(settings["hooks"]["Stop"].is_array());
+    assert!(settings["hooks"]["SessionEnd"].is_array());
+    let pre_tool = settings["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre_tool.len(), 2, "{pre_tool:?}");
+
+    let (code, doc_out, _) = run_parley(
+        tmp.path(),
+        &[
+            "--format", "json", "doctor", "--global", "--home", &home_str,
+        ],
+    );
+    assert_eq!(code, 0);
+    let doc: Value = serde_json::from_str(&doc_out).unwrap();
+    let harnesses = doc["harnesses"].as_array().unwrap();
+    assert!(harnesses.iter().all(|h| h["global_rule_installed"] == true));
+    let claude = harnesses
+        .iter()
+        .find(|h| h["harness"] == "claude-code")
+        .unwrap();
+    assert_eq!(claude["global_hooks_configured"], true);
+
+    // Uninstall removes Parley rules and hooks while keeping user content & custom hooks.
+    assert_eq!(
+        run_parley(
+            tmp.path(),
+            &[
+                "setup",
+                "--claude",
+                "--codex",
+                "--antigravity",
+                "--cursor",
+                "--uninstall",
+                "--home",
+                &home_str,
+                "--no-install-bin",
+            ],
+        )
+        .0,
+        0
+    );
+    for (rel, expected) in [
+        (".claude/CLAUDE.md", "# User Claude Rules"),
+        (".codex/AGENTS.md", "# User Codex Rules"),
+        (".gemini/GEMINI.md", "# User Gemini Rules"),
+    ] {
+        let content = std::fs::read_to_string(fake_home.join(rel)).unwrap();
+        assert!(content.contains(expected), "{rel}: {content}");
+        assert!(!content.contains("parley:start"), "{rel}: {content}");
+    }
+    assert!(!fake_home.join(".cursor/rules/parley.mdc").exists());
+
+    let settings_after: Value = serde_json::from_str(
+        &std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    let pre_after = settings_after["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre_after.len(), 1);
+    assert_eq!(pre_after[0]["matcher"], "Bash");
+    assert_eq!(
+        settings_after["hooks"]["SessionStart"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(settings_after["hooks"]["Stop"].as_array().unwrap().len(), 0);
+
+    // `--no-global-rules --no-global-hooks` skips installing rules and hooks.
+    let home_skip = tmp.path().join("home-skip");
+    std::fs::create_dir_all(&home_skip).unwrap();
+    let skip_str = home_skip.to_string_lossy().into_owned();
+    assert_eq!(
+        run_parley(
+            tmp.path(),
+            &[
+                "setup",
+                "--claude",
+                "--cursor",
+                "--no-global-rules",
+                "--no-global-hooks",
+                "--home",
+                &skip_str,
+                "--no-install-bin",
+                "--bin-path",
+                "/usr/local/bin/parley",
+            ],
+        )
+        .0,
+        0
+    );
+    assert!(!home_skip.join(".claude/CLAUDE.md").exists());
+    assert!(!home_skip.join(".claude/settings.json").exists());
+    assert!(!home_skip.join(".cursor/rules/parley.mdc").exists());
+}
+
+#[test]
+fn test_discover_and_mcp_skip_disabled_repos() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let fake_home = tmp.path().join("parley-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+    let repo_canon = std::fs::canonicalize(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Enable repo and initialize via MCP so it gets registered in registry.json.
+    assert_eq!(
+        run_parley_env(&repo, &["enable"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+    let mut mcp_enable = Command::new(bin())
+        .current_dir(&repo)
+        .env("PARLEY_HOME", &home_str)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = mcp_enable.stdin.take().unwrap();
+        let stdout = mcp_enable.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "codex" } }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+    }
+    let _ = mcp_enable.wait();
+
+    let (code, disc_before, _) = run_parley_env(
+        &repo,
+        &["--format", "json", "discover", "--all"],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0);
+    let before_arr: Value = serde_json::from_str(&disc_before).unwrap();
+    assert!(before_arr
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["repo_root"] == repo_canon));
+
+    // Disable repo: discover --all AND MCP initialize from `/` must no longer advertise it.
+    assert_eq!(
+        run_parley_env(&repo, &["disable"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+    let (code, disc_after, _) = run_parley_env(
+        &repo,
+        &["--format", "json", "discover", "--all"],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0);
+    let after_arr: Value = serde_json::from_str(&disc_after).unwrap();
+    assert!(!after_arr
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["repo_root"] == repo_canon));
+
+    let mut mcp_root = Command::new(bin())
+        .current_dir("/")
+        .env("PARLEY_HOME", &home_str)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    {
+        let mut stdin = mcp_root.stdin.take().unwrap();
+        let stdout = mcp_root.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "antigravity" } }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        reader.read_line(&mut line).unwrap();
+    }
+    let _ = mcp_root.wait();
+    let root_resp: Value = serde_json::from_str(&line).unwrap();
+    let root_instr = root_resp["result"]["instructions"].as_str().unwrap_or("");
+    assert!(!root_instr.contains(&repo_canon), "{root_instr}");
 }

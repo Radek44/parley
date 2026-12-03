@@ -103,8 +103,51 @@ pub enum Commands {
     /// Check store, SQLite journal mode, git discovery, and harness integration
     Doctor(DoctorArgs),
 
+    /// Discover Parley-coordinated repositories nearby and across the machine registry
+    Discover(DiscoverArgs),
+
+    /// Run silent-when-solo harness lifecycle hooks
+    Hook(HookArgs),
+
     /// Start synchronous JSON-RPC 2.0 stdio MCP server
     Mcp,
+}
+
+#[derive(Debug, Args)]
+pub struct DiscoverArgs {
+    /// Root directory to search (defaults to current working directory)
+    pub path: Option<PathBuf>,
+    /// Include all repositories recorded in ~/.parley/registry.json
+    #[arg(long)]
+    pub all: bool,
+    /// Override HOME directory for registry lookup (for testing)
+    #[arg(long)]
+    pub home: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct HookArgs {
+    #[command(subcommand)]
+    pub sub: HookSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookSubcommand {
+    /// Silent-when-solo SessionStart hook (prints brief only when repo is parley-enabled)
+    SessionStart,
+    /// Silent-when-solo PreToolUse hook checking conflicting active claims
+    PreEdit {
+        /// Optional file path being edited (otherwise parsed from stdin JSON tool_input)
+        #[arg(long)]
+        file: Option<String>,
+        /// Exit non-zero when blocked by another peer's exclusive claim
+        #[arg(long)]
+        block: bool,
+    },
+    /// Silent-when-solo Stop hook checking unread peer messages or pending handoffs
+    Stop,
+    /// Silent-when-solo SessionEnd hook leaving the session and releasing claims
+    SessionEnd,
 }
 
 #[derive(Debug, Args)]
@@ -136,6 +179,12 @@ pub struct SetupArgs {
     /// Override binary path written into MCP configs
     #[arg(long)]
     pub bin_path: Option<PathBuf>,
+    /// Do not install global always-on micro-rules
+    #[arg(long)]
+    pub no_global_rules: bool,
+    /// Do not configure global silent-when-solo Claude Code hooks
+    #[arg(long)]
+    pub no_global_hooks: bool,
 }
 
 #[derive(Debug, Args)]
@@ -471,6 +520,9 @@ pub struct WatchArgs {
     /// Print a single snapshot and exit without entering the terminal UI
     #[arg(long)]
     pub once: bool,
+    /// Monitor all discovered Parley-coordinated repositories across the machine registry
+    #[arg(long)]
+    pub all: bool,
 }
 
 pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
@@ -484,6 +536,8 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 dry_run: args.dry_run,
                 uninstall: args.uninstall,
                 no_install_bin: args.no_install_bin,
+                no_global_rules: args.no_global_rules,
+                no_global_hooks: args.no_global_hooks,
                 home_override: args.home,
                 bin_path_override: args.bin_path,
             })?;
@@ -556,6 +610,47 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 s
             });
         }
+        Commands::Discover(args) => {
+            let target = args.path.as_deref().unwrap_or(cwd);
+            let projects =
+                crate::registry::discover_projects(target, args.home.as_deref(), args.all);
+            return format_output(cli.format, &projects, || {
+                crate::registry::format_discovered_md(target, &projects)
+            });
+        }
+        Commands::Hook(args) => {
+            let store = cli.store.as_deref();
+            let agent = cli.agent.as_deref();
+            let harness = cli.harness.as_deref();
+            let out = match args.sub {
+                HookSubcommand::SessionStart => {
+                    crate::hook::run_hook_session_start(cwd, store, agent, harness)?
+                }
+                HookSubcommand::PreEdit { file, block } => crate::hook::run_hook_pre_edit(
+                    cwd,
+                    store,
+                    agent,
+                    harness,
+                    file.as_deref(),
+                    block,
+                )?,
+                HookSubcommand::Stop => crate::hook::run_hook_stop(cwd, store, agent, harness)?,
+                HookSubcommand::SessionEnd => {
+                    crate::hook::run_hook_session_end(cwd, store, agent, harness)?
+                }
+            };
+            return Ok(out);
+        }
+        Commands::Watch(ref args) if args.all => {
+            if args.once {
+                let projects = crate::registry::discover_projects(cwd, None, true);
+                return format_output(cli.format, &projects, || {
+                    crate::registry::format_discovered_md(cwd, &projects)
+                });
+            }
+            crate::watch::run_watch_all_tui(cwd, args.interval)?;
+            return Ok(String::new());
+        }
         Commands::Mcp => {
             run_mcp_server(
                 cwd,
@@ -568,8 +663,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         _ => {}
     }
 
-    let mut engine = Engine::open(cwd, cli.store.as_deref())?;
-    engine.infer_identity = true;
+    let engine = Engine::open_for_cli(cwd, cli.store.as_deref())?;
     let agent = cli.agent.as_deref();
     let harness = cli.harness.as_deref();
 
@@ -1144,6 +1238,8 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         | Commands::Init(_)
         | Commands::Enable
         | Commands::Disable
+        | Commands::Discover(_)
+        | Commands::Hook(_)
         | Commands::Mcp => unreachable!(),
     }
 }
@@ -1270,9 +1366,20 @@ fn format_global_doctor_md(d: &GlobalDoctorReport) -> String {
         }
     );
     for h in &d.harnesses {
+        let hooks_part = if h.harness == "claude-code" {
+            format!(", hooks: `{}`", h.global_hooks_configured)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "- **{}** (detected: `{}`, mcp: `{}`, skill: `{}`): `{}`\n",
-            h.harness, h.detected, h.mcp_configured, h.skill_installed, h.config_path
+            "- **{}** (detected: `{}`, mcp: `{}`, skill: `{}`, rule: `{}`{}): `{}`\n",
+            h.harness,
+            h.detected,
+            h.mcp_configured,
+            h.skill_installed,
+            h.global_rule_installed,
+            hooks_part,
+            h.config_path
         ));
     }
     out

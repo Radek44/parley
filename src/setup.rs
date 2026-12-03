@@ -26,6 +26,24 @@ When working inside any multi-agent repository or git worktree:
 4. **Wrap-Up / Handoff**: Emit a structured handoff (`parley_handoff`) and close cleanly with `parley_leave`.
 "#;
 
+const GLOBAL_RULE_SNIPPET: &str = r#"<!-- parley:start -->
+## Multi-Agent Coordination (`parley`)
+- If `parley` MCP instructions announce peers/coordinated repos, you see `.parley/`, or you work across repos: call `parley_discover` / `parley_brief` before reading or editing, claim files/lanes via `parley_claim`, and finish with `parley_handoff` + `parley_leave`.
+- In solo uncoordinated repos with no peers or `.parley/` state, proceed normally without invoking `parley`.
+<!-- parley:end -->"#;
+
+const CURSOR_RULE_CONTENT: &str = r#"---
+description: Parley multi-agent coordination
+alwaysApply: true
+---
+
+<!-- parley:start -->
+## Multi-Agent Coordination (`parley`)
+- If `parley` MCP instructions announce peers/coordinated repos, you see `.parley/`, or you work across repos: call `parley_discover` / `parley_brief` before reading or editing, claim files/lanes via `parley_claim`, and finish with `parley_handoff` + `parley_leave`.
+- In solo uncoordinated repos with no peers or `.parley/` state, proceed normally without invoking `parley`.
+<!-- parley:end -->
+"#;
+
 #[derive(Debug, Clone)]
 pub struct SetupOptions {
     pub claude: bool,
@@ -35,6 +53,8 @@ pub struct SetupOptions {
     pub dry_run: bool,
     pub uninstall: bool,
     pub no_install_bin: bool,
+    pub no_global_rules: bool,
+    pub no_global_hooks: bool,
     pub home_override: Option<PathBuf>,
     pub bin_path_override: Option<PathBuf>,
 }
@@ -54,6 +74,8 @@ pub struct HarnessStatus {
     pub detected: bool,
     pub mcp_configured: bool,
     pub skill_installed: bool,
+    pub global_rule_installed: bool,
+    pub global_hooks_configured: bool,
     pub config_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skill_path: Option<String>,
@@ -187,9 +209,13 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
                     .join("skills")
                     .join("parley")
                     .join("SKILL.md");
+                let rule_path = home.join(".gemini").join("GEMINI.md");
                 if opts.uninstall {
                     remove_json_mcp_server(&mcp_path, "parley", opts.dry_run, &mut actions)?;
                     remove_file_if_exists(&skill_path, opts.dry_run, &mut actions)?;
+                    if rule_path.is_file() {
+                        crate::init::remove_marker_block(&rule_path, opts.dry_run, &mut actions)?;
+                    }
                 } else {
                     upsert_json_mcp_server(
                         &mcp_path,
@@ -200,6 +226,14 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
                         &mut actions,
                     )?;
                     upsert_skill_file(&skill_path, opts.dry_run, &mut actions)?;
+                    if !opts.no_global_rules {
+                        crate::init::upsert_marker_file(
+                            &rule_path,
+                            GLOBAL_RULE_SNIPPET,
+                            opts.dry_run,
+                            &mut actions,
+                        )?;
+                    }
                 }
             }
             "codex" => {
@@ -209,12 +243,24 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
                     .join("skills")
                     .join("parley")
                     .join("SKILL.md");
+                let rule_path = home.join(".codex").join("AGENTS.md");
                 if opts.uninstall {
                     remove_codex_mcp_server(&toml_path, opts.dry_run, &mut actions)?;
                     remove_file_if_exists(&skill_path, opts.dry_run, &mut actions)?;
+                    if rule_path.is_file() {
+                        crate::init::remove_marker_block(&rule_path, opts.dry_run, &mut actions)?;
+                    }
                 } else {
                     upsert_codex_mcp_server(&toml_path, &bin_path, opts.dry_run, &mut actions)?;
                     upsert_skill_file(&skill_path, opts.dry_run, &mut actions)?;
+                    if !opts.no_global_rules {
+                        crate::init::upsert_marker_file(
+                            &rule_path,
+                            GLOBAL_RULE_SNIPPET,
+                            opts.dry_run,
+                            &mut actions,
+                        )?;
+                    }
                 }
             }
             "claude" => {
@@ -224,9 +270,21 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
                     .join("skills")
                     .join("parley")
                     .join("SKILL.md");
+                let rule_path = home.join(".claude").join("CLAUDE.md");
+                let settings_path = home.join(".claude").join("settings.json");
                 if opts.uninstall {
                     remove_json_mcp_server(&mcp_path, "parley", opts.dry_run, &mut actions)?;
                     remove_file_if_exists(&skill_path, opts.dry_run, &mut actions)?;
+                    if rule_path.is_file() {
+                        crate::init::remove_marker_block(&rule_path, opts.dry_run, &mut actions)?;
+                    }
+                    if settings_path.is_file() {
+                        crate::init::remove_claude_hooks(
+                            &settings_path,
+                            opts.dry_run,
+                            &mut actions,
+                        )?;
+                    }
                 } else {
                     upsert_json_mcp_server(
                         &mcp_path,
@@ -237,12 +295,30 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
                         &mut actions,
                     )?;
                     upsert_skill_file(&skill_path, opts.dry_run, &mut actions)?;
+                    if !opts.no_global_rules {
+                        crate::init::upsert_marker_file(
+                            &rule_path,
+                            GLOBAL_RULE_SNIPPET,
+                            opts.dry_run,
+                            &mut actions,
+                        )?;
+                    }
+                    if !opts.no_global_hooks {
+                        upsert_global_claude_hooks(
+                            &settings_path,
+                            &bin_path,
+                            opts.dry_run,
+                            &mut actions,
+                        )?;
+                    }
                 }
             }
             "cursor" => {
                 let mcp_path = home.join(".cursor").join("mcp.json");
+                let rule_path = home.join(".cursor").join("rules").join("parley.mdc");
                 if opts.uninstall {
                     remove_json_mcp_server(&mcp_path, "parley", opts.dry_run, &mut actions)?;
+                    remove_file_if_exists(&rule_path, opts.dry_run, &mut actions)?;
                 } else {
                     upsert_json_mcp_server(
                         &mcp_path,
@@ -252,6 +328,9 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
                         opts.dry_run,
                         &mut actions,
                     )?;
+                    if !opts.no_global_rules {
+                        upsert_cursor_rule(&rule_path, opts.dry_run, &mut actions)?;
+                    }
                 }
             }
             _ => {}
@@ -280,6 +359,7 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
         .join("skills")
         .join("parley")
         .join("SKILL.md");
+    let agy_rule = home.join(".gemini").join("GEMINI.md");
 
     let codex_toml = home.join(".codex").join("config.toml");
     let codex_skill = home
@@ -287,6 +367,7 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
         .join("skills")
         .join("parley")
         .join("SKILL.md");
+    let codex_rule = home.join(".codex").join("AGENTS.md");
 
     let claude_json = home.join(".claude.json");
     let claude_skill = home
@@ -294,8 +375,11 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
         .join("skills")
         .join("parley")
         .join("SKILL.md");
+    let claude_rule = home.join(".claude").join("CLAUDE.md");
+    let claude_settings = home.join(".claude").join("settings.json");
 
     let cursor_json = home.join(".cursor").join("mcp.json");
+    let cursor_rule = home.join(".cursor").join("rules").join("parley.mdc");
 
     let harnesses = vec![
         HarnessStatus {
@@ -303,6 +387,8 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
             detected: home.join(".gemini").is_dir(),
             mcp_configured: json_has_mcp_server(&agy_mcp, "parley"),
             skill_installed: agy_skill.is_file(),
+            global_rule_installed: file_contains_marker(&agy_rule),
+            global_hooks_configured: false,
             config_path: agy_mcp.to_string_lossy().into_owned(),
             skill_path: Some(agy_skill.to_string_lossy().into_owned()),
         },
@@ -311,6 +397,8 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
             detected: home.join(".codex").is_dir(),
             mcp_configured: toml_has_codex_mcp(&codex_toml),
             skill_installed: codex_skill.is_file(),
+            global_rule_installed: file_contains_marker(&codex_rule),
+            global_hooks_configured: false,
             config_path: codex_toml.to_string_lossy().into_owned(),
             skill_path: Some(codex_skill.to_string_lossy().into_owned()),
         },
@@ -319,6 +407,8 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
             detected: home.join(".claude").is_dir() || claude_json.is_file(),
             mcp_configured: json_has_mcp_server(&claude_json, "parley"),
             skill_installed: claude_skill.is_file(),
+            global_rule_installed: file_contains_marker(&claude_rule),
+            global_hooks_configured: json_has_claude_parley_hooks(&claude_settings),
             config_path: claude_json.to_string_lossy().into_owned(),
             skill_path: Some(claude_skill.to_string_lossy().into_owned()),
         },
@@ -327,6 +417,8 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
             detected: home.join(".cursor").is_dir(),
             mcp_configured: json_has_mcp_server(&cursor_json, "parley"),
             skill_installed: false,
+            global_rule_installed: cursor_rule.is_file(),
+            global_hooks_configured: false,
             config_path: cursor_json.to_string_lossy().into_owned(),
             skill_path: None,
         },
@@ -542,6 +634,128 @@ fn remove_file_if_exists(
             let _ = std::fs::remove_file(path);
         }
         actions.push(format!("remove {}", path.display()));
+    }
+    Ok(())
+}
+
+fn file_contains_marker(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .map(|s| s.contains("<!-- parley:start -->"))
+        .unwrap_or(false)
+}
+
+fn json_has_claude_parley_hooks(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(hooks) = val.get("hooks").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    ["SessionStart", "PreToolUse", "Stop", "SessionEnd"]
+        .iter()
+        .any(|event| {
+            hooks
+                .get(*event)
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|entry| {
+                        entry
+                            .get("hooks")
+                            .and_then(|h| h.as_array())
+                            .is_some_and(|hs| {
+                                hs.iter().any(|item| {
+                                    item.get("command")
+                                        .and_then(|c| c.as_str())
+                                        .is_some_and(|c| {
+                                            c.starts_with("parley ")
+                                                || c.contains("/parley hook ")
+                                                || c.contains("\\parley hook ")
+                                        })
+                                })
+                            })
+                    })
+                })
+        })
+}
+
+fn upsert_cursor_rule(
+    path: &Path,
+    dry_run: bool,
+    actions: &mut Vec<String>,
+) -> Result<(), AppError> {
+    let existing = std::fs::read_to_string(path).ok();
+    if existing.as_deref() != Some(CURSOR_RULE_CONTENT) {
+        if !dry_run {
+            atomic_write(path, CURSOR_RULE_CONTENT.as_bytes())?;
+        }
+        actions.push(format!("install global rule {}", path.display()));
+    }
+    Ok(())
+}
+
+fn upsert_global_claude_hooks(
+    path: &Path,
+    bin_path: &str,
+    dry_run: bool,
+    actions: &mut Vec<String>,
+) -> Result<(), AppError> {
+    let mut root_val: Value = if path.is_file() {
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).map_err(|e| {
+            AppError::InvalidInput(format!("failed to parse {}: {e}", path.display()))
+        })?
+    } else {
+        json!({})
+    };
+
+    let obj = root_val.as_object_mut().ok_or_else(|| {
+        AppError::InvalidInput(format!("{} must be a JSON object", path.display()))
+    })?;
+    let hooks = obj
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| AppError::InvalidInput("`hooks` must be an object".into()))?;
+
+    let mut changed = false;
+    changed |= crate::init::ensure_hook_entry(
+        hooks,
+        "SessionStart",
+        None,
+        &format!("{bin_path} hook session-start --harness claude-code"),
+    );
+    changed |= crate::init::ensure_hook_entry(
+        hooks,
+        "PreToolUse",
+        Some("Edit|Write|MultiEdit"),
+        &format!("{bin_path} hook pre-edit --harness claude-code"),
+    );
+    changed |= crate::init::ensure_hook_entry(
+        hooks,
+        "Stop",
+        None,
+        &format!("{bin_path} hook stop --harness claude-code"),
+    );
+    changed |= crate::init::ensure_hook_entry(
+        hooks,
+        "SessionEnd",
+        None,
+        &format!("{bin_path} hook session-end --harness claude-code"),
+    );
+
+    if changed {
+        if !dry_run {
+            let out = serde_json::to_string_pretty(&root_val)
+                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+            atomic_write(path, format!("{out}\n").as_bytes())?;
+        }
+        actions.push(format!(
+            "configure global Claude hooks in {}",
+            path.display()
+        ));
     }
     Ok(())
 }

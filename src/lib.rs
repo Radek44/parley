@@ -4,10 +4,12 @@ pub mod config;
 pub mod durable;
 pub mod error;
 pub mod git;
+pub mod hook;
 pub mod identity;
 pub mod init;
 pub mod mcp;
 pub mod model;
+pub mod registry;
 pub mod security;
 pub mod setup;
 pub mod store;
@@ -127,6 +129,12 @@ impl Engine {
         })
     }
 
+    pub fn open_for_cli(cwd: &Path, store_override: Option<&Path>) -> Result<Self, AppError> {
+        let mut engine = Self::open(cwd, store_override)?;
+        engine.infer_identity = true;
+        Ok(engine)
+    }
+
     pub fn repo_root(&self) -> Option<&Path> {
         self.git.as_ref().map(|g| g.repo_root.as_path())
     }
@@ -242,7 +250,7 @@ impl Engine {
         ack: bool,
     ) -> Result<BriefResponse, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
-        build_brief(
+        let resp = build_brief(
             &self.store,
             &self.config,
             self.git.as_ref(),
@@ -263,7 +271,9 @@ impl Engine {
                 max_tokens,
                 ack,
             },
-        )
+        )?;
+        self.touch_registry();
+        Ok(resp)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -278,7 +288,7 @@ impl Engine {
         ttl_seconds: Option<i64>,
     ) -> Result<Session, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
-        self.store.upsert_session(
+        let sess = self.store.upsert_session(
             &agent_id,
             &norm_h,
             model,
@@ -289,7 +299,9 @@ impl Engine {
             parent_agent_id,
             ttl_seconds,
             true,
-        )
+        )?;
+        self.touch_registry();
+        Ok(sess)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -320,7 +332,7 @@ impl Engine {
                 false,
             )?;
         }
-        self.store.acquire_claim(
+        let res = self.store.acquire_claim(
             ClaimAcquireRequest {
                 agent_id,
                 worktree: self.worktree_str(),
@@ -333,7 +345,11 @@ impl Engine {
                 check_only,
             },
             self.repo_root(),
-        )
+        )?;
+        if !check_only {
+            self.touch_registry();
+        }
+        Ok(res)
     }
 
     pub fn release(
@@ -681,7 +697,42 @@ impl Engine {
     ) -> Result<(String, usize), AppError> {
         let (agent_id, _) = self.identity(agent_override, harness)?;
         let released = self.store.leave_session(&agent_id, summary)?;
+        self.touch_registry();
         Ok((agent_id, released))
+    }
+
+    pub fn touch_registry(&self) {
+        let root = self
+            .git
+            .as_ref()
+            .map(|g| g.repo_root.as_path())
+            .unwrap_or(&self.cwd);
+        let active_peers = self
+            .store
+            .list_sessions(false)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let open_proposals = self
+            .store
+            .list_proposals(true)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let open_tasks = self.store.list_tasks(false).map(|v| v.len()).unwrap_or(0);
+        let latest_seq = self.store.latest_seq().unwrap_or(0);
+        crate::registry::touch_registry_entry(
+            None,
+            crate::registry::RegistryEntry {
+                project_id: self.project_id.clone(),
+                repo_root: root.to_string_lossy().into_owned(),
+                store_dir: self.store_dir.to_string_lossy().into_owned(),
+                branch: self.branch(),
+                active_peers,
+                open_proposals,
+                open_tasks,
+                latest_seq,
+                updated_at: crate::util::fmt_ts(crate::util::now_utc()),
+            },
+        );
     }
 
     pub fn status(&self) -> Result<StatusReport, AppError> {

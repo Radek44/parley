@@ -1,0 +1,312 @@
+use crate::config::Config;
+use crate::git::detect_git_context;
+use crate::store::{derive_project_id, resolve_home_dir, resolve_store_dir};
+use crate::util::{atomic_write, fmt_ts, now_utc, parse_ts};
+use chrono::Duration;
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryEntry {
+    pub project_id: String,
+    pub repo_root: String,
+    pub store_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub active_peers: usize,
+    pub open_proposals: usize,
+    pub open_tasks: usize,
+    pub latest_seq: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GlobalRegistry {
+    #[serde(default)]
+    projects: BTreeMap<String, RegistryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredProject {
+    /// `"current"` | `"child"` | `"ancestor"` | `"other"`
+    pub relation: String,
+    pub project_id: String,
+    pub repo_root: String,
+    pub store_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub active_peers: usize,
+    pub open_proposals: usize,
+    pub open_tasks: usize,
+    pub latest_seq: i64,
+    pub updated_at: String,
+}
+
+pub fn resolve_registry_home(home_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(h) = home_override {
+        return Some(h.to_path_buf());
+    }
+    if let Ok(env_home) = std::env::var("PARLEY_HOME") {
+        let trimmed = env_home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    resolve_home_dir(None)
+}
+
+fn registry_path(home_override: Option<&Path>) -> Option<PathBuf> {
+    resolve_registry_home(home_override).map(|h| h.join(".parley").join("registry.json"))
+}
+
+fn load_registry(path: &Path) -> GlobalRegistry {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return GlobalRegistry::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Best-effort atomic update to `~/.parley/registry.json` (never fails caller operations).
+pub fn touch_registry_entry(home_override: Option<&Path>, entry: RegistryEntry) {
+    let Some(path) = registry_path(home_override) else {
+        return;
+    };
+    let mut reg = load_registry(&path);
+    let now = now_utc();
+    let cutoff = now - Duration::days(7);
+
+    reg.projects.retain(|_, existing| {
+        let root_ok = Path::new(&existing.repo_root).is_dir();
+        let fresh = parse_ts(&existing.updated_at).is_ok_and(|ts| ts >= cutoff);
+        root_ok && (fresh || existing.active_peers > 0)
+    });
+
+    reg.projects.insert(entry.project_id.clone(), entry);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&reg) {
+        let _ = atomic_write(&path, &bytes);
+    }
+}
+
+/// Removes a repository from `~/.parley/registry.json` (e.g. on `parley disable`).
+pub fn remove_registry_entry(home_override: Option<&Path>, project_id: &str) {
+    let Some(path) = registry_path(home_override) else {
+        return;
+    };
+    let mut reg = load_registry(&path);
+    if reg.projects.remove(project_id).is_some() {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&reg) {
+            let _ = atomic_write(&path, &bytes);
+        }
+    }
+}
+
+fn is_entry_enabled(repo_root: &Path, store_dir: &Path) -> bool {
+    if store_dir.join(crate::init::DISABLED_MARKER).exists() {
+        return false;
+    }
+    store_dir.join(crate::init::ENABLED_MARKER).exists()
+        || repo_root.join(".parley").join("config.toml").is_file()
+}
+
+fn refresh_entry_read_only(entry: &mut RegistryEntry) {
+    let db_path = Path::new(&entry.store_dir).join("state.db");
+    if !db_path.is_file() {
+        entry.active_peers = 0;
+        entry.open_proposals = 0;
+        entry.open_tasks = 0;
+        entry.latest_seq = 0;
+        return;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return;
+    };
+    let now = now_utc();
+    let grace = Duration::seconds(600);
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT lease_expires_at FROM sessions WHERE status IN ('active', 'stale')")
+    {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            entry.active_peers = rows
+                .flatten()
+                .filter(|ts| parse_ts(ts).is_ok_and(|exp| now <= exp + grace))
+                .count();
+        }
+    }
+    if let Ok(cnt) = conn.query_row(
+        "SELECT COUNT(*) FROM proposals WHERE status IN ('open', 'needs_human')",
+        [],
+        |r| r.get::<_, i64>(0),
+    ) {
+        entry.open_proposals = cnt.max(0) as usize;
+    }
+    if let Ok(cnt) = conn.query_row(
+        "SELECT COUNT(*) FROM tasks WHERE status NOT IN ('done', 'cancelled')",
+        [],
+        |r| r.get::<_, i64>(0),
+    ) {
+        entry.open_tasks = cnt.max(0) as usize;
+    }
+    if let Ok(seq) = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        entry.latest_seq = seq;
+    }
+}
+
+fn relation_for(cwd_abs: &Path, root_str: &str) -> &'static str {
+    let root = std::fs::canonicalize(root_str).unwrap_or_else(|_| PathBuf::from(root_str));
+    if cwd_abs == root {
+        "current"
+    } else if root.starts_with(cwd_abs) {
+        "child"
+    } else if cwd_abs.starts_with(&root) {
+        "ancestor"
+    } else {
+        "other"
+    }
+}
+
+fn scan_immediate_subdirs(cwd_abs: &Path, map: &mut BTreeMap<String, RegistryEntry>) {
+    let Ok(entries) = std::fs::read_dir(cwd_abs) else {
+        return;
+    };
+    for dir_entry in entries.flatten() {
+        let sub = dir_entry.path();
+        if !sub.is_dir() {
+            continue;
+        }
+        let has_marker = sub.join(".parley").join("config.toml").is_file()
+            || sub.join(".git").join("parley").join("state.db").is_file()
+            || sub.join(".git").join("parley").join("enabled").is_file();
+        if !has_marker {
+            continue;
+        }
+        let git = detect_git_context(&sub);
+        let repo_root = git
+            .as_ref()
+            .map(|g| g.repo_root.as_path())
+            .unwrap_or(sub.as_path());
+        let cfg = Config::load(Some(repo_root)).unwrap_or_default();
+        let project_id = derive_project_id(&cfg, git.as_ref(), repo_root);
+        if map.contains_key(&project_id) {
+            continue;
+        }
+        let store_dir = if let Some(ref g) = git {
+            let candidate = g.common_dir.join("parley");
+            if candidate.join("state.db").is_file() || candidate.join("enabled").is_file() {
+                candidate
+            } else {
+                g.worktree_root.join(".parley").join("local")
+            }
+        } else {
+            resolve_store_dir(None, &sub, None, &cfg, &project_id, None)
+        };
+        if !is_entry_enabled(repo_root, &store_dir) {
+            continue;
+        }
+        if !store_dir.join("state.db").is_file() && !repo_root.join(".parley").is_dir() {
+            continue;
+        }
+        map.insert(
+            project_id.clone(),
+            RegistryEntry {
+                project_id,
+                repo_root: repo_root.to_string_lossy().into_owned(),
+                store_dir: store_dir.to_string_lossy().into_owned(),
+                branch: git.and_then(|g| g.branch),
+                active_peers: 0,
+                open_proposals: 0,
+                open_tasks: 0,
+                latest_seq: 0,
+                updated_at: fmt_ts(now_utc()),
+            },
+        );
+    }
+}
+
+/// Discovers Parley-coordinated projects from `~/.parley/registry.json` and 1-level child dirs.
+pub fn discover_projects(
+    cwd: &Path,
+    home_override: Option<&Path>,
+    include_all: bool,
+) -> Vec<DiscoveredProject> {
+    let cwd_abs = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut map = registry_path(home_override)
+        .map(|p| load_registry(&p).projects)
+        .unwrap_or_default();
+
+    scan_immediate_subdirs(&cwd_abs, &mut map);
+
+    let mut out = Vec::new();
+    for mut entry in map.into_values() {
+        let root_path = Path::new(&entry.repo_root);
+        let store_path = Path::new(&entry.store_dir);
+        if !root_path.is_dir() || !is_entry_enabled(root_path, store_path) {
+            continue;
+        }
+        refresh_entry_read_only(&mut entry);
+        let rel = relation_for(&cwd_abs, &entry.repo_root);
+        if !include_all && rel == "other" {
+            continue;
+        }
+        out.push(DiscoveredProject {
+            relation: rel.to_string(),
+            project_id: entry.project_id,
+            repo_root: entry.repo_root,
+            store_dir: entry.store_dir,
+            branch: entry.branch,
+            active_peers: entry.active_peers,
+            open_proposals: entry.open_proposals,
+            open_tasks: entry.open_tasks,
+            latest_seq: entry.latest_seq,
+            updated_at: entry.updated_at,
+        });
+    }
+
+    out.sort_by_key(|p| {
+        let rel_rank = match p.relation.as_str() {
+            "current" => 0,
+            "child" => 1,
+            "ancestor" => 2,
+            _ => 3,
+        };
+        (
+            rel_rank,
+            std::cmp::Reverse(p.active_peers),
+            std::cmp::Reverse(p.open_proposals),
+            p.project_id.clone(),
+        )
+    });
+    out
+}
+
+/// Formats discovered projects as Markdown for `parley discover` and `parley watch --all --once`.
+pub fn format_discovered_md(cwd: &Path, projects: &[DiscoveredProject]) -> String {
+    if projects.is_empty() {
+        return format!(
+            "No Parley-coordinated repositories found for {}.\n",
+            cwd.display()
+        );
+    }
+    let mut out = format!("## parley discover ({})\n", cwd.display());
+    for p in projects {
+        let branch = p.branch.as_deref().unwrap_or("-");
+        out.push_str(&format!(
+            "- **{}** [`{}`] ({}, branch: `{}`, active peers: `{}`, open props: `{}`, open tasks: `{}`, seq: `{}`)\n",
+            p.project_id,
+            p.relation,
+            p.repo_root,
+            branch,
+            p.active_peers,
+            p.open_proposals,
+            p.open_tasks,
+            p.latest_seq
+        ));
+    }
+    out
+}
