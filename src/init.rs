@@ -28,6 +28,7 @@ description: Coordinate work across independent agents (Claude Code, Codex, Anti
 
 1. **Session Start / Post-Compaction**: Call `parley_brief` (or run `parley brief --format md`) before scanning files or making edits.
 2. **Before Editing or Exclusive Runs**: Acquire a claim with `parley_claim` (supports repo globs, `lane:<slug>`, and `resource:<slug>`). Respect active exclusive conflicts unless explicitly coordinating with the owner.
+   - **Shared Worktree Commits**: When sharing one working tree with peers, acquire `parley_claim` on `resource:git-commit` before staging/committing and stage only your lane's files (`git add <your-lane-files>` instead of `git add -A`), then release the claim immediately after committing.
 3. **Share Truths, Requests & Consensus**:
    - Record verified facts or live safety invariants (`pinned: true`) via `parley_fact`.
    - File cross-lane change requests via `parley_task` (`kind: "request"`, `scope`, `repro_cmd`).

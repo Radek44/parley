@@ -176,6 +176,34 @@ pub fn path_matches_any_glob(path: &str, globs: &[String]) -> bool {
     false
 }
 
+fn literal_seg_prefix(seg: &str) -> &str {
+    match seg.find(['*', '?', '[', '{']) {
+        Some(idx) => &seg[..idx],
+        None => seg,
+    }
+}
+
+fn literal_seg_suffix(seg: &str) -> &str {
+    match seg.rfind(['*', '?', '[', ']', '{', '}']) {
+        Some(idx) => &seg[idx + 1..],
+        None => seg,
+    }
+}
+
+fn segments_disjoint(a: &str, b: &str) -> bool {
+    let pa = literal_seg_prefix(a);
+    let pb = literal_seg_prefix(b);
+    if !pa.starts_with(pb) && !pb.starts_with(pa) {
+        return true;
+    }
+    let sa = literal_seg_suffix(a);
+    let sb = literal_seg_suffix(b);
+    if !sa.ends_with(sb) && !sb.ends_with(sa) {
+        return true;
+    }
+    false
+}
+
 /// Determines whether two normalized claim targets (paths, globs, `resource:*`, or `lane:*`) overlap.
 pub fn globs_overlap(a: &str, b: &str) -> bool {
     if is_virtual_target(a) || is_virtual_target(b) {
@@ -236,9 +264,18 @@ pub fn globs_overlap(a: &str, b: &str) -> bool {
             return false;
         }
         for (xa, xb) in sa.iter().zip(sb.iter()) {
-            if !has_glob_meta(xa) && !has_glob_meta(xb) && xa != xb {
+            if segments_disjoint(xa, xb) {
                 return false;
             }
+        }
+    } else if let (Some(la), Some(lb)) = (a.rsplit('/').next(), b.rsplit('/').next()) {
+        if la != "**"
+            && lb != "**"
+            && has_glob_meta(la)
+            && has_glob_meta(lb)
+            && segments_disjoint(la, lb)
+        {
+            return false;
         }
     }
 
@@ -304,6 +341,16 @@ mod tests {
         assert!(!globs_overlap("src/auth/**", "src/billing/**"));
         assert!(!globs_overlap("src/**/*.rs", "src/**/*.md"));
         assert!(globs_overlap("src/**/*.rs", "src/auth/**"));
+        assert!(!globs_overlap(
+            "tests/maps*.test.js",
+            "tests/engine*.test.js"
+        ));
+        assert!(!globs_overlap("src/*foo.rs", "src/*bar.rs"));
+        assert!(!globs_overlap("src/**/maps*.rs", "src/**/engine*.rs"));
+        assert!(globs_overlap(
+            "tests/maps*.test.js",
+            "tests/maps_edge*.test.js"
+        ));
     }
 
     #[test]

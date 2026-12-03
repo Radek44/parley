@@ -2,8 +2,8 @@ use crate::config::Config;
 use crate::error::AppError;
 use crate::git::GitContext;
 use crate::model::{
-    Claim, Conflict, Fact, FactEvidence, Handoff, Message, Proposal, ProposalVote, Session, Task,
-    VerifiedCommand,
+    Claim, Conflict, Event, Fact, FactEvidence, Handoff, Message, Proposal, ProposalVote,
+    ProposalVoteOutcome, Session, Task, VerifiedCommand,
 };
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
@@ -1655,7 +1655,7 @@ impl Store {
         &self,
         req: ProposalVoteRequest,
         repo_root: Option<&Path>,
-    ) -> Result<(Proposal, Option<Fact>), AppError> {
+    ) -> Result<ProposalVoteOutcome, AppError> {
         let stance = req.stance.to_ascii_lowercase();
         if !matches!(stance.as_str(), "agree" | "counter" | "object") {
             return Err(AppError::InvalidInput(format!(
@@ -1784,7 +1784,41 @@ impl Store {
             &serde_json::json!({ "stance": stance, "round": p.round, "status": p.status }),
         )?;
 
-        Ok((p, ratified_fact))
+        let active_peers: Vec<String> = self
+            .list_sessions(false)?
+            .into_iter()
+            .filter(|s| s.status == "active")
+            .map(|s| s.agent_id)
+            .collect();
+        let all_active_agreed = active_peers.iter().all(|id| {
+            p.votes
+                .iter()
+                .any(|v| v.agent_id == *id && v.stance == "agree")
+        });
+        let agree_count = p.votes.iter().filter(|v| v.stance == "agree").count();
+        let quorum_reached = p.status == "open"
+            && !has_disagreement
+            && all_active_agreed
+            && (if active_peers.is_empty() {
+                agree_count >= 2
+            } else {
+                agree_count >= active_peers.len() && (active_peers.len() >= 2 || agree_count >= 2)
+            });
+        let hint = if quorum_reached {
+            Some(format!(
+                "All active peers ({agree_count} agree) support `{}` — re-run with `ratify=true` / `--ratify` to finalize it.",
+                p.id
+            ))
+        } else {
+            None
+        };
+
+        Ok(ProposalVoteOutcome {
+            proposal: p,
+            ratified_fact,
+            quorum_reached,
+            hint,
+        })
     }
 
     pub fn upsert_ingested_proposal(&self, p: &Proposal) -> Result<(), AppError> {
@@ -2133,6 +2167,30 @@ impl Store {
             .conn
             .query_row("SELECT MAX(seq) FROM events", [], |row| row.get(0))?;
         Ok(seq.unwrap_or(0))
+    }
+
+    pub fn list_recent_events(&self, limit: usize) -> Result<Vec<Event>, AppError> {
+        let cap = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, id, ts, actor, type, entity_id, payload FROM events ORDER BY seq DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![cap], |row| {
+                let payload_str: String = row.get(6)?;
+                let payload: serde_json::Value =
+                    serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null);
+                Ok(Event {
+                    seq: row.get(0)?,
+                    id: row.get(1)?,
+                    ts: row.get(2)?,
+                    actor: row.get(3)?,
+                    event_type: row.get(4)?,
+                    entity_id: row.get(5)?,
+                    payload,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn mark_durable(&self, table: &str, id: &str) -> Result<(), AppError> {

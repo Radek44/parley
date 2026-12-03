@@ -12,13 +12,16 @@ pub mod security;
 pub mod setup;
 pub mod store;
 pub mod util;
+pub mod watch;
 
 use crate::brief::{build_brief, BriefRequest};
 use crate::config::Config;
 use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
 use crate::identity::{normalize_harness, resolve_agent_id};
-use crate::model::{BriefResponse, Fact, Handoff, Message, Proposal, Session, Task};
+use crate::model::{
+    BriefResponse, Event, Fact, Handoff, Message, Proposal, ProposalVoteOutcome, Session, Task,
+};
 use crate::store::{
     derive_project_id, resolve_store_dir, ClaimAcquireRequest, ClaimAcquireResult,
     FactRecordRequest, HandoffCreateRequest, MessageSendRequest, ProposalCreateRequest,
@@ -52,6 +55,23 @@ pub struct StatusReport {
     pub proposals: Vec<Proposal>,
     pub handoffs: Vec<Handoff>,
     pub recent_messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WatchSnapshot {
+    pub project_id: String,
+    pub store_dir: String,
+    pub repo_root: Option<String>,
+    pub branch: Option<String>,
+    pub latest_seq: i64,
+    pub sessions: Vec<Session>,
+    pub claims: Vec<crate::model::Claim>,
+    pub tasks: Vec<Task>,
+    pub facts: Vec<Fact>,
+    pub proposals: Vec<Proposal>,
+    pub handoffs: Vec<Handoff>,
+    pub messages: Vec<Message>,
+    pub recent_events: Vec<Event>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -412,10 +432,10 @@ impl Engine {
         escalate: bool,
         ratify: bool,
         allow_secret_like: bool,
-    ) -> Result<(Proposal, Option<Fact>), AppError> {
+    ) -> Result<ProposalVoteOutcome, AppError> {
         let norm_h = normalize_harness(harness);
         let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
-        let (prop, ratified_fact) = self.store.vote_proposal(
+        let outcome = self.store.vote_proposal(
             ProposalVoteRequest {
                 proposal_id,
                 agent_id,
@@ -427,15 +447,20 @@ impl Engine {
             },
             self.repo_root(),
         )?;
-        if prop.durable {
+        if outcome.proposal.durable {
             if let Some(root) = self.repo_root() {
-                durable::write_durable_proposal(&self.store, root, &prop, &self.config)?;
-                if let Some(ref f) = ratified_fact {
+                durable::write_durable_proposal(
+                    &self.store,
+                    root,
+                    &outcome.proposal,
+                    &self.config,
+                )?;
+                if let Some(ref f) = outcome.ratified_fact {
                     durable::write_durable_fact(&self.store, root, f, &self.config)?;
                 }
             }
         }
-        Ok((prop, ratified_fact))
+        Ok(outcome)
     }
 
     pub fn wait(
@@ -565,6 +590,37 @@ impl Engine {
             proposals: self.store.list_proposals(false)?,
             handoffs: self.store.list_handoffs(false)?,
             recent_messages: self.store.list_messages_since(since)?,
+        })
+    }
+
+    pub fn watch_snapshot(
+        &self,
+        message_limit: usize,
+        event_limit: usize,
+    ) -> Result<WatchSnapshot, AppError> {
+        if let Some(root) = self.repo_root() {
+            let _ = durable::ingest_durable(&self.store, root);
+        }
+        let latest_seq = self.store.latest_seq()?;
+        let mut messages = self.store.list_messages_since(0)?;
+        if messages.len() > message_limit {
+            let keep_from = messages.len() - message_limit;
+            messages = messages.split_off(keep_from);
+        }
+        Ok(WatchSnapshot {
+            project_id: self.project_id.clone(),
+            store_dir: self.store_dir.to_string_lossy().into_owned(),
+            repo_root: self.repo_root().map(|p| p.to_string_lossy().into_owned()),
+            branch: self.branch(),
+            latest_seq,
+            sessions: self.store.list_sessions(true)?,
+            claims: self.store.list_claims(true)?,
+            tasks: self.store.list_tasks(true)?,
+            facts: self.store.list_active_facts()?,
+            proposals: self.store.list_proposals(false)?,
+            handoffs: self.store.list_handoffs(false)?,
+            messages,
+            recent_events: self.store.list_recent_events(event_limit)?,
         })
     }
 

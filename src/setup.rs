@@ -17,6 +17,7 @@ When working inside any multi-agent repository or git worktree:
 
 1. **Session Start / Post-Compaction**: Call `parley_brief` (passing `workspace: "<repo_or_worktree_path>"` when using a global MCP server, or run `parley brief --format md`) before scanning files or making edits.
 2. **Before Editing or Exclusive Gates**: Acquire a claim via `parley_claim` (supports paths/globs, `lane:<slug>`, and `resource:<slug>`). Respect active exclusive conflicts unless coordinating with the owner.
+   - **Shared Worktree Commits**: When sharing one working tree with peers, acquire `parley_claim` on `resource:git-commit` before staging/committing and stage only your lane's files (`git add <your-lane-files>` instead of `git add -A`), then release the claim immediately after committing.
 3. **Share Truths, Requests & Consensus**:
    - Record critical live safety rules with `parley_fact` (`pinned: true`).
    - File cross-lane change requests with `parley_task` (`kind: "request"`, `scope`, `repro_cmd`).

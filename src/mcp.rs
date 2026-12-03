@@ -464,7 +464,7 @@ fn call_tool(
                             .get("ratify")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        let (p, fact) = engine.vote_proposal(
+                        let outcome = engine.vote_proposal(
                             agent_override,
                             harness_override,
                             proposal_id,
@@ -474,7 +474,8 @@ fn call_tool(
                             ratify,
                             false,
                         )?;
-                        Ok(json!({ "proposal": p, "ratified_fact": fact }))
+                        Ok(serde_json::to_value(&outcome)
+                            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?)
                     }
                     "list" => {
                         let include_closed = args

@@ -5,6 +5,7 @@ use crate::git::{changed_files_since_commit, worktree_dirty_paths, GitContext};
 use crate::model::{
     BriefFact, BriefHandoff, BriefMessage, BriefProposal, BriefResponse, BriefTask, Claim,
     ClaimSummary, Conflict, DocRef, Fact, Message, PeerSummary, Proposal, RealityWarning, Session,
+    Task,
 };
 use crate::store::Store;
 use crate::util::{
@@ -243,24 +244,28 @@ pub fn build_brief(
             .collect()
     };
 
-    // Tier 4b: Active tasks and cross-lane requests.
-    let all_tasks: Vec<BriefTask> = if mode == "delta" && cursor > 0 {
-        Vec::new()
-    } else {
-        store
-            .list_tasks(false)?
-            .into_iter()
-            .map(|t| BriefTask {
-                id: t.id,
-                kind: t.kind,
-                title: t.title,
-                status: t.status,
-                owner: t.owner,
-                scope: t.scope,
-                repro_cmd: t.repro_cmd,
-            })
-            .collect()
-    };
+    // Tier 2d & Tier 4b: Partition open cross-lane incoming requests from general tasks.
+    let active_tasks_raw = store.list_tasks(false)?;
+    let mut all_incoming_requests: Vec<BriefTask> = Vec::new();
+    let mut remaining_tasks: Vec<BriefTask> = Vec::new();
+    for t in active_tasks_raw {
+        let is_incoming = is_incoming_request_for(&t, &req.agent_id, &caller_globs);
+        let bt = BriefTask {
+            id: t.id,
+            kind: t.kind,
+            title: t.title,
+            status: t.status,
+            owner: t.owner,
+            scope: t.scope,
+            repro_cmd: t.repro_cmd,
+        };
+        if is_incoming {
+            all_incoming_requests.push(bt);
+        } else if mode == "full" || cursor == 0 {
+            remaining_tasks.push(bt);
+        }
+    }
+    let all_tasks = remaining_tasks;
 
     // Tier 5: Unpinned facts + scoped reference doc pointers.
     let all_facts: Vec<BriefFact> = if mode == "delta" && cursor > 0 {
@@ -321,6 +326,7 @@ pub fn build_brief(
         peers: Vec::new(),
         unread_messages: tier1_blockers,
         pending_handoffs: Vec::new(),
+        incoming_requests: Vec::new(),
         tasks: Vec::new(),
         facts: Vec::new(),
         relevant_docs: Vec::new(),
@@ -359,6 +365,20 @@ pub fn build_brief(
             used_tokens += cost;
         } else {
             *resp.omitted.entry("handoffs".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    // Tier 2d: Incoming cross-lane requests targeting caller's lane or ownership.
+    for req_task in all_incoming_requests {
+        let cost = estimate_json_tokens(&req_task);
+        if used_tokens + cost <= max_tokens {
+            resp.incoming_requests.push(req_task);
+            used_tokens += cost;
+        } else {
+            *resp
+                .omitted
+                .entry("incoming_requests".to_string())
+                .or_insert(0) += 1;
         }
     }
 
@@ -494,6 +514,22 @@ fn estimate_json_tokens<T: serde::Serialize>(val: &T) -> usize {
 fn is_direct_target(target: &str, agent_id: &str) -> bool {
     let trimmed = target.trim();
     trimmed == format!("@{agent_id}") || trimmed == agent_id
+}
+
+fn is_incoming_request_for(t: &Task, agent_id: &str, caller_globs: &[String]) -> bool {
+    if t.kind != "request" {
+        return false;
+    }
+    if t.owner.as_deref() == Some(agent_id) {
+        return true;
+    }
+    if t.owner.is_none() && t.updated_by != agent_id {
+        return t
+            .scope
+            .iter()
+            .any(|s| caller_globs.iter().any(|g| globs_overlap(s, g)));
+    }
+    false
 }
 
 fn is_message_relevant(m: &Message, agent_id: &str) -> bool {
@@ -688,6 +724,26 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
             out.push_str(&format!(
                 "- `{}` **{}** (round {}/{}, thread `{}`): [{}]\n",
                 p.id, p.title, p.round, p.max_rounds, p.thread_id, p.votes_summary
+            ));
+        }
+    }
+
+    if !b.incoming_requests.is_empty() {
+        out.push_str("\n### Incoming Requests\n");
+        for t in &b.incoming_requests {
+            let scope = if t.scope.is_empty() {
+                String::new()
+            } else {
+                format!(" scope=[{}]", t.scope.join(", "))
+            };
+            let repro = t
+                .repro_cmd
+                .as_deref()
+                .map(|c| format!(" | repro: `{c}`"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{}` [REQ/{}] **{}**{}{}\n",
+                t.id, t.status, t.title, scope, repro
             ));
         }
     }

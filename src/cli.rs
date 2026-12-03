@@ -88,6 +88,9 @@ pub enum Commands {
     /// Full diagnostic view of sessions, claims, tasks, facts, proposals, and messages
     Status,
 
+    /// Live terminal UI (or one-shot snapshot) to monitor peers, decisions, conversations, and tasks
+    Watch(WatchArgs),
+
     /// Check store, SQLite journal mode, git discovery, and harness integration
     Doctor(DoctorArgs),
 
@@ -425,6 +428,16 @@ pub struct PromoteArgs {
 pub struct LeaveArgs {
     #[arg(long)]
     pub summary: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// Refresh interval in milliseconds for live TUI mode
+    #[arg(long, default_value_t = 500)]
+    pub interval: u64,
+    /// Print a single snapshot and exit without entering the terminal UI
+    #[arg(long)]
+    pub once: bool,
 }
 
 pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
@@ -837,7 +850,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 ratify,
                 allow_secret_like,
             } => {
-                let (p, fact) = engine.vote_proposal(
+                let outcome = engine.vote_proposal(
                     agent,
                     harness,
                     id,
@@ -847,18 +860,23 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     ratify,
                     allow_secret_like,
                 )?;
-                let payload = serde_json::json!({ "proposal": p, "ratified_fact": fact });
-                format_output(cli.format, &payload, || {
-                    format!(
+                format_output(cli.format, &outcome, || {
+                    let mut md = format!(
                         "Proposal `{}` is now [{}] (round {}/{}){}\n",
-                        p.id,
-                        p.status,
-                        p.round,
-                        p.max_rounds,
-                        fact.as_ref()
+                        outcome.proposal.id,
+                        outcome.proposal.status,
+                        outcome.proposal.round,
+                        outcome.proposal.max_rounds,
+                        outcome
+                            .ratified_fact
+                            .as_ref()
                             .map(|f| format!(" — ratified fact `{}`", f.key))
                             .unwrap_or_default()
-                    )
+                    );
+                    if let Some(ref hint) = outcome.hint {
+                        md.push_str(&format!("Hint: {hint}\n"));
+                    }
+                    md
                 })
             }
             ProposeSubcommand::List { all } => {
@@ -998,6 +1016,17 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         Commands::Status => {
             let report = engine.status()?;
             format_output(cli.format, &report, || format_status_md(&report))
+        }
+        Commands::Watch(args) => {
+            if args.once {
+                let snap = engine.watch_snapshot(200, 100)?;
+                format_output(cli.format, &snap, || {
+                    crate::watch::render_snapshot_md(&snap)
+                })
+            } else {
+                crate::watch::run_watch_tui(&engine, args.interval)?;
+                Ok(String::new())
+            }
         }
         Commands::Doctor(_) => {
             let report = engine.doctor();

@@ -1376,3 +1376,307 @@ fn test_global_setup_doctor_and_uninstall() {
     assert!(!codex_uninstalled.contains("parley"));
     assert!(!fake_home.join(".claude/skills/parley/SKILL.md").exists());
 }
+
+#[test]
+fn test_glob_segment_prefix_no_false_positive() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("tests/maps.test.js"), "").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let (code, out, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-a",
+            "--harness",
+            "codex",
+            "claim",
+            "tests/maps*.test.js",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["conflicts"].as_array().unwrap().is_empty());
+
+    // Sibling prefix within the same directory must NOT false-positive.
+    let (code, out, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-b",
+            "--harness",
+            "claude",
+            "claim",
+            "tests/engine*.test.js",
+            "--strict",
+        ],
+    );
+    assert_eq!(code, 0, "unexpected conflict stderr={stderr}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["conflicts"].as_array().unwrap().is_empty());
+
+    // Overlapping prefix MUST still trigger conflict.
+    let (code, out, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-c",
+            "--harness",
+            "gemini",
+            "claim",
+            "tests/maps_edge*.test.js",
+            "--strict",
+        ],
+    );
+    assert_eq!(
+        code, 3,
+        "expected strict conflict, got out={out} stderr={stderr}"
+    );
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(!v["conflicts"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn test_proposal_quorum_hint() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Test\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    for agent in ["peer-a", "peer-b"] {
+        let (code, _, stderr) =
+            run_parley(&repo, &["--agent", agent, "--harness", "codex", "brief"]);
+        assert_eq!(code, 0, "stderr={stderr}");
+    }
+
+    let (code, out, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "peer-a",
+            "propose",
+            "create",
+            "--key",
+            "api.mode",
+            "--title",
+            "Use async engine",
+            "--body",
+            "All public API methods return futures.",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let prop_id = serde_json::from_str::<Value>(&out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Second peer agrees without --ratify -> quorum_reached=true + hint populated.
+    let (code, out, stderr) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "peer-b", "propose", "vote", &prop_id, "--stance",
+            "agree",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let vote_val: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(vote_val["proposal"]["status"], "open");
+    assert_eq!(vote_val["quorum_reached"], true);
+    let hint = vote_val["hint"].as_str().unwrap();
+    assert!(hint.contains("ratify"));
+
+    // Finalizing with --ratify succeeds and creates the active fact.
+    let (code, out, stderr) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "peer-a", "propose", "vote", &prop_id, "--stance",
+            "agree", "--ratify",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let rat_val: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rat_val["proposal"]["status"], "ratified");
+    assert_eq!(rat_val["ratified_fact"]["key"], "api.mode");
+    assert_eq!(rat_val["quorum_reached"], false);
+}
+
+#[test]
+fn test_incoming_requests_tier2() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src/ui")).unwrap();
+    std::fs::create_dir_all(repo.join("src/api")).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("src/ui/app.rs"), "").unwrap();
+    std::fs::write(repo.join("src/api/server.rs"), "").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    // UI agent and API agent stake their respective lanes.
+    let (code, _, stderr) = run_parley(&repo, &["--agent", "ui-dev", "claim", "src/ui/**"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let (code, _, stderr) = run_parley(&repo, &["--agent", "api-dev", "claim", "src/api/**"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    // API agent files a cross-lane request scoped to UI files.
+    let (code, _, stderr) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "api-dev",
+            "task",
+            "add",
+            "--title",
+            "Add status banner",
+            "--kind",
+            "request",
+            "--scope",
+            "src/ui/**",
+            "--repro-cmd",
+            "cargo test",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    // UI agent sees it in Tier-2 `incoming_requests` and NOT duplicated in Tier-4 `tasks`.
+    let (code, ui_json, stderr) =
+        run_parley(&repo, &["--format", "json", "--agent", "ui-dev", "brief"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let ui_brief: Value = serde_json::from_str(&ui_json).unwrap();
+    let reqs = ui_brief["incoming_requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["title"], "Add status banner");
+    assert!(ui_brief["tasks"].as_array().unwrap().is_empty());
+
+    // Markdown brief renders Incoming Requests prominently near the top.
+    let (code, ui_md, stderr) =
+        run_parley(&repo, &["--format", "md", "--agent", "ui-dev", "brief"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(ui_md.contains("### Incoming Requests"));
+    assert!(ui_md.contains("Add status banner"));
+
+    // API agent (who filed it for UI) sees it in `tasks`, NOT `incoming_requests`.
+    let (code, api_json, stderr) =
+        run_parley(&repo, &["--format", "json", "--agent", "api-dev", "brief"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let api_brief: Value = serde_json::from_str(&api_json).unwrap();
+    assert!(api_brief["incoming_requests"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(api_brief["tasks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn test_watch_once_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(
+        run_parley(
+            &repo,
+            &["--agent", "watcher-peer", "--harness", "claude", "brief"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(&repo, &["--agent", "watcher-peer", "claim", "src/**"]).0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "watcher-peer",
+                "fact",
+                "build.green",
+                "cargo test passes",
+                "--pinned"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "watcher-peer",
+                "propose",
+                "create",
+                "--title",
+                "Adopt watch TUI",
+                "--body",
+                "Monitor live decisions via parley watch"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "watcher-peer",
+                "msg",
+                "--to",
+                "#all",
+                "--thread",
+                "t1",
+                "Ready for review"
+            ]
+        )
+        .0,
+        0
+    );
+
+    let (code, json_out, stderr) = run_parley(&repo, &["--format", "json", "watch", "--once"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let snap: Value = serde_json::from_str(&json_out).unwrap();
+    assert!(!snap["sessions"].as_array().unwrap().is_empty());
+    assert!(!snap["claims"].as_array().unwrap().is_empty());
+    assert!(!snap["facts"].as_array().unwrap().is_empty());
+    assert!(!snap["proposals"].as_array().unwrap().is_empty());
+    assert!(!snap["messages"].as_array().unwrap().is_empty());
+    assert!(!snap["recent_events"].as_array().unwrap().is_empty());
+
+    let (code, md_out, stderr) = run_parley(&repo, &["watch", "--once"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(md_out.contains("## parley watch"));
+    assert!(md_out.contains("### Peers & Claims"));
+    assert!(md_out.contains("### Proposals & Decisions"));
+    assert!(md_out.contains("### Pinned & Active Facts"));
+    assert!(md_out.contains("### Recent Conversations"));
+}
