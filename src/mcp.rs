@@ -436,6 +436,8 @@ fn call_tool(
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize);
                 let ack = args.get("ack").and_then(|v| v.as_bool()).unwrap_or(true);
+                let role = opt_str(&args, "role");
+                let capabilities = str_array(&args, "capabilities");
                 let (brief, meta) = engine.brief_with_meta(
                     agent_override,
                     harness_override,
@@ -449,6 +451,12 @@ fn call_tool(
                     max_tokens,
                     ack,
                 )?;
+                let _ = engine.set_profile(
+                    agent_override,
+                    harness_override,
+                    role.as_deref(),
+                    &capabilities,
+                );
                 let norm_h = caller_identity
                     .as_ref()
                     .map(|(_, h)| h.clone())
@@ -780,6 +788,85 @@ fn call_tool(
                     "status": "left"
                 }))
             }
+            "parley_agent" => {
+                let action = opt_str(&args, "action").unwrap_or_else(|| "capabilities".to_string());
+                match action.as_str() {
+                    "capabilities" => {
+                        let report = engine.capabilities()?;
+                        serde_json::to_value(&report)
+                            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
+                    }
+                    "spawn" => {
+                        let prompt = opt_str(&args, "prompt").ok_or_else(|| {
+                            AppError::InvalidInput("`prompt` is required for parley_agent spawn".into())
+                        })?;
+                        let w = engine.spawn_worker(crate::SpawnWorkerRequest {
+                            agent_override: agent_override.map(str::to_string),
+                            harness_override: harness_override.map(str::to_string),
+                            target_harness: opt_str(&args, "target_harness"),
+                            capability: opt_str(&args, "capability"),
+                            workspace: workspace_override.clone(),
+                            agent_id: opt_str(&args, "worker_agent_id"),
+                            role: opt_str(&args, "role"),
+                            capabilities: str_array(&args, "capabilities"),
+                            model: opt_str(&args, "model"),
+                            task_id: opt_str(&args, "task_id"),
+                            worktree_branch: opt_str(&args, "worktree_branch"),
+                            permission_mode: opt_str(&args, "permission_mode"),
+                            prompt,
+                            queue: args.get("queue").and_then(|v| v.as_bool()).unwrap_or(false),
+                            wait: args.get("wait").and_then(|v| v.as_bool()).unwrap_or(false),
+                        })?;
+                        Ok(json!({ "worker": w }))
+                    }
+                    "send" => {
+                        let worker_id = opt_str(&args, "worker_id").ok_or_else(|| {
+                            AppError::InvalidInput("`worker_id` is required for parley_agent send".into())
+                        })?;
+                        let message = opt_str(&args, "message")
+                            .or_else(|| opt_str(&args, "prompt"))
+                            .ok_or_else(|| {
+                                AppError::InvalidInput("`message` is required for parley_agent send".into())
+                            })?;
+                        let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let w = engine.send_worker(
+                            agent_override,
+                            harness_override,
+                            &worker_id,
+                            &message,
+                            wait,
+                        )?;
+                        Ok(json!({ "worker": w }))
+                    }
+                    "status" => {
+                        let worker_id = opt_str(&args, "worker_id").ok_or_else(|| {
+                            AppError::InvalidInput("`worker_id` is required for parley_agent status".into())
+                        })?;
+                        let w = engine.get_worker(&worker_id)?.ok_or_else(|| {
+                            AppError::InvalidInput(format!("worker `{worker_id}` not found"))
+                        })?;
+                        Ok(json!({ "worker": w }))
+                    }
+                    "list" => {
+                        let include_stopped = args
+                            .get("include_stopped")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let workers = engine.list_workers(include_stopped)?;
+                        Ok(json!({ "workers": workers }))
+                    }
+                    "stop" => {
+                        let worker_id = opt_str(&args, "worker_id").ok_or_else(|| {
+                            AppError::InvalidInput("`worker_id` is required for parley_agent stop".into())
+                        })?;
+                        let w = engine.stop_worker(agent_override, harness_override, &worker_id)?;
+                        Ok(json!({ "worker": w }))
+                    }
+                    other => Err(AppError::InvalidInput(format!(
+                        "invalid parley_agent action `{other}`; expected capabilities|spawn|send|status|list|stop"
+                    ))),
+                }
+            }
             other => Err(AppError::InvalidInput(format!("unknown tool `{other}`"))),
         }?;
 
@@ -1102,6 +1189,8 @@ fn tool_definitions() -> Value {
                     "summary": { "type": "string" },
                     "parent_agent_id": { "type": "string" },
                     "scope": { "type": "array", "items": { "type": "string" } },
+                    "role": { "type": "string" },
+                    "capabilities": { "type": "array", "items": { "type": "string" } },
                     "mode": { "type": "string", "enum": ["full", "delta"] },
                     "since_seq": { "type": "integer" },
                     "max_tokens": { "type": "integer" },
@@ -1300,6 +1389,35 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "workspace": ws_prop,
                     "all": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "parley_agent",
+            "description": "Inspect cross-harness capabilities, delegate work (`spawn`) to Claude Code / Codex / Antigravity / Cursor or custom profiles in a target folder, re-trigger persistent threads (`send`), check `status`/`list`, or `stop` a worker.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "workspace": ws_prop,
+                    "action": { "type": "string", "enum": ["capabilities", "spawn", "send", "status", "list", "stop"] },
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "target_harness": { "type": "string" },
+                    "capability": { "type": "string" },
+                    "worker_id": { "type": "string" },
+                    "worker_agent_id": { "type": "string" },
+                    "role": { "type": "string" },
+                    "capabilities": { "type": "array", "items": { "type": "string" } },
+                    "model": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "worktree_branch": { "type": "string" },
+                    "permission_mode": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "message": { "type": "string" },
+                    "queue": { "type": "boolean" },
+                    "wait": { "type": "boolean" },
+                    "include_stopped": { "type": "boolean" }
                 }
             }
         }

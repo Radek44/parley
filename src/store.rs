@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::git::GitContext;
 use crate::model::{
     Claim, Conflict, Event, Fact, FactEvidence, Handoff, Message, Proposal, ProposalVote,
-    ProposalVoteOutcome, Session, Task, VerifiedCommand,
+    ProposalVoteOutcome, Session, Task, VerifiedCommand, Worker,
 };
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
@@ -509,6 +509,32 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry(ts);
             CREATE INDEX IF NOT EXISTS idx_telemetry_agent ON telemetry(agent_id, ts);
+
+            CREATE TABLE IF NOT EXISTS workers (
+              id                TEXT PRIMARY KEY,
+              agent_id          TEXT NOT NULL UNIQUE,
+              harness           TEXT NOT NULL,
+              model             TEXT,
+              role              TEXT,
+              capabilities_json TEXT NOT NULL DEFAULT '[]',
+              parent_agent_id   TEXT NOT NULL,
+              workspace         TEXT NOT NULL,
+              branch            TEXT,
+              thread_id         TEXT NOT NULL,
+              task_id           TEXT,
+              native_session_id TEXT,
+              pid               INTEGER,
+              status            TEXT NOT NULL,
+              turns             INTEGER NOT NULL DEFAULT 0,
+              permission_mode   TEXT,
+              last_prompt       TEXT,
+              last_output       TEXT,
+              last_error        TEXT,
+              log_path          TEXT,
+              created_at        TEXT NOT NULL,
+              updated_at        TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_workers_parent ON workers(parent_agent_id, status);
             "#,
         )?;
 
@@ -520,6 +546,12 @@ impl Store {
         self.ensure_column("facts", "doc_refs_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("facts", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("sessions", "parent_agent_id", "TEXT")?;
+        self.ensure_column("sessions", "role", "TEXT")?;
+        self.ensure_column(
+            "sessions",
+            "capabilities_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
         self.ensure_column("messages", "thread_id", "TEXT")?;
         self.ensure_column("messages", "reply_to", "TEXT")?;
         self.conn.execute_batch(
@@ -674,13 +706,16 @@ impl Store {
             parent_agent_id: Option<String>,
             worktree: String,
             branch: Option<String>,
+            role: Option<String>,
+            capabilities: Vec<String>,
         }
         let existing: Option<ExistingSessionRow> = self
             .conn
             .query_row(
-                "SELECT status, joined_at, model, task_id, summary, parent_agent_id, worktree, branch FROM sessions WHERE agent_id = ?1",
+                "SELECT status, joined_at, model, task_id, summary, parent_agent_id, worktree, branch, role, capabilities_json FROM sessions WHERE agent_id = ?1",
                 params![agent_id],
                 |row| {
+                    let caps_json: String = row.get::<_, Option<String>>(9)?.unwrap_or_else(|| "[]".into());
                     Ok(ExistingSessionRow {
                         status: row.get(0)?,
                         joined_at: row.get(1)?,
@@ -690,6 +725,8 @@ impl Store {
                         parent_agent_id: row.get(5)?,
                         worktree: row.get(6)?,
                         branch: row.get(7)?,
+                        role: row.get(8)?,
+                        capabilities: serde_json::from_str(&caps_json).unwrap_or_default(),
                     })
                 },
             )
@@ -703,49 +740,67 @@ impl Store {
                 .then(|| (prev.branch.clone(), branch.map(str::to_string)))
         });
 
-        let (joined_at, is_new_join, final_model, final_task, final_summary, final_parent) =
-            match existing {
-                Some(prev) => {
-                    let rejoined = prev.status == "left" || prev.status == "expired";
-                    (
-                        if rejoined {
-                            now_str.clone()
-                        } else {
-                            prev.joined_at
-                        },
-                        rejoined,
-                        model.map(str::to_string).or(prev.model),
-                        if rejoined {
-                            task_id.map(str::to_string)
-                        } else {
-                            task_id.map(str::to_string).or(prev.task_id)
-                        },
-                        if rejoined {
-                            summary.map(str::to_string)
-                        } else {
-                            summary.map(str::to_string).or(prev.summary)
-                        },
-                        if rejoined {
-                            parent_agent_id.map(str::to_string)
-                        } else {
-                            parent_agent_id.map(str::to_string).or(prev.parent_agent_id)
-                        },
-                    )
-                }
-                None => (
-                    now_str.clone(),
-                    true,
-                    model.map(str::to_string),
-                    task_id.map(str::to_string),
-                    summary.map(str::to_string),
-                    parent_agent_id.map(str::to_string),
-                ),
-            };
+        let (
+            joined_at,
+            is_new_join,
+            final_model,
+            final_task,
+            final_summary,
+            final_parent,
+            final_role,
+            final_caps,
+        ) = match existing {
+            Some(prev) => {
+                let rejoined = prev.status == "left" || prev.status == "expired";
+                (
+                    if rejoined {
+                        now_str.clone()
+                    } else {
+                        prev.joined_at
+                    },
+                    rejoined,
+                    model.map(str::to_string).or(prev.model),
+                    if rejoined {
+                        task_id.map(str::to_string)
+                    } else {
+                        task_id.map(str::to_string).or(prev.task_id)
+                    },
+                    if rejoined {
+                        summary.map(str::to_string)
+                    } else {
+                        summary.map(str::to_string).or(prev.summary)
+                    },
+                    if rejoined {
+                        parent_agent_id.map(str::to_string)
+                    } else {
+                        parent_agent_id.map(str::to_string).or(prev.parent_agent_id)
+                    },
+                    if rejoined { None } else { prev.role },
+                    if rejoined {
+                        Vec::new()
+                    } else {
+                        prev.capabilities
+                    },
+                )
+            }
+            None => (
+                now_str.clone(),
+                true,
+                model.map(str::to_string),
+                task_id.map(str::to_string),
+                summary.map(str::to_string),
+                parent_agent_id.map(str::to_string),
+                None,
+                Vec::new(),
+            ),
+        };
 
+        let final_caps_json = serde_json::to_string(&final_caps)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
         self.conn.execute(
             r#"
-            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, parent_agent_id, status, summary, joined_at, last_seen_at, lease_expires_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?11)
+            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, parent_agent_id, role, capabilities_json, status, summary, joined_at, last_seen_at, lease_expires_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10, ?11, ?12, ?13)
             ON CONFLICT(agent_id) DO UPDATE SET
               harness = excluded.harness,
               model = excluded.model,
@@ -753,6 +808,8 @@ impl Store {
               branch = excluded.branch,
               task_id = excluded.task_id,
               parent_agent_id = excluded.parent_agent_id,
+              role = excluded.role,
+              capabilities_json = excluded.capabilities_json,
               status = 'active',
               summary = excluded.summary,
               joined_at = excluded.joined_at,
@@ -767,6 +824,8 @@ impl Store {
                 branch,
                 final_task,
                 final_parent,
+                final_role,
+                final_caps_json,
                 final_summary,
                 joined_at,
                 now_str,
@@ -817,12 +876,38 @@ impl Store {
             branch: branch.map(str::to_string),
             task_id: final_task,
             parent_agent_id: final_parent,
+            role: final_role,
+            capabilities: final_caps,
             status: "active".to_string(),
             summary: final_summary,
             joined_at,
             last_seen_at: now_str,
             lease_expires_at: exp_str,
         })
+    }
+
+    pub fn set_session_profile(
+        &self,
+        agent_id: &str,
+        role: Option<&str>,
+        capabilities: &[String],
+    ) -> Result<(), AppError> {
+        if role.is_none() && capabilities.is_empty() {
+            return Ok(());
+        }
+        let caps_json = if capabilities.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(capabilities)
+                    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?,
+            )
+        };
+        self.conn.execute(
+            "UPDATE sessions SET role = COALESCE(?2, role), capabilities_json = COALESCE(?3, capabilities_json) WHERE agent_id = ?1",
+            params![agent_id, role, caps_json],
+        )?;
+        Ok(())
     }
 
     pub fn leave_session(&self, agent_id: &str, summary: Option<&str>) -> Result<usize, AppError> {
@@ -868,13 +953,16 @@ impl Store {
         self.sweep_leases(now)?;
 
         let sql = if include_inactive {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id FROM sessions ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, role, capabilities_json FROM sessions ORDER BY last_seen_at DESC"
         } else {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id FROM sessions WHERE status IN ('active', 'stale') ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, role, capabilities_json FROM sessions WHERE status IN ('active', 'stale') ORDER BY last_seen_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
             .query_map([], |row| {
+                let caps_json: String = row
+                    .get::<_, Option<String>>(13)?
+                    .unwrap_or_else(|| "[]".into());
                 Ok(Session {
                     agent_id: row.get(0)?,
                     harness: row.get(1)?,
@@ -888,6 +976,8 @@ impl Store {
                     last_seen_at: row.get(9)?,
                     lease_expires_at: row.get(10)?,
                     parent_agent_id: row.get(11)?,
+                    role: row.get(12)?,
+                    capabilities: serde_json::from_str(&caps_json).unwrap_or_default(),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2723,6 +2813,242 @@ impl Store {
         let path = self.store_dir.join("brief.md");
         let _ = atomic_write(&path, md.as_bytes());
     }
+
+    pub fn create_worker(&self, w: &Worker) -> Result<Worker, AppError> {
+        let caps_json = serde_json::to_string(&w.capabilities)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        self.conn.execute(
+            r#"
+            INSERT INTO workers (
+                id, agent_id, harness, model, role, capabilities_json, parent_agent_id,
+                workspace, branch, thread_id, task_id, native_session_id, pid, status, turns,
+                permission_mode, last_prompt, last_output, last_error, log_path, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+            "#,
+            params![
+                w.id,
+                w.agent_id,
+                w.harness,
+                w.model,
+                w.role,
+                caps_json,
+                w.parent_agent_id,
+                w.workspace,
+                w.branch,
+                w.thread_id,
+                w.task_id,
+                w.native_session_id,
+                w.pid.map(i64::from),
+                w.status,
+                i64::from(w.turns),
+                w.permission_mode,
+                w.last_prompt,
+                w.last_output,
+                w.last_error,
+                w.log_path,
+                w.created_at,
+                w.updated_at,
+            ],
+        )?;
+        self.append_event(
+            &w.parent_agent_id,
+            "worker.spawned",
+            Some(&w.id),
+            &serde_json::json!({
+                "agent_id": w.agent_id,
+                "harness": w.harness,
+                "workspace": w.workspace,
+                "thread_id": w.thread_id,
+                "status": w.status,
+            }),
+        )?;
+        Ok(w.clone())
+    }
+
+    pub fn get_worker(&self, id_or_agent: &str) -> Result<Option<Worker>, AppError> {
+        let mut w: Option<Worker> = self
+            .conn
+            .query_row(
+                "SELECT id, agent_id, harness, model, role, capabilities_json, parent_agent_id, \
+                 workspace, branch, thread_id, task_id, native_session_id, pid, status, turns, \
+                 permission_mode, last_prompt, last_output, last_error, log_path, created_at, updated_at \
+                 FROM workers WHERE id = ?1 OR agent_id = ?1",
+                params![id_or_agent],
+                row_to_worker,
+            )
+            .optional()?;
+        if let Some(ref mut worker) = w {
+            self.reconcile_worker_liveness(worker);
+        }
+        Ok(w)
+    }
+
+    pub fn list_workers(&self, include_stopped: bool) -> Result<Vec<Worker>, AppError> {
+        let sql = "SELECT id, agent_id, harness, model, role, capabilities_json, parent_agent_id, \
+                   workspace, branch, thread_id, task_id, native_session_id, pid, status, turns, \
+                   permission_mode, last_prompt, last_output, last_error, log_path, created_at, updated_at \
+                   FROM workers ORDER BY updated_at DESC";
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt
+            .query_map([], row_to_worker)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for mut w in rows {
+            self.reconcile_worker_liveness(&mut w);
+            if include_stopped || w.status != "stopped" {
+                out.push(w);
+            }
+        }
+        Ok(out)
+    }
+
+    fn reconcile_worker_liveness(&self, w: &mut Worker) {
+        if w.status == "running" {
+            if let Some(pid) = w.pid {
+                if !is_pid_alive(pid) {
+                    let now_str = fmt_ts(now_utc());
+                    let msg =
+                        format!("worker runner process {pid} exited without reporting completion");
+                    let _ = self.conn.execute(
+                        "UPDATE workers SET status = 'failed', pid = NULL, last_error = COALESCE(last_error, ?2), updated_at = ?3 WHERE id = ?1 AND status = 'running'",
+                        params![w.id, msg, now_str],
+                    );
+                    w.status = "failed".to_string();
+                    w.pid = None;
+                    if w.last_error.is_none() {
+                        w.last_error = Some(msg);
+                    }
+                    w.updated_at = now_str;
+                }
+            }
+        }
+    }
+
+    pub fn update_worker_running(
+        &self,
+        worker_id: &str,
+        pid: u32,
+        prompt: &str,
+    ) -> Result<(), AppError> {
+        let now_str = fmt_ts(now_utc());
+        self.conn.execute(
+            "UPDATE workers SET status = 'running', pid = ?2, last_prompt = ?3, last_error = NULL, updated_at = ?4 WHERE id = ?1",
+            params![worker_id, i64::from(pid), prompt, now_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_worker_turn_result(
+        &self,
+        worker_id: &str,
+        status: &str,
+        native_session_id: Option<&str>,
+        last_output: Option<&str>,
+        last_error: Option<&str>,
+        increment_turn: bool,
+    ) -> Result<Worker, AppError> {
+        let now_str = fmt_ts(now_utc());
+        let turn_inc = i64::from(increment_turn);
+        self.conn.execute(
+            "UPDATE workers SET \
+               status = ?2, \
+               pid = NULL, \
+               native_session_id = COALESCE(?3, native_session_id), \
+               last_output = COALESCE(?4, last_output), \
+               last_error = ?5, \
+               turns = turns + ?6, \
+               updated_at = ?7 \
+             WHERE id = ?1",
+            params![
+                worker_id,
+                status,
+                native_session_id,
+                last_output,
+                last_error,
+                turn_inc,
+                now_str
+            ],
+        )?;
+        let w = self.get_worker(worker_id)?.ok_or_else(|| {
+            AppError::InvalidInput(format!("worker `{worker_id}` not found after update"))
+        })?;
+        let ev_type = if status == "failed" {
+            "worker.failed"
+        } else {
+            "worker.turn_completed"
+        };
+        let _ = self.append_event(
+            &w.agent_id,
+            ev_type,
+            Some(&w.id),
+            &serde_json::json!({
+                "harness": w.harness,
+                "status": w.status,
+                "turns": w.turns,
+                "native_session_id": w.native_session_id,
+            }),
+        );
+        Ok(w)
+    }
+
+    pub fn stop_worker_record(&self, worker_id: &str) -> Result<Worker, AppError> {
+        let now_str = fmt_ts(now_utc());
+        self.conn.execute(
+            "UPDATE workers SET status = 'stopped', pid = NULL, updated_at = ?2 WHERE id = ?1",
+            params![worker_id, now_str],
+        )?;
+        let w = self
+            .get_worker(worker_id)?
+            .ok_or_else(|| AppError::InvalidInput(format!("worker `{worker_id}` not found")))?;
+        let _ = self.append_event(
+            &w.parent_agent_id,
+            "worker.stopped",
+            Some(&w.id),
+            &serde_json::json!({ "agent_id": w.agent_id }),
+        );
+        Ok(w)
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn row_to_worker(row: &rusqlite::Row<'_>) -> rusqlite::Result<Worker> {
+    let caps_json: String = row
+        .get::<_, Option<String>>(5)?
+        .unwrap_or_else(|| "[]".into());
+    let pid_i: Option<i64> = row.get(12)?;
+    let turns_i: i64 = row.get(14)?;
+    Ok(Worker {
+        id: row.get(0)?,
+        agent_id: row.get(1)?,
+        harness: row.get(2)?,
+        model: row.get(3)?,
+        role: row.get(4)?,
+        capabilities: serde_json::from_str(&caps_json).unwrap_or_default(),
+        parent_agent_id: row.get(6)?,
+        workspace: row.get(7)?,
+        branch: row.get(8)?,
+        thread_id: row.get(9)?,
+        task_id: row.get(10)?,
+        native_session_id: row.get(11)?,
+        pid: pid_i.and_then(|v| u32::try_from(v).ok()),
+        status: row.get(13)?,
+        turns: u32::try_from(turns_i.max(0)).unwrap_or(0),
+        permission_mode: row.get(15)?,
+        last_prompt: row.get(16)?,
+        last_output: row.get(17)?,
+        last_error: row.get(18)?,
+        log_path: row.get(19)?,
+        created_at: row.get(20)?,
+        updated_at: row.get(21)?,
+    })
 }
 
 fn normalize_doc_refs(list: &[String], repo_root: Option<&Path>) -> Result<Vec<String>, AppError> {

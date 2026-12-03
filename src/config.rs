@@ -22,6 +22,7 @@ pub struct Config {
     pub protected: ProtectedConfig,
     pub docs: Vec<DocRef>,
     pub telemetry: TelemetryConfig,
+    pub harnesses: BTreeMap<String, HarnessProfileConfig>,
 }
 
 impl Default for Config {
@@ -40,6 +41,7 @@ impl Default for Config {
             protected: ProtectedConfig::default(),
             docs: Vec::new(),
             telemetry: TelemetryConfig::default(),
+            harnesses: BTreeMap::new(),
         }
     }
 }
@@ -199,6 +201,50 @@ impl Default for TelemetryConfig {
             tokens_per_proposal: 1200,
         }
     }
+}
+
+/// Optional per-harness capability and CLI dispatch profile (`[harnesses.<name>]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HarnessProfileConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_permission_mode: Option<String>,
+    /// Optional custom CLI template tokens for turn 1 (`{workspace}`, `{prompt}`, `{model}`, `{agent_id}`, `{thread_id}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spawn_args: Vec<String>,
+    /// Optional custom CLI template tokens for resume turns (also supports `{session_id}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct GlobalHarnessesFile {
+    #[serde(default)]
+    harnesses: BTreeMap<String, HarnessProfileConfig>,
+}
+
+/// Loads optional global harness profiles from `<home>/.parley/harnesses.toml`.
+pub fn load_global_harness_profiles(
+    home_override: Option<&Path>,
+) -> BTreeMap<String, HarnessProfileConfig> {
+    let Some(home) = crate::registry::resolve_registry_home(home_override) else {
+        return BTreeMap::new();
+    };
+    let path = home.join(".parley").join("harnesses.toml");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    toml::from_str::<GlobalHarnessesFile>(&raw)
+        .map(|f| f.harnesses)
+        .unwrap_or_default()
 }
 
 impl Config {

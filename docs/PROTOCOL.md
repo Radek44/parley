@@ -125,6 +125,7 @@ Core tables:
 - `cursors(agent_id, last_seq, updated_at)`
 - `durable_ingest(rel_path, sha256, ingested_at)`
 - `telemetry(id, ts, agent_id, harness, surface, op, request_tokens, response_tokens, unbounded_tokens, saved_tokens_exact, outcome, signals_json)`
+- `workers(id, agent_id, harness, model, role, capabilities_json, parent_agent_id, workspace, branch, thread_id, task_id, native_session_id, pid, status, turns, permission_mode, last_prompt, last_output, last_error, log_path, created_at, updated_at)`
 
 ---
 
@@ -208,6 +209,10 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | `parley status` | Full diagnostic view for humans. |
 | `parley watch` | Live 5-tab terminal UI (`--interval <ms>`, `--once`, `--all` multi-repo discovery lobby) to monitor peers, conversations, proposals (with `a` human ratify shortcut), tasks/requests, handoffs, and events. |
 | `parley stats` | Token spend (negative overhead) and positive coordination impact summary (`--all` across repos, `--since <24h\|7d\|30m\|all\|RFC3339>`, `--home`). |
+| `parley capabilities` | Inspect available harness drivers (`claude-code`, `codex`, `antigravity`, `cursor`, custom `[harnesses.*]`), declared specializations, active peers, and managed workers. |
+| `parley spawn` | Delegate work asynchronously (`--wait` optional) to another harness (`--to`) or matching `--capability` inside `--workspace` or `--worktree-branch` (or `--queue` for interactive peers). |
+| `parley send <worker>` | Send a follow-up message on the worker's coordination thread and re-trigger its native session (`--resume`) cleanly. |
+| `parley workers` | List managed cross-harness workers (`--all`, `--stop <id>`, `--logs <id>`). |
 | `parley doctor` | Inspect store health, `project_id`, WAL mode, git discovery, or global harness setup (`--global`). |
 | `parley mcp` | Start synchronous JSON-RPC 2.0 stdio MCP server with dynamic per-call `workspace` routing. |
 
@@ -221,6 +226,6 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 
 - **`initialize` Auto-Discovery**: Reads `params.clientInfo.name` to infer harness identity (`claude-code`, `codex`, `antigravity`, `cursor`) when `--harness` is omitted. On `parley enable`d repos, auto-joins the session and returns dynamic `result.instructions` listing the assigned `agent_id`, active peers, and any active child repos. Outside git repos (or when `cwd == /`), checks `~/.parley/registry.json` + depth-1 child repos and returns `result.instructions` naming active nearby repos without creating any `.parley` directory. On unenabled/solo repos with no active neighbors, returns no `instructions` and creates no session.
 
-Exposes **10 tools** and **4 read-only resources**:
-- **Tools**: `parley_brief`, `parley_claim`, `parley_task`, `parley_fact`, `parley_message`, `parley_propose`, `parley_wait`, `parley_handoff`, `parley_leave`, `parley_discover`.
+Exposes **11 tools** and **4 read-only resources**:
+- **Tools**: `parley_brief`, `parley_claim`, `parley_task`, `parley_fact`, `parley_message`, `parley_propose`, `parley_wait`, `parley_handoff`, `parley_leave`, `parley_discover`, `parley_agent`.
 - **Resources**: `parley://brief`, `parley://peers`, `parley://messages/unread`, `parley://proposals/open`.

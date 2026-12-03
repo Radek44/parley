@@ -40,6 +40,10 @@ pub struct Session {
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     /// `"active"` | `"stale"` | `"expired"` | `"left"`
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -265,8 +269,77 @@ pub struct PeerSummary {
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     pub status: String,
     pub claims: Vec<ClaimSummary>,
+}
+
+/// Managed cross-harness worker session (`workers` table).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Worker {
+    pub id: String,
+    pub agent_id: String,
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    pub parent_agent_id: String,
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// `"running"` | `"idle"` | `"queued"` | `"completed"` | `"failed"` | `"stopped"`
+    pub status: String,
+    pub turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Availability and specialization profile for one harness on this host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessCapabilityInfo {
+    pub harness: String,
+    pub available: bool,
+    /// `"cli"` | `"custom"` | `"queued"`
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_path: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+/// Capabilities and active workforce summary (`parley capabilities` / `parley_agent(action: "capabilities")`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilitiesReport {
+    pub harnesses: Vec<HarnessCapabilityInfo>,
+    pub active_peers: Vec<PeerSummary>,
+    pub workers: Vec<Worker>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
