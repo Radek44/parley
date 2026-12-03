@@ -3005,3 +3005,107 @@ fn test_setup_global_rules_and_claude_hooks_roundtrip() {
     assert!(!home_skip.join(".claude/settings.json").exists());
     assert!(!home_skip.join(".cursor/rules/parley.mdc").exists());
 }
+
+#[test]
+fn test_discover_and_mcp_skip_disabled_repos() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let fake_home = tmp.path().join("parley-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+    let repo_canon = std::fs::canonicalize(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Enable repo and initialize via MCP so it gets registered in registry.json.
+    assert_eq!(
+        run_parley_env(&repo, &["enable"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+    let mut mcp_enable = Command::new(bin())
+        .current_dir(&repo)
+        .env("PARLEY_HOME", &home_str)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = mcp_enable.stdin.take().unwrap();
+        let stdout = mcp_enable.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "codex" } }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+    }
+    let _ = mcp_enable.wait();
+
+    let (code, disc_before, _) = run_parley_env(
+        &repo,
+        &["--format", "json", "discover", "--all"],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0);
+    let before_arr: Value = serde_json::from_str(&disc_before).unwrap();
+    assert!(before_arr
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["repo_root"] == repo_canon));
+
+    // Disable repo: discover --all AND MCP initialize from `/` must no longer advertise it.
+    assert_eq!(
+        run_parley_env(&repo, &["disable"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+    let (code, disc_after, _) = run_parley_env(
+        &repo,
+        &["--format", "json", "discover", "--all"],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0);
+    let after_arr: Value = serde_json::from_str(&disc_after).unwrap();
+    assert!(!after_arr
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["repo_root"] == repo_canon));
+
+    let mut mcp_root = Command::new(bin())
+        .current_dir("/")
+        .env("PARLEY_HOME", &home_str)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    {
+        let mut stdin = mcp_root.stdin.take().unwrap();
+        let stdout = mcp_root.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "antigravity" } }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        reader.read_line(&mut line).unwrap();
+    }
+    let _ = mcp_root.wait();
+    let root_resp: Value = serde_json::from_str(&line).unwrap();
+    let root_instr = root_resp["result"]["instructions"].as_str().unwrap_or("");
+    assert!(!root_instr.contains(&repo_canon), "{root_instr}");
+}

@@ -136,6 +136,13 @@ pub fn set_enabled(
     };
     remove_if_exists(&store_dir.join(remove))?;
     atomic_write(&store_dir.join(add), b"")?;
+    if !enabled {
+        let repo_root = git.map(|g| g.repo_root.as_path());
+        let cfg = Config::load(repo_root)?;
+        let root = git.map(|g| g.worktree_root.as_path()).unwrap_or(cwd);
+        let project_id = derive_project_id(&cfg, git, root);
+        crate::registry::remove_registry_entry(None, &project_id);
+    }
     resolve_enablement(cwd, git, store_override)
 }
 

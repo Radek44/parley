@@ -89,6 +89,27 @@ pub fn touch_registry_entry(home_override: Option<&Path>, entry: RegistryEntry) 
     }
 }
 
+/// Removes a repository from `~/.parley/registry.json` (e.g. on `parley disable`).
+pub fn remove_registry_entry(home_override: Option<&Path>, project_id: &str) {
+    let Some(path) = registry_path(home_override) else {
+        return;
+    };
+    let mut reg = load_registry(&path);
+    if reg.projects.remove(project_id).is_some() {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&reg) {
+            let _ = atomic_write(&path, &bytes);
+        }
+    }
+}
+
+fn is_entry_enabled(repo_root: &Path, store_dir: &Path) -> bool {
+    if store_dir.join(crate::init::DISABLED_MARKER).exists() {
+        return false;
+    }
+    store_dir.join(crate::init::ENABLED_MARKER).exists()
+        || repo_root.join(".parley").join("config.toml").is_file()
+}
+
 fn refresh_entry_read_only(entry: &mut RegistryEntry) {
     let db_path = Path::new(&entry.store_dir).join("state.db");
     if !db_path.is_file() {
@@ -185,6 +206,9 @@ fn scan_immediate_subdirs(cwd_abs: &Path, map: &mut BTreeMap<String, RegistryEnt
         } else {
             resolve_store_dir(None, &sub, None, &cfg, &project_id, None)
         };
+        if !is_entry_enabled(repo_root, &store_dir) {
+            continue;
+        }
         if !store_dir.join("state.db").is_file() && !repo_root.join(".parley").is_dir() {
             continue;
         }
@@ -220,7 +244,9 @@ pub fn discover_projects(
 
     let mut out = Vec::new();
     for mut entry in map.into_values() {
-        if !Path::new(&entry.repo_root).is_dir() {
+        let root_path = Path::new(&entry.repo_root);
+        let store_path = Path::new(&entry.store_dir);
+        if !root_path.is_dir() || !is_entry_enabled(root_path, store_path) {
             continue;
         }
         refresh_entry_read_only(&mut entry);
