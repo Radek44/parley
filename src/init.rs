@@ -81,15 +81,17 @@ pub const DISABLED_MARKER: &str = "disabled";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Enablement {
     pub enabled: bool,
-    /// `disabled_marker`, `enabled_marker`, `durable_config`, `existing_store`, or `none`.
+    /// `disabled_marker`, `enabled_marker`, `durable_config`, or `none`.
     pub reason: String,
     pub store_dir: String,
 }
 
-/// Decides enablement without creating or opening the store, so it is safe to call
-/// from MCP `initialize` in arbitrary repositories. Precedence: an explicit
-/// `parley disable` wins, then `parley enable`/`init`'s marker, then a committed
-/// `.parley/config.toml`, then a pre-existing live store (repos set up before markers).
+/// Decides enablement without opening or creating the store database, so it is safe
+/// to call from MCP `initialize` in arbitrary repositories (store-dir resolution may
+/// still create the empty `<git-common-dir>/parley` directory while probing it).
+/// Precedence: an explicit `parley disable` wins, then `parley enable`/`init`'s marker,
+/// then a committed `.parley/config.toml`. A bare live store does NOT count: any CLI
+/// call creates one, so it says nothing about whether the user opted in.
 pub fn resolve_enablement(
     cwd: &Path,
     git: Option<&GitContext>,
@@ -107,8 +109,6 @@ pub fn resolve_enablement(
         "enabled_marker"
     } else if repo_root.is_some_and(|r| r.join(".parley").join("config.toml").is_file()) {
         "durable_config"
-    } else if store_dir.join("state.db").is_file() {
-        "existing_store"
     } else {
         "none"
     };
@@ -305,8 +305,8 @@ fn uninstall_managed(
             actions.push(format!("purge live store {}", store_dir.display()));
         }
     } else if store_dir.exists() {
-        // The store survives, so mark it disabled; otherwise `existing_store` would keep
-        // auto-joining agents into a repo the user just uninstalled parley from.
+        // The store survives, so mark it disabled; a committed `.parley/config.toml`
+        // would otherwise keep auto-joining agents into a repo parley was removed from.
         if !opts.dry_run {
             remove_if_exists(&store_dir.join(ENABLED_MARKER))?;
             atomic_write(&store_dir.join(DISABLED_MARKER), b"")?;

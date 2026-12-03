@@ -2503,6 +2503,13 @@ fn test_mcp_initialize_auto_joins_only_in_enabled_repo() {
     assert!(result.get("instructions").is_none(), "{result}");
     assert!(!store_dir.join("state.db").exists());
 
+    // Merely using the CLI (which creates the live store) is not an opt-in.
+    status_json(&repo);
+    assert!(store_dir.join("state.db").exists());
+    let result = mcp_initialize(&repo, "claude-code");
+    assert!(result.get("instructions").is_none(), "{result}");
+    assert!(active_session_ids(&status_json(&repo)).is_empty());
+
     // `parley enable` is enough (no scaffolding needed).
     let (code, out, err) = run_parley(&repo, &["--format", "json", "enable"]);
     assert_eq!(code, 0, "stderr={err}");
