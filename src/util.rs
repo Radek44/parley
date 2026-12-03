@@ -198,10 +198,7 @@ fn segments_disjoint(a: &str, b: &str) -> bool {
     }
     let sa = literal_seg_suffix(a);
     let sb = literal_seg_suffix(b);
-    if !sa.ends_with(sb) && !sb.ends_with(sa) {
-        return true;
-    }
-    false
+    !sa.ends_with(sb) && !sb.ends_with(sa)
 }
 
 /// Determines whether two normalized claim targets (paths, globs, `resource:*`, or `lane:*`) overlap.
