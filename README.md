@@ -79,6 +79,9 @@ parley doctor --global
 # Optional per-repo durable config, hooks, and AGENTS.md snippet:
 parley init --durable --hooks --skill
 
+# Opt the repo in (init does this too): MCP clients auto-join on startup in every worktree
+parley enable          # `parley disable` opts out without removing files or state
+
 # Check project store & canonical project_id
 parley doctor
 
