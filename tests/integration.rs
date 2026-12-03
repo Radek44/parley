@@ -2390,3 +2390,65 @@ fn test_cli_reuses_agent_identity_instead_of_ghost() {
     assert_eq!(code, 0);
     assert_eq!(active_session_ids(&status_json(&repo)).len(), 2);
 }
+
+fn reality_kinds(brief: &Value) -> Vec<String> {
+    brief["reality_warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn test_branch_switch_and_shared_worktree_warnings() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+
+    let brief = |agent: &str| -> Value {
+        let (code, out, err) = run_parley(
+            &repo,
+            &[
+                "--format",
+                "json",
+                "--agent",
+                agent,
+                "--harness",
+                "codex",
+                "brief",
+            ],
+        );
+        assert_eq!(code, 0, "stderr={err}");
+        serde_json::from_str(&out).unwrap()
+    };
+
+    // Solo agent on its own checkout: no workspace warnings.
+    let b = brief("alpha");
+    let kinds = reality_kinds(&b);
+    assert!(!kinds.contains(&"shared_worktree".to_string()), "{kinds:?}");
+    assert!(!kinds.contains(&"branch_changed".to_string()), "{kinds:?}");
+
+    // A second agent joins the same checkout and switches the branch.
+    brief("beta");
+    git(&repo, &["checkout", "-b", "feature/beta"]);
+
+    let b = brief("alpha");
+    let kinds = reality_kinds(&b);
+    assert!(kinds.contains(&"shared_worktree".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"branch_changed".to_string()), "{kinds:?}");
+    let changed = b["reality_warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["kind"] == "branch_changed")
+        .unwrap();
+    let detail = changed["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("`main`") && detail.contains("`feature/beta`"),
+        "{detail}"
+    );
+
+    let (_, md, _) = run_parley(&repo, &["--agent", "alpha", "--harness", "codex", "brief"]);
+    assert!(md.contains("shared_worktree"), "{md}");
+}
