@@ -151,7 +151,28 @@ fn auto_join_instructions(
     harness: Option<&str>,
 ) -> Option<String> {
     let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let git = crate::git::detect_git_context(&cwd)?;
+    let Some(git) = crate::git::detect_git_context(&cwd) else {
+        let include_all = cwd == Path::new("/");
+        let active_projects: Vec<String> =
+            crate::registry::discover_projects(&cwd, None, include_all)
+                .into_iter()
+                .filter(|p| p.active_peers > 0 || p.open_proposals > 0)
+                .map(|p| {
+                    format!(
+                        "`{}` ({} active peer(s), {} open proposal(s))",
+                        p.repo_root, p.active_peers, p.open_proposals
+                    )
+                })
+                .collect();
+        if active_projects.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "Parley detected active coordinated repositories nearby: {}. \
+             Call `parley_discover` then `parley_brief(workspace: \"<repo>\")` before reading or editing files.",
+            active_projects.join(", ")
+        ));
+    };
     let enablement = crate::init::resolve_enablement(&cwd, Some(&git), store_override).ok()?;
     if !enablement.enabled {
         return None;
@@ -185,10 +206,28 @@ fn auto_join_instructions(
     } else {
         format!("Active peers: {}.", peers.join(", "))
     };
+    let child_repos: Vec<String> = crate::registry::discover_projects(&cwd, None, false)
+        .into_iter()
+        .filter(|p| p.relation == "child" && (p.active_peers > 0 || p.open_proposals > 0))
+        .map(|p| {
+            format!(
+                "`{}` ({} active peer(s), {} open proposal(s))",
+                p.repo_root, p.active_peers, p.open_proposals
+            )
+        })
+        .collect();
+    let child_line = if child_repos.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Coordinated child repositories: {}.",
+            child_repos.join(", ")
+        )
+    };
     Some(format!(
         "This repository is coordinated with parley and you are registered as `{}`. \
          Call `parley_brief` before exploring or editing, claim files/lanes with `parley_claim` \
-         before editing, and finish with `parley_handoff` + `parley_leave`. {peers_line}",
+         before editing, and finish with `parley_handoff` + `parley_leave`. {peers_line}{child_line}",
         me.agent_id
     ))
 }
@@ -318,6 +357,11 @@ fn call_tool(
 
     let res: Result<Value, AppError> = (|| {
         let target_cwd = resolve_target_cwd(session_cwd, workspace_override.as_deref())?;
+        if name == "parley_discover" {
+            let include_all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let projects = crate::registry::discover_projects(&target_cwd, None, include_all);
+            return Ok(json!({ "projects": projects }));
+        }
         let engine = Engine::open(&target_cwd, store_override)?;
 
         let mut val = match name {
@@ -1082,6 +1126,17 @@ fn tool_definitions() -> Value {
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
                     "summary": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "parley_discover",
+            "description": "Discover Parley-coordinated repositories near `workspace` (or current working directory) and across the machine registry without initializing new stores.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": ws_prop,
+                    "all": { "type": "boolean" }
                 }
             }
         }

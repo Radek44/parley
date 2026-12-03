@@ -72,6 +72,14 @@ Live store path precedence:
 - **Ingest-on-read**: `parley brief` / `parley status` checks file SHA-256 hashes against `durable_ingest` and upserts new or updated `.parley/**/*.md` files in O(1) when unchanged.
 - **Explicit promote (`parley promote <id>`)**: Promotes any live `fact`, `task`, `handoff`, or `proposal` to `.parley/`.
 
+### 3.4 Five-Layer Zero-Prompt Discovery & Machine Registry
+
+1. **Repo Enablement Gate (`<store_dir>/enabled` / `disabled`)**: `parley init` enables the repo across all worktrees automatically; `parley enable` / `parley disable` flips auto-join without deleting state. Repositories with existing `state.db` data auto-enable while uninitialized repos stay invisible.
+2. **Global Micro-Rules (`parley setup`)**: Installs a 4-line managed block in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, and `~/.cursor/rules/parley.mdc` so agents check for coordination cues when announced or when `.parley/` exists, and stay silent in solo repos.
+3. **Silent-When-Solo Lifecycle Hooks (`parley hook`)**: Checks enablement without creating directories (`state.db` is never touched on solo unenabled repos); emits zero stdout on solo repos and activates brief/conflict/unread-inbox/leave hooks when coordinated.
+4. **Machine Registry & Orchestrator Discovery (`~/.parley/registry.json`)**: `brief`, `join`, `claim`, and `leave` refresh a 7-day machine-wide registry cache; `parley discover`, `parley_discover`, and `parley watch --all` also probe depth-1 child repos read-only.
+5. **Identity Continuity & Worktree Guardrails**: CLI and MCP share persisted harness identity inference, and MCP `initialize` reads `clientInfo.name`. `brief` emits `branch_changed` and `shared_worktree` reality warnings when active peers share a working tree or switch branches.
+
 ---
 
 ## 4. Seven Core Primitives
@@ -125,7 +133,7 @@ Default TTLs: `session_ttl_seconds = 1200`, `claim_ttl_seconds = 1200`, `stale_g
 3. **Tier 3**: Active & `stale` peers with their claims.
 4. **Tier 4**: Broadcast/topic messages + remaining open `task` and outbound `request` items.
 5. **Tier 5**: Non-pinned active facts + scoped `relevant_docs` pointers from `[[docs]]` in `.parley/config.toml` (only docs whose `scope` overlaps the caller's claims/scope, or empty-scope global docs).
-6. **Tier 6**: Scoped Git reality warnings (`unclaimed_dirty`, `foreign_dirty`, `stale_evidence`) across the caller's worktree and active/stale peer worktrees only.
+6. **Tier 6**: Scoped Git reality warnings (`unclaimed_dirty`, `foreign_dirty`, `stale_evidence`, `branch_changed`, `shared_worktree`) across the caller's worktree and active/stale peer worktrees only.
 
 ---
 

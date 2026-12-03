@@ -317,7 +317,7 @@ fn uninstall_managed(
     Ok(())
 }
 
-fn upsert_marker_file(
+pub(crate) fn upsert_marker_file(
     path: &Path,
     snippet: &str,
     dry_run: bool,
@@ -358,7 +358,7 @@ fn upsert_marker_file(
     Ok(())
 }
 
-fn remove_marker_block(
+pub(crate) fn remove_marker_block(
     path: &Path,
     dry_run: bool,
     actions: &mut Vec<String>,
@@ -492,7 +492,7 @@ fn upsert_claude_hooks(
     Ok(())
 }
 
-fn ensure_hook_entry(
+pub(crate) fn ensure_hook_entry(
     hooks: &mut Map<String, Value>,
     event: &str,
     matcher: Option<&str>,
@@ -530,7 +530,7 @@ fn ensure_hook_entry(
     true
 }
 
-fn remove_claude_hooks(
+pub(crate) fn remove_claude_hooks(
     path: &Path,
     dry_run: bool,
     actions: &mut Vec<String>,
@@ -543,7 +543,7 @@ fn remove_claude_hooks(
         return Ok(());
     };
     let mut changed = false;
-    for event in ["SessionStart", "SessionEnd", "PreToolUse"] {
+    for event in ["SessionStart", "SessionEnd", "PreToolUse", "Stop"] {
         if let Some(arr) = hooks.get_mut(event).and_then(|v| v.as_array_mut()) {
             let before = arr.len();
             arr.retain(|entry| {
@@ -554,7 +554,11 @@ fn remove_claude_hooks(
                         hs.iter().any(|item| {
                             item.get("command")
                                 .and_then(|c| c.as_str())
-                                .is_some_and(|c| c.starts_with("parley "))
+                                .is_some_and(|c| {
+                                    c.starts_with("parley ")
+                                        || c.contains("/parley hook ")
+                                        || c.contains("\\parley hook ")
+                                })
                         })
                     })
             });

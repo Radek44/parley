@@ -104,7 +104,9 @@ This document specifies the data formats, SQLite schema, durable Markdown format
 
 ### 2.5 `BriefResponse`
 
-Includes `agent_id`, `mode`, `cursor`, `next_cursor`, `estimated_tokens`, `truncated`, `omitted`, `conflicts`, `pinned_facts`, `open_proposals`, `peers`, `unread_messages`, `pending_handoffs`, `incoming_requests`, `tasks`, `facts`, `relevant_docs`, and `reality_warnings`.
+Includes `agent_id`, `mode`, `cursor`, `next_cursor`, `estimated_tokens`, `truncated`, `omitted`, `conflicts`, `pinned_facts`, `open_proposals`, `peers`, `unread_messages`, `pending_handoffs`, `incoming_requests`, `tasks`, `facts`, `relevant_docs`, and `reality_warnings` (kinds: `unclaimed_dirty`, `foreign_dirty`, `stale_evidence`, `branch_changed`, `shared_worktree`).
+
+Live enablement uses marker files `<store_dir>/enabled` or `<store_dir>/disabled`, and branch transitions emit `session.branch_changed` events.
 
 ---
 
@@ -176,8 +178,11 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 
 | Command | Purpose & Key Flags |
 |---|---|
-| `parley setup` | Global one-command installer into Antigravity, Codex, Claude Code, and Cursor (`--claude`, `--codex`, `--antigravity`, `--cursor`, `--dry-run`, `--uninstall`). |
+| `parley setup` | Global one-command installer into Antigravity, Codex, Claude Code, and Cursor (`--claude`, `--codex`, `--antigravity`, `--cursor`, `--no-global-rules`, `--no-global-hooks`, `--dry-run`, `--uninstall`). |
 | `parley init` | Bootstrap per-repo store, `AGENTS.md`/`CLAUDE.md`, `.mcp.json`, `--durable`, `--hooks`, `--skill`, `--dry-run`, `--uninstall`, `--purge`. |
+| `parley enable` / `disable` | Mark repo enabled or opted out of MCP/hook auto-join across all worktrees (`<store_dir>/enabled\|disabled`). |
+| `parley discover` | Discover Parley-coordinated repositories near a path and across `~/.parley/registry.json` (`--all`, `--home`) without initializing new stores. |
+| `parley hook` | Silent-when-solo harness lifecycle hooks (`session-start`, `pre-edit [--file <p>] [--block]`, `stop`, `session-end`). Exits `0` silently on solo repos. |
 | `parley brief` | Join/renew session and print 6-tier bounded brief (`--mode full\|delta`, `--since-seq`, `--max-tokens`, `--scope`, `--model`, `--task`, `--summary`, `--ack`/`--no-ack`). |
 | `parley join` | Explicit session join/heartbeat. |
 | `parley claim <target>...` | Acquire/check claims for globs, `lane:<slug>`, or `resource:<slug>` (`--mode`, `--intent`, `--ttl`, `--force`, `--strict`, `--check-only`). |
@@ -192,7 +197,7 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | `parley promote <id>` | Export a live fact, task, handoff, or proposal to `.parley/`. |
 | `parley leave` | Leave session cleanly and release active claims. |
 | `parley status` | Full diagnostic view for humans. |
-| `parley watch` | Live 5-tab terminal UI (`--interval <ms>`, `--once`) to monitor peers, conversations, proposals (with `a` human ratify shortcut), tasks/requests, handoffs, and events. |
+| `parley watch` | Live 5-tab terminal UI (`--interval <ms>`, `--once`, `--all` multi-repo discovery lobby) to monitor peers, conversations, proposals (with `a` human ratify shortcut), tasks/requests, handoffs, and events. |
 | `parley doctor` | Inspect store health, `project_id`, WAL mode, git discovery, or global harness setup (`--global`). |
 | `parley mcp` | Start synchronous JSON-RPC 2.0 stdio MCP server with dynamic per-call `workspace` routing. |
 
@@ -204,6 +209,8 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 
 ## 6. Stdio MCP Server (`parley mcp`)
 
-Exposes **9 tools** and **4 read-only resources**:
-- **Tools**: `parley_brief`, `parley_claim`, `parley_task`, `parley_fact`, `parley_message`, `parley_propose`, `parley_wait`, `parley_handoff`, `parley_leave`.
+- **`initialize` Auto-Discovery**: Reads `params.clientInfo.name` to infer harness identity (`claude-code`, `codex`, `antigravity`, `cursor`) when `--harness` is omitted. On `parley enable`d repos, auto-joins the session and returns dynamic `result.instructions` listing the assigned `agent_id`, active peers, and any active child repos. Outside git repos (or when `cwd == /`), checks `~/.parley/registry.json` + depth-1 child repos and returns `result.instructions` naming active nearby repos without creating any `.parley` directory. On unenabled/solo repos with no active neighbors, returns no `instructions` and creates no session.
+
+Exposes **10 tools** and **4 read-only resources**:
+- **Tools**: `parley_brief`, `parley_claim`, `parley_task`, `parley_fact`, `parley_message`, `parley_propose`, `parley_wait`, `parley_handoff`, `parley_leave`, `parley_discover`.
 - **Resources**: `parley://brief`, `parley://peers`, `parley://messages/unread`, `parley://proposals/open`.
