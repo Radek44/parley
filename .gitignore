@@ -1,3 +1,4 @@
 /target
 /.parley/local/
 *.swp
+.parley/local/

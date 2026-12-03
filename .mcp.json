@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "parley": {
+      "args": [
+        "mcp"
+      ],
+      "command": "parley"
+    }
+  }
+}
