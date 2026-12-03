@@ -133,14 +133,27 @@ fn resolve_and_install_bin(
                 if !opts.dry_run {
                     if let Some(parent) = local_bin.parent() {
                         std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::copy(src, &local_bin)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let mut perms = std::fs::metadata(&local_bin)?.permissions();
-                        perms.set_mode(0o755);
-                        std::fs::set_permissions(&local_bin, perms)?;
+                        // Install via a sibling temp file + atomic rename so macOS arm64 gets a fresh
+                        // vnode (avoiding stale code-signature SIGKILL) and running processes aren't disrupted.
+                        let tmp_bin = parent.join(format!(".parley.tmp.{}", std::process::id()));
+                        let install_res = (|| -> Result<(), AppError> {
+                            std::fs::copy(src, &tmp_bin)?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let mut perms = std::fs::metadata(&tmp_bin)?.permissions();
+                                perms.set_mode(0o755);
+                                std::fs::set_permissions(&tmp_bin, perms)?;
+                            }
+                            std::fs::rename(&tmp_bin, &local_bin)?;
+                            Ok(())
+                        })();
+                        if let Err(err) = install_res {
+                            let _ = std::fs::remove_file(&tmp_bin);
+                            return Err(err);
+                        }
+                    } else {
+                        std::fs::copy(src, &local_bin)?;
                     }
                 }
                 actions.push(format!(
