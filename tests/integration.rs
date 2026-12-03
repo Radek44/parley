@@ -26,13 +26,25 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn run_parley(dir: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(bin())
-        .current_dir(dir)
-        .env_remove("PARLEY_AGENT_ID")
-        .env_remove("PARLEY_DIR")
-        .args(args)
-        .output()
-        .expect("run parley");
+    run_parley_env(dir, args, &[])
+}
+
+/// Runs parley with a scrubbed identity environment (so results don't depend on
+/// whether the test runner itself is inside an agent harness) plus `envs`.
+fn run_parley_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new(bin());
+    cmd.current_dir(dir);
+    for k in [
+        "PARLEY_AGENT_ID",
+        "PARLEY_DIR",
+        "PARLEY_HARNESS",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd.envs(envs.iter().copied());
+    let out = cmd.args(args).output().expect("run parley");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -395,6 +407,7 @@ scope = []
     }
 
     // Tight token budget still preserves pinned_facts and filters relevant_docs by scope.
+    // (Budget leaves room for `agy`, which is now an active peer because writes register.)
     let (code, out, _) = run_parley(
         &main_repo,
         &[
@@ -406,7 +419,7 @@ scope = []
             "--scope",
             "src/render/**",
             "--max-tokens",
-            "320",
+            "420",
         ],
     );
     assert_eq!(code, 0);
@@ -2284,4 +2297,96 @@ fn test_subagent_parent_and_distinct_harness_quorum() {
         .find(|s| s["agent_id"] == "worker-codex")
         .unwrap();
     assert_eq!(worker["parent_agent_id"], "lead-codex");
+}
+
+fn init_plain_repo(tmp: &TempDir) -> std::path::PathBuf {
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Repo\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    repo
+}
+
+fn status_json(repo: &Path) -> Value {
+    let (code, out, err) = run_parley(repo, &["--format", "json", "status"]);
+    assert_eq!(code, 0, "stderr={err}");
+    serde_json::from_str(&out).unwrap()
+}
+
+fn active_session_ids(st: &Value) -> Vec<String> {
+    st["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["status"] == "active")
+        .map(|s| s["agent_id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn test_write_only_agent_registers_session() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    // An agent that only records a fact (never briefs/joins) must still be visible.
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--harness",
+            "antigravity",
+            "fact",
+            "build.cmd",
+            "cargo build",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let st = status_json(&repo);
+    let ids = active_session_ids(&st);
+    assert_eq!(ids.len(), 1, "sessions={ids:?}");
+    assert!(ids[0].starts_with("antigravity-"), "sessions={ids:?}");
+}
+
+#[test]
+fn test_cli_reuses_agent_identity_instead_of_ghost() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    // The agent joins through its own channel (MCP / explicit harness).
+    let (code, _, err) = run_parley(&repo, &["--harness", "claude-code", "join"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let agent = active_session_ids(&status_json(&repo)).pop().unwrap();
+
+    // Its shell runs `parley with-lock` without --harness, with CLAUDECODE=1 set.
+    let snap = tmp.path().join("inside.json");
+    let inner = format!("{} --format json status > {}", bin(), snap.display());
+    let (code, _, err) = run_parley_env(
+        &repo,
+        &["with-lock", "resource:cargo-test", "--", "sh", "-c", &inner],
+        &[("CLAUDECODE", "1")],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let inside: Value = serde_json::from_str(&std::fs::read_to_string(&snap).unwrap()).unwrap();
+    let lock_owner = inside["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["globs"][0] == "resource:cargo-test")
+        .map(|c| c["agent_id"].as_str().unwrap().to_string());
+    assert_eq!(lock_owner.as_deref(), Some(agent.as_str()));
+
+    // Undetectable harness, single agent session in the worktree: still reused.
+    let (code, _, err) = run_parley(&repo, &["with-lock", "resource:x", "--", "true"]);
+    assert_eq!(code, 0, "stderr={err}");
+
+    let ids = active_session_ids(&status_json(&repo));
+    assert_eq!(ids, vec![agent.clone()], "no other-* ghost expected");
+
+    // Explicit --harness is never overridden.
+    let (code, _, _) = run_parley(&repo, &["--harness", "codex", "join"]);
+    assert_eq!(code, 0);
+    assert_eq!(active_session_ids(&status_json(&repo)).len(), 2);
 }

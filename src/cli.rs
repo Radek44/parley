@@ -545,7 +545,8 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         _ => {}
     }
 
-    let engine = Engine::open(cwd, cli.store.as_deref())?;
+    let mut engine = Engine::open(cwd, cli.store.as_deref())?;
+    engine.infer_identity = true;
     let agent = cli.agent.as_deref();
     let harness = cli.harness.as_deref();
 

@@ -64,6 +64,25 @@ pub fn normalize_harness(raw: Option<&str>) -> String {
     }
 }
 
+/// Detects the calling harness from the process environment when `--harness`
+/// was not passed. `PARLEY_HARNESS` wins; otherwise only markers we have verified
+/// are used (Claude Code exports `CLAUDECODE=1` to tool subprocesses).
+pub fn detect_harness_from_env() -> Option<String> {
+    let non_empty = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(h) = non_empty("PARLEY_HARNESS") {
+        return Some(normalize_harness(Some(&h)));
+    }
+    if non_empty("CLAUDECODE").is_some() || non_empty("CLAUDE_CODE_ENTRYPOINT").is_some() {
+        return Some("claude-code".to_string());
+    }
+    None
+}
+
 /// Resolves `agent_id` following the precedence in `docs/HARNESS_INTEGRATION.md`:
 /// 1. Explicit `--agent` / `agent_id`
 /// 2. `PARLEY_AGENT_ID` env var

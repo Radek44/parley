@@ -778,6 +778,25 @@ impl Store {
         Ok(released)
     }
 
+    /// Extends the lease of an already-active session without emitting an event.
+    /// Returns `false` (and does nothing) when the session is missing, not active, or
+    /// its worktree/branch changed — callers then fall back to [`Store::upsert_session`].
+    pub fn renew_session_quiet(
+        &self,
+        agent_id: &str,
+        worktree: &str,
+        branch: Option<&str>,
+    ) -> Result<bool, AppError> {
+        let now = now_utc();
+        let exp = fmt_ts(now + Duration::seconds(self.config.leases.session_ttl_seconds.max(1)));
+        let n = self.conn.execute(
+            "UPDATE sessions SET last_seen_at = ?1, lease_expires_at = ?2 \
+             WHERE agent_id = ?3 AND status = 'active' AND worktree = ?4 AND branch IS ?5",
+            params![fmt_ts(now), exp, agent_id, worktree, branch],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn list_sessions(&self, include_inactive: bool) -> Result<Vec<Session>, AppError> {
         let now = now_utc();
         self.sweep_leases(now)?;
