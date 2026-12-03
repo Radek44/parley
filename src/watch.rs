@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::model::{Message, Proposal, Session, Task};
+use crate::model::{Handoff, Message, Proposal, Session, Task};
 use crate::util::path_matches_any_glob;
 use crate::WatchSnapshot;
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -12,20 +12,19 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, Tabs, Wrap,
+    Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, Wrap,
 };
 use ratatui::{Frame, Terminal};
 use std::collections::BTreeMap;
 use std::io::{self, Stdout};
 use std::time::{Duration, Instant};
 
-const TAB_TITLES: [&str; 5] = [
-    "1 Overview",
-    "2 Conversations",
-    "3 Proposals & Decisions",
-    "4 Tasks & Requests",
-    "5 Handoffs & Events",
-];
+const TAB_LABELS: [&str; 5] = ["Overview", "Chat", "Proposals", "Tasks", "Activity"];
+
+const SEL_STYLE: Style = Style::new()
+    .bg(Color::Blue)
+    .fg(Color::White)
+    .add_modifier(Modifier::BOLD);
 
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
@@ -64,6 +63,9 @@ struct ThreadGroup<'a> {
 struct WatchState {
     tab: usize,
     selected: [usize; 5],
+    detail_scroll: u16,
+    show_inactive: bool,
+    newest_first: bool,
     toast: Option<(String, Instant)>,
     last_refresh: Instant,
 }
@@ -73,8 +75,18 @@ impl WatchState {
         Self {
             tab: 0,
             selected: [0; 5],
+            detail_scroll: 0,
+            show_inactive: false,
+            newest_first: true,
             toast: None,
             last_refresh: Instant::now(),
+        }
+    }
+
+    fn set_tab(&mut self, tab: usize) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.detail_scroll = 0;
         }
     }
 
@@ -131,7 +143,7 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
     if snap.sessions.is_empty() {
         out.push_str("- (none)\n");
     } else {
-        for s in &snap.sessions {
+        for s in sorted_sessions(&snap.sessions) {
             let claims: Vec<String> = snap
                 .claims
                 .iter()
@@ -177,7 +189,7 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
                 p.round,
                 p.max_rounds,
                 p.thread_id,
-                votes_summary(p)
+                votes_summary(p, &snap.project_id)
             ));
         }
     }
@@ -186,7 +198,7 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
     if snap.facts.is_empty() {
         out.push_str("- (none)\n");
     } else {
-        for f in &snap.facts {
+        for f in sorted_facts(&snap.facts) {
             let pin = if f.pinned { "[PIN] " } else { "" };
             out.push_str(&format!("- {pin}`{}`: {}\n", f.key, f.statement));
         }
@@ -236,7 +248,7 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
 
     if !snap.handoffs.is_empty() {
         out.push_str("\n### Handoffs\n");
-        for h in &snap.handoffs {
+        for h in sorted_handoffs(&snap.handoffs) {
             out.push_str(&format!(
                 "- `{}` [{}] from **{}**: {}\n",
                 h.id, h.status, h.from, h.summary
@@ -297,26 +309,66 @@ fn handle_key(
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
         return Ok(true);
     }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('d')) {
+        state.detail_scroll = state.detail_scroll.saturating_add(8);
+        return Ok(false);
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('u')) {
+        state.detail_scroll = state.detail_scroll.saturating_sub(8);
+        return Ok(false);
+    }
 
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return Ok(true),
-        KeyCode::Char('1') => state.tab = 0,
-        KeyCode::Char('2') => state.tab = 1,
-        KeyCode::Char('3') => state.tab = 2,
-        KeyCode::Char('4') => state.tab = 3,
-        KeyCode::Char('5') => state.tab = 4,
-        KeyCode::Tab | KeyCode::Right => state.tab = (state.tab + 1) % TAB_TITLES.len(),
+        KeyCode::Char('1') => state.set_tab(0),
+        KeyCode::Char('2') => state.set_tab(1),
+        KeyCode::Char('3') => state.set_tab(2),
+        KeyCode::Char('4') => state.set_tab(3),
+        KeyCode::Char('5') => state.set_tab(4),
+        KeyCode::Tab | KeyCode::Right => state.set_tab((state.tab + 1) % TAB_LABELS.len()),
         KeyCode::BackTab | KeyCode::Left => {
-            state.tab = (state.tab + TAB_TITLES.len() - 1) % TAB_TITLES.len();
+            state.set_tab((state.tab + TAB_LABELS.len() - 1) % TAB_LABELS.len());
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            let max_len = current_list_len(snap, state.tab);
+            let max_len = current_list_len(snap, state);
             if max_len > 0 && state.selected[state.tab] + 1 < max_len {
                 state.selected[state.tab] += 1;
+                state.detail_scroll = 0;
             }
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            state.selected[state.tab] = state.selected[state.tab].saturating_sub(1);
+            if state.selected[state.tab] > 0 {
+                state.selected[state.tab] -= 1;
+                state.detail_scroll = 0;
+            }
+        }
+        KeyCode::Char('J') | KeyCode::PageDown => {
+            state.detail_scroll = state.detail_scroll.saturating_add(5);
+        }
+        KeyCode::Char('K') | KeyCode::PageUp => {
+            state.detail_scroll = state.detail_scroll.saturating_sub(5);
+        }
+        KeyCode::Char('g') | KeyCode::Home => {
+            state.detail_scroll = 0;
+        }
+        KeyCode::Char('h') => {
+            state.show_inactive = !state.show_inactive;
+            clamp_selection(snap, state);
+            state.detail_scroll = 0;
+            state.set_toast(if state.show_inactive {
+                "Showing all historical peers & completed tasks"
+            } else {
+                "Hiding left/done history (press h to toggle)"
+            });
+        }
+        KeyCode::Char('o') => {
+            state.newest_first = !state.newest_first;
+            state.detail_scroll = 0;
+            state.set_toast(if state.newest_first {
+                "Messages ordered newest first"
+            } else {
+                "Messages ordered oldest first"
+            });
         }
         KeyCode::Char('r') => {
             *snap = engine.watch_snapshot(200, 100)?;
@@ -325,6 +377,9 @@ fn handle_key(
         }
         KeyCode::Char('a') if state.tab == 2 => {
             ratify_selected_proposal(engine, snap, state)?;
+        }
+        KeyCode::Char('d') if state.tab == 4 => {
+            dismiss_selected_handoff(engine, snap, state)?;
         }
         _ => {}
     }
@@ -362,30 +417,58 @@ fn ratify_selected_proposal(
     *snap = engine.watch_snapshot(200, 100)?;
     state.last_refresh = Instant::now();
     if let Some(fact) = outcome.ratified_fact {
-        state.set_toast(format!(
-            "Ratified `{}` -> active fact `{}`",
-            prop_id, fact.key
-        ));
+        state.set_toast(format!("Ratified `{}` -> fact `{}`", prop_id, fact.key));
     } else {
         state.set_toast(format!("Ratified proposal `{}`", prop_id));
     }
     Ok(())
 }
 
-fn current_list_len(snap: &WatchSnapshot, tab: usize) -> usize {
-    match tab {
-        0 => snap.sessions.len(),
+fn dismiss_selected_handoff(
+    engine: &crate::Engine,
+    snap: &mut WatchSnapshot,
+    state: &mut WatchState,
+) -> Result<(), AppError> {
+    let handoffs = sorted_handoffs(&snap.handoffs);
+    let Some(handoff) = handoffs.get(state.selected[4]).copied() else {
+        state.set_toast("No handoff selected");
+        return Ok(());
+    };
+    if handoff.status != "pending" {
+        state.set_toast(format!(
+            "Handoff `{}` is already `{}`",
+            handoff.id, handoff.status
+        ));
+        return Ok(());
+    }
+    let hid = handoff.id.clone();
+    let _ = engine.dismiss_handoff(Some("human"), Some("human"), &hid)?;
+    *snap = engine.watch_snapshot(200, 100)?;
+    state.last_refresh = Instant::now();
+    state.set_toast(format!("Dismissed handoff `{}`", hid));
+    Ok(())
+}
+
+fn current_list_len(snap: &WatchSnapshot, state: &WatchState) -> usize {
+    match state.tab {
+        0 => visible_sessions(snap, state.show_inactive).len(),
         1 => build_threads(&snap.messages).len(),
         2 => snap.proposals.len(),
-        3 => snap.tasks.len(),
+        3 => visible_tasks(snap, state.show_inactive).len(),
         4 => snap.handoffs.len(),
         _ => 0,
     }
 }
 
 fn clamp_selection(snap: &WatchSnapshot, state: &mut WatchState) {
-    for (tab, selected) in state.selected.iter_mut().enumerate().take(TAB_TITLES.len()) {
-        let len = current_list_len(snap, tab);
+    let lens = [
+        visible_sessions(snap, state.show_inactive).len(),
+        build_threads(&snap.messages).len(),
+        snap.proposals.len(),
+        visible_tasks(snap, state.show_inactive).len(),
+        snap.handoffs.len(),
+    ];
+    for (selected, len) in state.selected.iter_mut().zip(lens) {
         if len == 0 {
             *selected = 0;
         } else if *selected >= len {
@@ -398,29 +481,47 @@ fn draw_ui(f: &mut Frame<'_>, snap: &WatchSnapshot, state: &WatchState, refresh_
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(8),
-            Constraint::Length(2),
+            Constraint::Length(1),
         ])
         .split(f.area());
 
-    render_header(f, chunks[0], snap, refresh_every);
-    render_tabs(f, chunks[1], state.tab);
+    render_header(f, chunks[0], snap, state, refresh_every);
+    render_tabs(f, chunks[1], snap, state.tab);
 
     match state.tab {
-        0 => render_overview(f, chunks[2], snap, state.selected[0]),
-        1 => render_conversations(f, chunks[2], snap, state.selected[1]),
-        2 => render_proposals(f, chunks[2], snap, state.selected[2]),
-        3 => render_tasks(f, chunks[2], snap, state.selected[3]),
-        4 => render_handoffs_events(f, chunks[2], snap, state.selected[4]),
+        0 => render_overview(f, chunks[2], snap, state),
+        1 => render_conversations(f, chunks[2], snap, state),
+        2 => render_proposals(f, chunks[2], snap, state),
+        3 => render_tasks(f, chunks[2], snap, state),
+        4 => render_handoffs_events(f, chunks[2], snap, state),
         _ => {}
     }
 
     render_footer(f, chunks[3], state);
 }
 
-fn render_header(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, refresh_every: Duration) {
+fn pane_block<'a>(title: impl Into<String>) -> Block<'a> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Gray))
+        .title(Span::styled(
+            format!(" {} ", title.into()),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ))
+}
+
+fn render_header(
+    f: &mut Frame<'_>,
+    area: Rect,
+    snap: &WatchSnapshot,
+    state: &WatchState,
+    refresh_every: Duration,
+) {
     let active_peers = snap
         .sessions
         .iter()
@@ -437,72 +538,163 @@ fn render_header(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, refresh_ev
         .iter()
         .filter(|t| t.kind == "request" && t.status != "done" && t.status != "cancelled")
         .count();
+    let unclaimed_cnt = unclaimed_dirty_files(snap).len();
 
     let mut spans = vec![
         Span::styled(
-            " PARLEY WATCH ",
+            " PARLEY ",
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(
-            " project: {}  branch: {}  seq: {}  peers: {}  open-props: {}  open-reqs: {}  poll: {}ms",
-            snap.project_id,
-            snap.branch.as_deref().unwrap_or("-"),
-            snap.latest_seq,
-            active_peers,
-            open_props,
-            open_reqs,
-            refresh_every.as_millis()
-        )),
+        Span::styled(
+            format!(
+                " {} · {} · seq #{}  ",
+                snap.project_id,
+                snap.branch.as_deref().unwrap_or("-"),
+                snap.latest_seq
+            ),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("● {active_peers} active  "),
+            Style::default().fg(if active_peers > 0 {
+                Color::Green
+            } else {
+                Color::Gray
+            }),
+        ),
+        Span::styled(
+            format!("▲ {open_props} prop  "),
+            Style::default().fg(if open_props > 0 {
+                Color::Cyan
+            } else {
+                Color::Gray
+            }),
+        ),
+        Span::styled(
+            format!("◆ {open_reqs} req  "),
+            Style::default().fg(if open_reqs > 0 {
+                Color::Magenta
+            } else {
+                Color::Gray
+            }),
+        ),
     ];
     if needs_human > 0 {
-        spans.push(Span::raw("  "));
         spans.push(Span::styled(
-            format!(" NEEDS_HUMAN: {needs_human} "),
+            format!(" NEEDS_HUMAN:{needs_human} "),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ));
+        spans.push(Span::raw(" "));
     }
-
-    let header = Paragraph::new(Line::from(spans))
-        .block(Block::default().borders(Borders::ALL).title("Status"));
-    f.render_widget(header, area);
-}
-
-fn render_tabs(f: &mut Frame<'_>, area: Rect, active_tab: usize) {
-    let titles: Vec<Line<'_>> = TAB_TITLES.iter().map(|t| Line::from(*t)).collect();
-    let tabs = Tabs::new(titles)
-        .select(active_tab)
-        .block(Block::default().borders(Borders::ALL).title("Views"))
-        .highlight_style(
+    if unclaimed_cnt > 0 {
+        spans.push(Span::styled(
+            format!(" UNCLAIMED:{unclaimed_cnt} "),
             Style::default()
-                .fg(Color::Cyan)
+                .fg(Color::White)
+                .bg(Color::Red)
                 .add_modifier(Modifier::BOLD),
-        );
-    f.render_widget(tabs, area);
+        ));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::styled(
+        format!(
+            "[{}] {}ms",
+            if state.show_inactive { "all" } else { "active" },
+            refresh_every.as_millis()
+        ),
+        Style::default().fg(Color::Gray),
+    ));
+
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected_peer: usize) {
+fn render_tabs(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, active_tab: usize) {
+    let thread_cnt = build_threads(&snap.messages).len();
+    let open_props = snap
+        .proposals
+        .iter()
+        .filter(|p| p.status == "open" || p.status == "needs_human")
+        .count();
+    let open_tasks = snap
+        .tasks
+        .iter()
+        .filter(|t| t.status != "done" && t.status != "cancelled")
+        .count();
+    let pending_handoffs = snap
+        .handoffs
+        .iter()
+        .filter(|h| h.status == "pending")
+        .count();
+
+    let labels = [
+        format!("1 {}", TAB_LABELS[0]),
+        format!("2 {} ({})", TAB_LABELS[1], thread_cnt),
+        format!(
+            "3 {} ({}/{})",
+            TAB_LABELS[2],
+            open_props,
+            snap.proposals.len()
+        ),
+        format!("4 {} ({}/{})", TAB_LABELS[3], open_tasks, snap.tasks.len()),
+        format!("5 {} ({}p)", TAB_LABELS[4], pending_handoffs),
+    ];
+
+    let mut spans = Vec::new();
+    for (i, label) in labels.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" │ ", Style::default().fg(Color::Gray)));
+        }
+        if i == active_tab {
+            spans.push(Span::styled(
+                format!(" {label} "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!(" {label} "),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &WatchState) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
         .split(area);
     let top_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(rows[0]);
     let bot_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
         .split(rows[1]);
 
     // Top-left: Peers & Claims
-    let sessions = sorted_sessions(&snap.sessions);
-    let peer_rows: Vec<Row<'_>> = sessions
+    let peers = visible_sessions(snap, state.show_inactive);
+    let hidden_cnt = snap.sessions.len().saturating_sub(peers.len());
+    let peer_title = if hidden_cnt > 0 {
+        format!(
+            "Peers & Claims ({} shown, {} hidden [h])",
+            peers.len(),
+            hidden_cnt
+        )
+    } else {
+        format!("Peers & Claims ({})", peers.len())
+    };
+    let peer_rows: Vec<Row<'_>> = peers
         .iter()
         .enumerate()
         .map(|(i, s)| {
@@ -525,63 +717,45 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected
             } else {
                 claims.join(", ")
             };
-            let style = if i == selected_peer {
-                Style::default()
-                    .bg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                status_style(&s.status)
-            };
+            let short = short_agent_name(&s.agent_id, &snap.project_id);
             let agent_label = match s.parent_agent_id.as_deref() {
-                Some(p) => format!("{} ↳{}", s.agent_id, p),
-                None => s.agent_id.clone(),
+                Some(p) => format!("{short} ↳{}", short_agent_name(p, &snap.project_id)),
+                None => short,
             };
             let lag = peer_lag_text(snap, &s.agent_id);
-            Row::new(vec![
-                Cell::from(agent_label),
-                Cell::from(s.harness.clone()),
+            let row = Row::new(vec![
+                Cell::from(truncate_line(&agent_label, 22)),
                 Cell::from(s.status.clone()),
                 Cell::from(lag),
-                Cell::from(s.branch.clone().unwrap_or_else(|| "-".to_string())),
                 Cell::from(claim_text),
-            ])
-            .style(style)
+            ]);
+            if i == state.selected[0] {
+                row.style(SEL_STYLE)
+            } else {
+                row.style(status_style(&s.status))
+            }
         })
         .collect();
     let peers_table = Table::new(
         peer_rows,
         [
-            Constraint::Length(20),
-            Constraint::Length(11),
+            Constraint::Length(23),
             Constraint::Length(8),
             Constraint::Length(6),
-            Constraint::Length(11),
             Constraint::Min(12),
         ],
     )
     .header(
-        Row::new([
-            "Agent",
-            "Harness",
-            "Status",
-            "Lag",
-            "Branch",
-            "Active Claims",
-        ])
-        .style(
+        Row::new(["Agent", "Status", "Lag", "Active Claims"]).style(
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
     )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!("Peers & Claims ({})", sessions.len())),
-    );
+    .block(pane_block(peer_title));
     f.render_widget(peers_table, top_cols[0]);
 
-    // Top-right: Urgent Queue (Proposals needing review/open, open requests, pending handoffs)
+    // Top-right: Needs Attention (Proposals, Incoming Requests, Unclaimed Dirty Files, Top 3 Pending Handoffs)
     let mut urgent_lines: Vec<Line<'_>> = Vec::new();
     for p in sorted_proposals(&snap.proposals)
         .into_iter()
@@ -599,8 +773,16 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected
                     .fg(badge_color)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!("{} (r{}/{}) ", p.title, p.round, p.max_rounds)),
-            Span::styled(votes_summary(p), Style::default().fg(Color::DarkGray)),
+            Span::raw(truncate_line(&p.title, 48)),
+            Span::styled(
+                format!(
+                    " (r{}/{}, {})",
+                    p.round,
+                    p.max_rounds,
+                    votes_summary(p, &snap.project_id)
+                ),
+                Style::default().fg(Color::Gray),
+            ),
         ]));
     }
     for t in sorted_tasks(&snap.tasks)
@@ -614,18 +796,11 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected
                     .fg(Color::Magenta)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!("{} ({})", t.title, t.scope.join(","))),
-        ]));
-    }
-    for h in snap.handoffs.iter().filter(|h| h.status == "pending") {
-        urgent_lines.push(Line::from(vec![
+            Span::raw(truncate_line(&t.title, 44)),
             Span::styled(
-                "[HANDOFF] ",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
+                format!(" [{}]", t.scope.join(",")),
+                Style::default().fg(Color::Gray),
             ),
-            Span::raw(format!("{}: {}", h.from, h.summary)),
         ]));
     }
     let unclaimed = unclaimed_dirty_files(snap);
@@ -635,23 +810,52 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected
                 "[UNCLAIMED] ",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(unclaimed.join(", ")),
+            Span::raw(truncate_line(&unclaimed.join(", "), 54)),
         ]));
+    }
+    let pending_handoffs: Vec<&Handoff> = snap
+        .handoffs
+        .iter()
+        .filter(|h| h.status == "pending")
+        .collect();
+    for h in pending_handoffs.iter().take(3) {
+        urgent_lines.push(Line::from(vec![
+            Span::styled(
+                "[HANDOFF] ",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}: ", short_agent_name(&h.from, &snap.project_id)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(truncate_line(&h.summary, 46)),
+        ]));
+    }
+    if pending_handoffs.len() > 3 {
+        urgent_lines.push(Line::from(Span::styled(
+            format!(
+                "  +{} more pending handoff(s) in Tab 5",
+                pending_handoffs.len() - 3
+            ),
+            Style::default().fg(Color::Gray),
+        )));
     }
     if urgent_lines.is_empty() {
         urgent_lines.push(Line::from(Span::styled(
-            "No open proposals, incoming requests, or pending handoffs.",
-            Style::default().fg(Color::DarkGray),
+            "All clear — no open proposals, requests, or unclaimed files.",
+            Style::default().fg(Color::Gray),
         )));
     }
     let urgent = Paragraph::new(urgent_lines)
         .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::ALL).title("Action Queue"));
+        .block(pane_block("Needs Attention"));
     f.render_widget(urgent, top_cols[1]);
 
-    // Bottom-left: Pinned Invariants & Active Facts
-    let mut fact_lines: Vec<Line<'_>> = snap
-        .facts
+    // Bottom-left: Agreements & Facts (capped 1-line previews, pinned first)
+    let facts = sorted_facts(&snap.facts);
+    let mut fact_lines: Vec<Line<'_>> = facts
         .iter()
         .map(|fact| {
             let tag = if fact.pinned {
@@ -670,59 +874,86 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected
                     format!("{}: ", fact.key),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(fact.statement.clone()),
+                Span::raw(truncate_line(&fact.statement, 88)),
             ])
         })
         .collect();
     if fact_lines.is_empty() {
-        fact_lines.push(Line::from("No active facts yet."));
+        fact_lines.push(Line::from(Span::styled(
+            "No active facts yet.",
+            Style::default().fg(Color::Gray),
+        )));
     }
-    let facts_widget = Paragraph::new(fact_lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!("Agreements & Facts ({})", snap.facts.len())),
-    );
+    let facts_widget = Paragraph::new(fact_lines)
+        .wrap(Wrap { trim: false })
+        .block(pane_block(format!("Agreements & Facts ({})", facts.len())));
     f.render_widget(facts_widget, bot_cols[0]);
 
-    // Bottom-right: Latest Conversations
-    let recent_start = snap.messages.len().saturating_sub(12);
-    let mut msg_lines: Vec<Line<'_>> = snap.messages[recent_start..]
-        .iter()
-        .rev()
-        .map(format_message_line)
-        .collect();
-    if msg_lines.is_empty() {
-        msg_lines.push(Line::from("No messages recorded yet."));
+    // Bottom-right: Latest Conversations (compact 2-line preview, newest first or toggled)
+    let recent_start = snap.messages.len().saturating_sub(10);
+    let recent_slice: Vec<&Message> = if state.newest_first {
+        snap.messages[recent_start..].iter().rev().collect()
+    } else {
+        snap.messages[recent_start..].iter().collect()
+    };
+    let mut msg_lines: Vec<Line<'_>> = Vec::new();
+    for m in recent_slice {
+        msg_lines.push(format_message_header_line(m, &snap.project_id));
+        msg_lines.push(Line::from(format!("  {}", truncate_line(&m.body, 110))));
+        msg_lines.push(Line::from(""));
     }
-    let msgs_widget = Paragraph::new(msg_lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!("Latest Messages ({})", snap.messages.len())),
-    );
+    if msg_lines.is_empty() {
+        msg_lines.push(Line::from(Span::styled(
+            "No messages recorded yet.",
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    let msgs_widget = Paragraph::new(msg_lines)
+        .wrap(Wrap { trim: false })
+        .block(pane_block(format!(
+            "Latest Messages ({}, {})",
+            snap.messages.len(),
+            if state.newest_first {
+                "newest first"
+            } else {
+                "oldest first"
+            }
+        )));
     f.render_widget(msgs_widget, bot_cols[1]);
 }
 
-fn render_conversations(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected: usize) {
+fn render_conversations(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &WatchState) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(32), Constraint::Percentage(68)])
+        .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
         .split(area);
 
     let threads = build_threads(&snap.messages);
+    let selected = state.selected[1];
     let items: Vec<ListItem<'_>> = threads
         .iter()
-        .map(|t| {
-            let last_actor = t.messages.last().map(|m| m.from.as_str()).unwrap_or("-");
-            ListItem::new(Line::from(vec![
+        .enumerate()
+        .map(|(i, t)| {
+            let last_actor = t
+                .messages
+                .last()
+                .map(|m| short_agent_name(&m.from, &snap.project_id))
+                .unwrap_or_else(|| "-".to_string());
+            let line = Line::from(vec![
                 Span::styled(
-                    format!("{} ", t.name),
+                    format!("{} ", truncate_line(&t.name, 22)),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("({} msgs, last: {})", t.messages.len(), last_actor),
-                    Style::default().fg(Color::DarkGray),
+                    format!("({} · {})", t.messages.len(), last_actor),
+                    Style::default().fg(if i == selected {
+                        Color::White
+                    } else {
+                        Color::Gray
+                    }),
                 ),
-            ]))
+            ]);
+            ListItem::new(line)
         })
         .collect();
 
@@ -731,60 +962,79 @@ fn render_conversations(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, sel
         list_state.select(Some(selected.min(threads.len() - 1)));
     }
     let thread_list = List::new(items)
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!("Threads ({})", threads.len())),
-        );
+        .highlight_style(SEL_STYLE)
+        .block(pane_block(format!("Threads ({})", threads.len())));
     f.render_stateful_widget(thread_list, cols[0], &mut list_state);
 
-    let detail_lines: Vec<Line<'_>> = if let Some(thread) = threads.get(selected) {
-        thread
-            .messages
-            .iter()
-            .map(|m| format_message_line(m))
-            .collect()
+    let mut detail_lines: Vec<Line<'_>> = Vec::new();
+    if let Some(thread) = threads.get(selected) {
+        let msgs: Vec<&Message> = if state.newest_first {
+            thread.messages.iter().copied().rev().collect()
+        } else {
+            thread.messages.clone()
+        };
+        for m in msgs {
+            detail_lines.push(format_message_header_line(m, &snap.project_id));
+            for body_line in m.body.lines() {
+                detail_lines.push(Line::from(format!("  {body_line}")));
+            }
+            detail_lines.push(Line::from(""));
+        }
     } else {
-        vec![Line::from("No messages recorded yet.")]
+        detail_lines.push(Line::from(Span::styled(
+            "No messages recorded yet.",
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    let order_label = if state.newest_first {
+        "newest first [o]"
+    } else {
+        "oldest first [o]"
     };
     let title = threads
         .get(selected)
-        .map(|t| format!("Thread `{}`", t.name))
+        .map(|t| format!("Thread `{}` ({order_label})", t.name))
         .unwrap_or_else(|| "Messages".to_string());
     let detail = Paragraph::new(detail_lines)
         .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::ALL).title(title));
+        .scroll((state.detail_scroll, 0))
+        .block(pane_block(title));
     f.render_widget(detail, cols[1]);
 }
 
-fn render_proposals(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected: usize) {
+fn render_proposals(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &WatchState) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
         .split(area);
 
     let props = sorted_proposals(&snap.proposals);
+    let selected = state.selected[2];
     let items: Vec<ListItem<'_>> = props
         .iter()
-        .map(|p| {
-            let color = match p.status.as_str() {
-                "needs_human" => Color::Yellow,
-                "open" => Color::Cyan,
-                "ratified" => Color::Green,
-                _ => Color::DarkGray,
+        .enumerate()
+        .map(|(i, p)| {
+            let color = if i == selected {
+                Color::White
+            } else {
+                match p.status.as_str() {
+                    "needs_human" => Color::Yellow,
+                    "open" => Color::Cyan,
+                    "ratified" => Color::Green,
+                    _ => Color::Gray,
+                }
             };
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!("[{}] ", p.status),
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(format!("{} (r{}/{})", p.title, p.round, p.max_rounds)),
+                Span::raw(format!(
+                    "{} (r{}/{})",
+                    truncate_line(&p.title, 44),
+                    p.round,
+                    p.max_rounds
+                )),
             ]))
         })
         .collect();
@@ -794,73 +1044,97 @@ fn render_proposals(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selecte
         list_state.select(Some(selected.min(props.len() - 1)));
     }
     let prop_list = List::new(items)
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!("Proposals ({})", props.len())),
-        );
+        .highlight_style(SEL_STYLE)
+        .block(pane_block(format!("Proposals ({})", props.len())));
     f.render_stateful_widget(prop_list, cols[0], &mut list_state);
 
     let detail_lines = if let Some(p) = props.get(selected).copied() {
         let mut lines = vec![
             Line::from(vec![
-                Span::styled("ID: ", Style::default().fg(Color::Cyan)),
-                Span::raw(format!("{}   Status: {}", p.id, p.status)),
-            ]),
-            Line::from(vec![
-                Span::styled("Title: ", Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    "Title: ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(
                     p.title.clone(),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
             ]),
-            Line::from(format!(
-                "Author: {} | Key: {} | Thread: {} | Round: {}/{}",
-                p.author,
-                p.key.as_deref().unwrap_or("-"),
-                p.thread_id,
-                p.round,
-                p.max_rounds
+            Line::from(vec![
+                Span::styled("ID: ", Style::default().fg(Color::Gray)),
+                Span::raw(format!("{}   ", p.id)),
+                Span::styled("Status: ", Style::default().fg(Color::Gray)),
+                Span::styled(
+                    p.status.clone(),
+                    status_style(&p.status).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(Span::styled(
+                format!(
+                    "Author: {}   Key: {}   Thread: {}   Round: {}/{}",
+                    p.author,
+                    p.key.as_deref().unwrap_or("-"),
+                    p.thread_id,
+                    p.round,
+                    p.max_rounds
+                ),
+                Style::default().fg(Color::Gray),
             )),
-            Line::from(format!(
-                "Scope: {}",
-                if p.scope.is_empty() {
-                    "-".to_string()
-                } else {
-                    p.scope.join(", ")
-                }
+            Line::from(Span::styled(
+                format!(
+                    "Scope: {}",
+                    if p.scope.is_empty() {
+                        "-".to_string()
+                    } else {
+                        p.scope.join(", ")
+                    }
+                ),
+                Style::default().fg(Color::Gray),
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "Proposal Body:",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(p.body.clone()),
-            Line::from(""),
-            Line::from(Span::styled(
-                format!("Votes ({}):", p.votes.len()),
+                "Specification:",
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             )),
         ];
+        for body_line in p.body.lines() {
+            lines.push(Line::from(body_line.to_string()));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("Votes ({}):", p.votes.len()),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
         for v in &p.votes {
-            let note = v
-                .note
-                .as_deref()
-                .map(|n| format!(" — {n}"))
-                .unwrap_or_default();
-            lines.push(Line::from(format!(
-                "  - {} [{}]{}",
-                v.agent_id, v.stance, note
-            )));
+            let stance_color = match v.stance.as_str() {
+                "agree" => Color::Green,
+                "counter" => Color::Yellow,
+                _ => Color::Red,
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  [{}] ", v.stance),
+                    Style::default()
+                        .fg(stance_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    v.agent_id.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(
+                    v.note
+                        .as_deref()
+                        .map(|n| format!(" — {n}"))
+                        .unwrap_or_default(),
+                ),
+            ]));
         }
         if let Some(ref key) = p.key {
             if let Some(fact) = snap.facts.iter().find(|fact| &fact.key == key) {
@@ -882,44 +1156,61 @@ fn render_proposals(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selecte
         }
         lines
     } else {
-        vec![Line::from("No proposals recorded yet.")]
+        vec![Line::from(Span::styled(
+            "No proposals recorded yet.",
+            Style::default().fg(Color::Gray),
+        ))]
     };
 
     let detail = Paragraph::new(detail_lines)
         .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Proposal & Decision Detail"),
-        );
+        .scroll((state.detail_scroll, 0))
+        .block(pane_block("Proposal & Decision Detail [J/K scroll]"));
     f.render_widget(detail, cols[1]);
 }
 
-fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected: usize) {
+fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &WatchState) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
         .split(area);
 
-    let tasks = sorted_tasks(&snap.tasks);
+    let tasks = visible_tasks(snap, state.show_inactive);
+    let hidden_cnt = snap.tasks.len().saturating_sub(tasks.len());
+    let selected = state.selected[3];
     let items: Vec<ListItem<'_>> = tasks
         .iter()
-        .map(|t| {
-            let kind_span = if t.kind == "request" {
-                Span::styled(
-                    "[REQ] ",
-                    Style::default()
-                        .fg(Color::Magenta)
-                        .add_modifier(Modifier::BOLD),
-                )
+        .enumerate()
+        .map(|(i, t)| {
+            let kind_color = if i == selected {
+                Color::White
+            } else if t.kind == "request" {
+                Color::Magenta
             } else {
-                Span::styled("[TASK] ", Style::default().fg(Color::Cyan))
+                Color::Cyan
             };
-            let owner = t.owner.as_deref().unwrap_or("unassigned");
+            let kind_label = if t.kind == "request" {
+                "[REQ] "
+            } else {
+                "[TASK] "
+            };
+            let st_style = if i == selected {
+                Style::default().fg(Color::White)
+            } else {
+                status_style(&t.status)
+            };
+            let owner = t
+                .owner
+                .as_deref()
+                .map(|o| short_agent_name(o, &snap.project_id))
+                .unwrap_or_else(|| "unassigned".to_string());
             ListItem::new(Line::from(vec![
-                kind_span,
-                Span::styled(format!("[{}] ", t.status), status_style(&t.status)),
-                Span::raw(format!("{} ({})", t.title, owner)),
+                Span::styled(
+                    kind_label,
+                    Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("[{}] ", t.status), st_style),
+                Span::raw(format!("{} ({owner})", truncate_line(&t.title, 40))),
             ]))
         })
         .collect();
@@ -928,31 +1219,34 @@ fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected: u
     if !tasks.is_empty() {
         list_state.select(Some(selected.min(tasks.len() - 1)));
     }
-    let task_list = List::new(items)
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
+    let list_title = if hidden_cnt > 0 {
+        format!(
+            "Tasks & Requests ({} open, {} done [h])",
+            tasks.len(),
+            hidden_cnt
         )
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!("Tasks & Cross-Lane Requests ({})", tasks.len())),
-        );
+    } else {
+        format!("Tasks & Requests ({})", tasks.len())
+    };
+    let task_list = List::new(items)
+        .highlight_style(SEL_STYLE)
+        .block(pane_block(list_title));
     f.render_stateful_widget(task_list, cols[0], &mut list_state);
 
     let detail_lines = if let Some(t) = tasks.get(selected).copied() {
         let mut lines = vec![
-            Line::from(format!(
-                "ID: {} | Kind: {} | Status: {}",
-                t.id, t.kind, t.status
-            )),
             Line::from(Span::styled(
                 t.title.clone(),
                 Style::default().add_modifier(Modifier::BOLD),
             )),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("ID: ", Style::default().fg(Color::Cyan)),
+                Span::raw(format!("{}   Kind: {}   Status: ", t.id, t.kind)),
+                Span::styled(t.status.clone(), status_style(&t.status)),
+            ]),
             Line::from(format!(
-                "Owner: {} | Updated by: {}",
+                "Owner: {}   Updated by: {}",
                 t.owner.as_deref().unwrap_or("unassigned"),
                 t.updated_by
             )),
@@ -985,68 +1279,81 @@ fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected: u
         }
         lines
     } else {
-        vec![Line::from("No tasks or cross-lane requests recorded yet.")]
+        vec![Line::from(Span::styled(
+            "No tasks or cross-lane requests recorded yet.",
+            Style::default().fg(Color::Gray),
+        ))]
     };
 
     let detail = Paragraph::new(detail_lines)
         .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::ALL).title("Task Detail"));
+        .scroll((state.detail_scroll, 0))
+        .block(pane_block("Task Detail [J/K scroll]"));
     f.render_widget(detail, cols[1]);
 }
 
-fn render_handoffs_events(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected: usize) {
+fn render_handoffs_events(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &WatchState) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
         .split(area);
     let top_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
         .split(rows[0]);
 
-    let items: Vec<ListItem<'_>> = snap
-        .handoffs
+    let handoffs = sorted_handoffs(&snap.handoffs);
+    let selected = state.selected[4];
+    let items: Vec<ListItem<'_>> = handoffs
         .iter()
-        .map(|h| {
-            let to = h.to.as_deref().unwrap_or("anyone");
+        .enumerate()
+        .map(|(i, h)| {
+            let from = short_agent_name(&h.from, &snap.project_id);
+            let to =
+                h.to.as_deref()
+                    .map(|t| short_agent_name(t, &snap.project_id))
+                    .unwrap_or_else(|| "all".to_string());
+            let st_style = if i == selected {
+                Style::default().fg(Color::White)
+            } else {
+                status_style(&h.status)
+            };
             ListItem::new(Line::from(vec![
-                Span::styled(format!("[{}] ", h.status), status_style(&h.status)),
-                Span::raw(format!("{} -> {}: {}", h.from, to, h.summary)),
+                Span::styled(format!("[{}] ", h.status), st_style),
+                Span::raw(format!("{from}->{to}: {}", truncate_line(&h.summary, 38))),
             ]))
         })
         .collect();
 
     let mut list_state = ListState::default();
-    if !snap.handoffs.is_empty() {
-        list_state.select(Some(selected.min(snap.handoffs.len() - 1)));
+    if !handoffs.is_empty() {
+        list_state.select(Some(selected.min(handoffs.len() - 1)));
     }
     let handoff_list = List::new(items)
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!("Handoffs ({})", snap.handoffs.len())),
-        );
+        .highlight_style(SEL_STYLE)
+        .block(pane_block(format!("Handoffs ({})", handoffs.len())));
     f.render_stateful_widget(handoff_list, top_cols[0], &mut list_state);
 
-    let handoff_detail = if let Some(h) = snap.handoffs.get(selected) {
+    let handoff_detail = if let Some(h) = handoffs.get(selected).copied() {
         let mut lines = vec![
+            Line::from(vec![
+                Span::styled("ID: ", Style::default().fg(Color::Cyan)),
+                Span::raw(format!("{}   Status: ", h.id)),
+                Span::styled(h.status.clone(), status_style(&h.status)),
+            ]),
             Line::from(format!(
-                "ID: {} | Status: {} | From: {} -> {}",
-                h.id,
-                h.status,
+                "From: {}  ->  To: {}",
                 h.from,
                 h.to.as_deref().unwrap_or("anyone")
             )),
-            Line::from(format!(
-                "Task: {} | Branch: {} | Accepted by: {}",
-                h.task_id.as_deref().unwrap_or("-"),
-                h.branch.as_deref().unwrap_or("-"),
-                h.accepted_by.as_deref().unwrap_or("-")
+            Line::from(Span::styled(
+                format!(
+                    "Task: {}   Branch: {}   Accepted by: {}",
+                    h.task_id.as_deref().unwrap_or("-"),
+                    h.branch.as_deref().unwrap_or("-"),
+                    h.accepted_by.as_deref().unwrap_or("-")
+                ),
+                Style::default().fg(Color::Gray),
             )),
             Line::from(""),
             Line::from(h.summary.clone()),
@@ -1060,17 +1367,26 @@ fn render_handoffs_events(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, s
         if !h.remaining.is_empty() {
             lines.push(Line::from(format!("Remaining: {}", h.remaining.join("; "))));
         }
+        if h.status == "pending" {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Press [d] to dismiss/supersede this pending handoff.",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
         lines
     } else {
-        vec![Line::from("No handoffs recorded yet.")]
+        vec![Line::from(Span::styled(
+            "No handoffs recorded yet.",
+            Style::default().fg(Color::Gray),
+        ))]
     };
     let detail_widget = Paragraph::new(handoff_detail)
         .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Handoff Detail"),
-        );
+        .scroll((state.detail_scroll, 0))
+        .block(pane_block("Handoff Detail [J/K scroll]"));
     f.render_widget(detail_widget, top_cols[1]);
 
     // Bottom: Raw events stream
@@ -1081,7 +1397,7 @@ fn render_handoffs_events(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, s
             Row::new(vec![
                 Cell::from(format!("#{}", ev.seq)),
                 Cell::from(short_ts(&ev.ts).to_string()),
-                Cell::from(ev.actor.clone()),
+                Cell::from(short_agent_name(&ev.actor, &snap.project_id)),
                 Cell::from(ev.event_type.clone()),
                 Cell::from(ev.entity_id.clone().unwrap_or_else(|| "-".to_string())),
             ])
@@ -1091,9 +1407,9 @@ fn render_handoffs_events(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, s
         event_rows,
         [
             Constraint::Length(6),
-            Constraint::Length(12),
+            Constraint::Length(9),
             Constraint::Length(18),
-            Constraint::Length(22),
+            Constraint::Length(20),
             Constraint::Min(16),
         ],
     )
@@ -1104,11 +1420,10 @@ fn render_handoffs_events(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, s
                 .add_modifier(Modifier::BOLD),
         ),
     )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!("Event Log ({})", snap.recent_events.len())),
-    );
+    .block(pane_block(format!(
+        "Event Log ({})",
+        snap.recent_events.len()
+    )));
     f.render_widget(event_table, rows[1]);
 }
 
@@ -1122,13 +1437,32 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, state: &WatchState) {
                     .bg(Color::Green)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw("  |  1-5/Tab views  j/k or ↑/↓ select  a ratify (Tab 3)  r refresh  q quit"),
+            Span::styled(
+                "  [1-5/Tab] view  [↑↓/jk] select  [J/K] scroll  [h] history  [o] order  [r] refresh  [q] quit",
+                Style::default().fg(Color::Gray),
+            ),
         ])
     } else {
-        Line::from(Span::styled(
-            " 1-5 / Tab: switch tab   j/k or ↑/↓: select   a: ratify proposal (Tab 3)   r: refresh   q/Esc: quit",
-            Style::default().fg(Color::DarkGray),
-        ))
+        Line::from(vec![
+            Span::styled(" [1-5/Tab]", Style::default().fg(Color::Cyan)),
+            Span::raw(" view "),
+            Span::styled("[↑↓/jk]", Style::default().fg(Color::Cyan)),
+            Span::raw(" select "),
+            Span::styled("[J/K]", Style::default().fg(Color::Cyan)),
+            Span::raw(" scroll "),
+            Span::styled("[h]", Style::default().fg(Color::Cyan)),
+            Span::raw(" history "),
+            Span::styled("[o]", Style::default().fg(Color::Cyan)),
+            Span::raw(" order "),
+            Span::styled("[a]", Style::default().fg(Color::Cyan)),
+            Span::raw(" ratify "),
+            Span::styled("[d]", Style::default().fg(Color::Cyan)),
+            Span::raw(" dismiss "),
+            Span::styled("[r]", Style::default().fg(Color::Cyan)),
+            Span::raw(" refresh "),
+            Span::styled("[q]", Style::default().fg(Color::Cyan)),
+            Span::raw(" quit"),
+        ])
     };
     f.render_widget(Paragraph::new(text), area);
 }
@@ -1172,6 +1506,23 @@ fn sorted_sessions(sessions: &[Session]) -> Vec<&Session> {
     list
 }
 
+fn visible_sessions(snap: &WatchSnapshot, show_inactive: bool) -> Vec<&Session> {
+    let sorted = sorted_sessions(&snap.sessions);
+    if show_inactive {
+        return sorted;
+    }
+    let live: Vec<&Session> = sorted
+        .iter()
+        .copied()
+        .filter(|s| s.status == "active" || s.status == "stale")
+        .collect();
+    if live.is_empty() {
+        sorted
+    } else {
+        live
+    }
+}
+
 fn sorted_proposals(proposals: &[Proposal]) -> Vec<&Proposal> {
     let mut list: Vec<&Proposal> = proposals.iter().collect();
     list.sort_by_key(|p| {
@@ -1204,15 +1555,51 @@ fn sorted_tasks(tasks: &[Task]) -> Vec<&Task> {
     list
 }
 
-fn votes_summary(p: &Proposal) -> String {
+fn visible_tasks(snap: &WatchSnapshot, show_inactive: bool) -> Vec<&Task> {
+    let sorted = sorted_tasks(&snap.tasks);
+    if show_inactive {
+        return sorted;
+    }
+    let open: Vec<&Task> = sorted
+        .iter()
+        .copied()
+        .filter(|t| t.status != "done" && t.status != "cancelled")
+        .collect();
+    if open.is_empty() {
+        sorted
+    } else {
+        open
+    }
+}
+
+fn sorted_facts(facts: &[crate::model::Fact]) -> Vec<&crate::model::Fact> {
+    let mut list: Vec<&crate::model::Fact> = facts.iter().collect();
+    list.sort_by_key(|f| (!f.pinned, std::cmp::Reverse(f.created_at.as_str())));
+    list
+}
+
+fn sorted_handoffs(handoffs: &[Handoff]) -> Vec<&Handoff> {
+    let mut list: Vec<&Handoff> = handoffs.iter().collect();
+    list.sort_by_key(|h| {
+        let rank = match h.status.as_str() {
+            "pending" => 0,
+            "accepted" => 1,
+            _ => 2,
+        };
+        (rank, std::cmp::Reverse(h.created_at.as_str()))
+    });
+    list
+}
+
+fn votes_summary(p: &Proposal, project_id: &str) -> String {
     p.votes
         .iter()
-        .map(|v| format!("{}:{}", v.agent_id, v.stance))
+        .map(|v| format!("{}:{}", short_agent_name(&v.agent_id, project_id), v.stance))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn format_message_line(m: &Message) -> Line<'static> {
+fn format_message_header_line(m: &Message, project_id: &str) -> Line<'static> {
     let kind_color = match m.kind.as_str() {
         "blocker" => Color::Red,
         "request" => Color::Magenta,
@@ -1220,16 +1607,37 @@ fn format_message_line(m: &Message) -> Line<'static> {
         "warning" => Color::LightYellow,
         _ => Color::Green,
     };
+    let from = short_agent_name(&m.from, project_id);
+    let to =
+        m.to.iter()
+            .map(|t| {
+                if let Some(rest) = t.strip_prefix('@') {
+                    format!("@{}", short_agent_name(rest, project_id))
+                } else {
+                    t.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
     Line::from(vec![
         Span::styled(
-            format!("[#{} {}] ", m.seq, m.kind),
+            format!("#{} ", m.seq),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("[{}] ", m.kind),
             Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("{} -> {}: ", m.from, m.to.join(",")),
+            format!("{} ", short_ts(&m.created_at)),
+            Style::default().fg(Color::Gray),
+        ),
+        Span::styled(
+            format!("{from} -> {to}"),
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        Span::raw(m.body.clone()),
     ])
 }
 
@@ -1238,7 +1646,7 @@ fn status_style(status: &str) -> Style {
         "active" | "done" | "ratified" | "accepted" => Style::default().fg(Color::Green),
         "stale" | "needs_human" | "in_progress" | "pending" => Style::default().fg(Color::Yellow),
         "blocked" | "expired" => Style::default().fg(Color::Red),
-        _ => Style::default().fg(Color::DarkGray),
+        _ => Style::default().fg(Color::Gray),
     }
 }
 
@@ -1267,9 +1675,95 @@ fn unclaimed_dirty_files(snap: &WatchSnapshot) -> Vec<String> {
         .collect()
 }
 
+/// Shortens generated `<harness>-<repo_slug>-<4hex>` agent IDs into readable table labels.
+fn short_agent_name(agent_id: &str, project_id: &str) -> String {
+    let known = [
+        ("claude-code-", "claude"),
+        ("antigravity-", "antigravity"),
+        ("codex-", "codex"),
+        ("cursor-", "cursor"),
+        ("other-", "other"),
+    ];
+    let project_stem = project_id
+        .rsplit_once('-')
+        .map(|(p, _)| p)
+        .unwrap_or(project_id);
+
+    for (prefix, short_h) in known {
+        if let Some(rest) = agent_id.strip_prefix(prefix) {
+            if let Some((mid, hash)) = rest.rsplit_once('-') {
+                let is_4hex = hash.len() == 4 && hash.chars().all(|c| c.is_ascii_hexdigit());
+                if is_4hex && (!mid.is_empty() || project_stem.starts_with(mid)) {
+                    return format!("{short_h}·{hash}");
+                }
+            }
+        }
+    }
+    agent_id.to_string()
+}
+
+fn truncate_line(text: &str, max_chars: usize) -> String {
+    let single: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let count = single.chars().count();
+    if count <= max_chars || max_chars < 2 {
+        single
+    } else {
+        let mut out: String = single.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn short_ts(ts: &str) -> &str {
     ts.split('T')
         .nth(1)
         .and_then(|rest| rest.get(..8))
         .unwrap_or(ts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_short_agent_name() {
+        assert_eq!(
+            short_agent_name(
+                "claude-code-corsairs-gambi-e381",
+                "corsairs-gambit-604e3f0c"
+            ),
+            "claude·e381"
+        );
+        assert_eq!(
+            short_agent_name(
+                "antigravity-corsairs-gambi-bf28",
+                "corsairs-gambit-604e3f0c"
+            ),
+            "antigravity·bf28"
+        );
+        assert_eq!(
+            short_agent_name("claude-code-agent-sync-90b0", "parley-38d968cb"),
+            "claude·90b0"
+        );
+        assert_eq!(
+            short_agent_name("codex-bridge-layout", "corsairs-gambit-604e3f0c"),
+            "codex-bridge-layout"
+        );
+        assert_eq!(
+            short_agent_name("antigravity-parley", "parley-38d968cb"),
+            "antigravity-parley"
+        );
+    }
+
+    #[test]
+    fn test_truncate_line() {
+        assert_eq!(truncate_line("line1\n  line2  \n", 20), "line1 line2");
+        assert_eq!(truncate_line("abcdefghij", 6), "abcde…");
+        assert_eq!(truncate_line("abc", 10), "abc");
+    }
 }
