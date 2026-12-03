@@ -24,6 +24,9 @@ pub enum AppError {
 
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
+
+    #[error("command exited with code {0}")]
+    ChildExit(i32),
 }
 
 impl AppError {
@@ -33,6 +36,7 @@ impl AppError {
             AppError::InvalidInput(_) => 2,
             AppError::StrictConflict { .. } => 3,
             AppError::SecretRejected { .. } => 4,
+            AppError::ChildExit(code) => *code,
             AppError::Internal(_) | AppError::Io(_) | AppError::Db(_) => 1,
         }
     }

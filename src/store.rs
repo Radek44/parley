@@ -14,6 +14,7 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 fn short_sha256(input: &str, len: usize) -> String {
@@ -180,6 +181,8 @@ pub struct ClaimAcquireResult {
     pub stolen_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protected_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lane_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +264,10 @@ pub struct WaitResult {
     pub latest_seq: i64,
     pub messages: Vec<Message>,
     pub proposals: Vec<Proposal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_claims: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<Handoff>,
 }
 
 #[derive(Debug, Clone)]
@@ -369,6 +376,7 @@ impl Store {
               worktree         TEXT NOT NULL,
               branch           TEXT,
               task_id          TEXT,
+              parent_agent_id  TEXT,
               status           TEXT NOT NULL,
               summary          TEXT,
               joined_at        TEXT NOT NULL,
@@ -491,6 +499,7 @@ impl Store {
         self.ensure_column("tasks", "doc_refs_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("facts", "doc_refs_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("facts", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("sessions", "parent_agent_id", "TEXT")?;
         self.ensure_column("messages", "thread_id", "TEXT")?;
         self.ensure_column("messages", "reply_to", "TEXT")?;
         self.conn.execute_batch(
@@ -600,6 +609,7 @@ impl Store {
         branch: Option<&str>,
         task_id: Option<&str>,
         summary: Option<&str>,
+        parent_agent_id: Option<&str>,
         ttl_seconds: Option<i64>,
         renew_claims: bool,
     ) -> Result<Session, AppError> {
@@ -616,11 +626,12 @@ impl Store {
             model: Option<String>,
             task_id: Option<String>,
             summary: Option<String>,
+            parent_agent_id: Option<String>,
         }
         let existing: Option<ExistingSessionRow> = self
             .conn
             .query_row(
-                "SELECT status, joined_at, model, task_id, summary FROM sessions WHERE agent_id = ?1",
+                "SELECT status, joined_at, model, task_id, summary, parent_agent_id FROM sessions WHERE agent_id = ?1",
                 params![agent_id],
                 |row| {
                     Ok(ExistingSessionRow {
@@ -629,45 +640,62 @@ impl Store {
                         model: row.get(2)?,
                         task_id: row.get(3)?,
                         summary: row.get(4)?,
+                        parent_agent_id: row.get(5)?,
                     })
                 },
             )
             .optional()?;
 
-        let (joined_at, is_new_join, final_model, final_task, final_summary) = match existing {
-            Some(prev) => {
-                let rejoined = prev.status == "left" || prev.status == "expired";
-                (
-                    if rejoined {
-                        now_str.clone()
-                    } else {
-                        prev.joined_at
-                    },
-                    rejoined,
-                    model.map(str::to_string).or(prev.model),
-                    task_id.map(str::to_string).or(prev.task_id),
-                    summary.map(str::to_string).or(prev.summary),
-                )
-            }
-            None => (
-                now_str.clone(),
-                true,
-                model.map(str::to_string),
-                task_id.map(str::to_string),
-                summary.map(str::to_string),
-            ),
-        };
+        let (joined_at, is_new_join, final_model, final_task, final_summary, final_parent) =
+            match existing {
+                Some(prev) => {
+                    let rejoined = prev.status == "left" || prev.status == "expired";
+                    (
+                        if rejoined {
+                            now_str.clone()
+                        } else {
+                            prev.joined_at
+                        },
+                        rejoined,
+                        model.map(str::to_string).or(prev.model),
+                        if rejoined {
+                            task_id.map(str::to_string)
+                        } else {
+                            task_id.map(str::to_string).or(prev.task_id)
+                        },
+                        if rejoined {
+                            summary.map(str::to_string)
+                        } else {
+                            summary.map(str::to_string).or(prev.summary)
+                        },
+                        if rejoined {
+                            parent_agent_id.map(str::to_string)
+                        } else {
+                            parent_agent_id.map(str::to_string).or(prev.parent_agent_id)
+                        },
+                    )
+                }
+                None => (
+                    now_str.clone(),
+                    true,
+                    model.map(str::to_string),
+                    task_id.map(str::to_string),
+                    summary.map(str::to_string),
+                    parent_agent_id.map(str::to_string),
+                ),
+            };
 
         self.conn.execute(
             r#"
-            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9, ?10)
+            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, parent_agent_id, status, summary, joined_at, last_seen_at, lease_expires_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?11)
             ON CONFLICT(agent_id) DO UPDATE SET
               harness = excluded.harness,
               model = excluded.model,
               worktree = excluded.worktree,
               branch = excluded.branch,
               task_id = excluded.task_id,
+              parent_agent_id = excluded.parent_agent_id,
               status = 'active',
               summary = excluded.summary,
               joined_at = excluded.joined_at,
@@ -681,6 +709,7 @@ impl Store {
                 worktree,
                 branch,
                 final_task,
+                final_parent,
                 final_summary,
                 joined_at,
                 now_str,
@@ -706,7 +735,12 @@ impl Store {
             agent_id,
             ev_type,
             Some(agent_id),
-            &serde_json::json!({ "harness": harness, "branch": branch, "task_id": final_task }),
+            &serde_json::json!({
+                "harness": harness,
+                "branch": branch,
+                "task_id": final_task,
+                "parent_agent_id": final_parent
+            }),
         )?;
 
         Ok(Session {
@@ -716,6 +750,7 @@ impl Store {
             worktree: worktree.to_string(),
             branch: branch.map(str::to_string),
             task_id: final_task,
+            parent_agent_id: final_parent,
             status: "active".to_string(),
             summary: final_summary,
             joined_at,
@@ -748,9 +783,9 @@ impl Store {
         self.sweep_leases(now)?;
 
         let sql = if include_inactive {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at FROM sessions ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id FROM sessions ORDER BY last_seen_at DESC"
         } else {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at FROM sessions WHERE status IN ('active', 'stale') ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id FROM sessions WHERE status IN ('active', 'stale') ORDER BY last_seen_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
@@ -767,6 +802,7 @@ impl Store {
                     joined_at: row.get(8)?,
                     last_seen_at: row.get(9)?,
                     lease_expires_at: row.get(10)?,
+                    parent_agent_id: row.get(11)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -941,6 +977,7 @@ impl Store {
         self.sweep_leases(now)?;
 
         let conflicts = self.find_conflicts_for_globs(&req.agent_id, &norm_globs, &mode)?;
+        let lane_warnings = self.compute_lane_warnings(&req.agent_id, &norm_globs, repo_root)?;
         let strict = req.strict || self.config.claims.is_strict();
         let has_blocking = conflicts
             .iter()
@@ -961,6 +998,7 @@ impl Store {
                 conflicts,
                 stolen_ids: Vec::new(),
                 protected_warnings,
+                lane_warnings,
             });
         }
 
@@ -1076,7 +1114,66 @@ impl Store {
             conflicts: remaining_conflicts,
             stolen_ids,
             protected_warnings,
+            lane_warnings,
         })
+    }
+
+    fn compute_lane_warnings(
+        &self,
+        agent_id: &str,
+        norm_globs: &[String],
+        repo_root: Option<&Path>,
+    ) -> Result<Vec<String>, AppError> {
+        let mut implied_lanes = BTreeSet::new();
+        for g in norm_globs {
+            if g.starts_with("lane:") {
+                implied_lanes.insert(g.clone());
+            } else if !is_virtual_target(g) {
+                for (slug, lane_globs) in &self.config.lanes {
+                    if lane_globs.iter().any(|lg| {
+                        normalize_repo_path(lg, repo_root)
+                            .map(|ng| globs_overlap(g, &ng))
+                            .unwrap_or(false)
+                    }) {
+                        implied_lanes.insert(format!("lane:{slug}"));
+                    }
+                }
+            }
+        }
+
+        let sessions = self.list_sessions(true)?;
+        let session_status = |owner: &str| -> &str {
+            sessions
+                .iter()
+                .find(|s| s.agent_id == owner)
+                .map(|s| s.status.as_str())
+                .unwrap_or("unknown")
+        };
+
+        let mut warnings = Vec::new();
+        for task in self.list_tasks(false)? {
+            let Some(ref owner) = task.owner else {
+                continue;
+            };
+            if owner == agent_id || task.scope.is_empty() {
+                continue;
+            }
+            let overlaps = task.scope.iter().any(|ts| {
+                implied_lanes.contains(ts) || norm_globs.iter().any(|cg| globs_overlap(ts, cg))
+            });
+            if overlaps {
+                let st = session_status(owner);
+                warnings.push(format!(
+                    "scope overlaps open task `{}` [{}] owned by `{}` ({}) [{}]",
+                    task.id,
+                    task.status,
+                    owner,
+                    st,
+                    task.scope.join(", ")
+                ));
+            }
+        }
+        Ok(warnings)
     }
 
     pub fn release_claims(
@@ -1709,10 +1806,8 @@ impl Store {
         } else if req.ratify && stance == "agree" && !req.escalate {
             p.status = "ratified".to_string();
             if let Some(ref key) = p.key {
-                let statement = match note {
-                    Some(ref n) if !n.trim().is_empty() => format!("{}: {}", p.title, n.trim()),
-                    _ => format!("{}: {}", p.title, p.body),
-                };
+                // Preserve the ratified proposal specification rather than overwriting it with a voter note.
+                let statement = format!("{}: {}", p.title, p.body);
                 let fact = self.record_fact(
                     FactRecordRequest {
                         id: None,
@@ -1784,25 +1879,35 @@ impl Store {
             &serde_json::json!({ "stance": stance, "round": p.round, "status": p.status }),
         )?;
 
-        let active_peers: Vec<String> = self
+        let active_leads: Vec<String> = self
             .list_sessions(false)?
             .into_iter()
-            .filter(|s| s.status == "active")
+            .filter(|s| s.status == "active" && s.parent_agent_id.is_none())
             .map(|s| s.agent_id)
             .collect();
-        let all_active_agreed = active_peers.iter().all(|id| {
+        let known_workers: BTreeSet<String> = self
+            .list_sessions(true)?
+            .into_iter()
+            .filter(|s| s.parent_agent_id.is_some())
+            .map(|s| s.agent_id)
+            .collect();
+        let all_active_agreed = active_leads.iter().all(|id| {
             p.votes
                 .iter()
                 .any(|v| v.agent_id == *id && v.stance == "agree")
         });
-        let agree_count = p.votes.iter().filter(|v| v.stance == "agree").count();
+        let agree_count = p
+            .votes
+            .iter()
+            .filter(|v| v.stance == "agree" && !known_workers.contains(&v.agent_id))
+            .count();
         let quorum_reached = p.status == "open"
             && !has_disagreement
             && all_active_agreed
-            && (if active_peers.is_empty() {
+            && (if active_leads.is_empty() {
                 agree_count >= 2
             } else {
-                agree_count >= active_peers.len() && (active_peers.len() >= 2 || agree_count >= 2)
+                agree_count >= active_leads.len() && (active_leads.len() >= 2 || agree_count >= 2)
             });
         let hint = if quorum_reached {
             Some(format!(
@@ -1886,15 +1991,24 @@ impl Store {
         Ok(rows)
     }
 
-    /// Blocks up to `timeout_secs` polling for new messages (in `thread_id` or addressed to `@agent_id`)
-    /// or proposal state changes past `since_seq`.
+    /// Blocks up to `timeout_secs` polling for new messages (in `thread_id` or addressed to `@agent_id`),
+    /// proposal changes, matching claim releases (`watch_globs`), or incoming handoffs (`on_handoff`) past `since_seq`.
+    #[allow(clippy::too_many_arguments)]
     pub fn wait_for_activity(
         &self,
         agent_id: &str,
         thread_id: Option<&str>,
         since_seq: i64,
         timeout_secs: u64,
+        watch_globs: &[String],
+        on_handoff: bool,
+        repo_root: Option<&Path>,
     ) -> Result<WaitResult, AppError> {
+        let mut norm_watch = Vec::with_capacity(watch_globs.len());
+        for g in watch_globs {
+            norm_watch.push(normalize_claim_target(g, repo_root)?);
+        }
+
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
         loop {
@@ -1930,7 +2044,22 @@ impl Store {
             let latest_seq = self.latest_seq()?;
             let proposal_changed =
                 latest_seq > since_seq && self.has_proposal_event_since(since_seq)?;
-            if !messages.is_empty() || proposal_changed {
+            let released_claims = if !norm_watch.is_empty() && latest_seq > since_seq {
+                self.matching_claim_releases_since(since_seq, &norm_watch)?
+            } else {
+                Vec::new()
+            };
+            let handoffs = if on_handoff && latest_seq > since_seq {
+                self.matching_handoffs_since(since_seq, agent_id)?
+            } else {
+                Vec::new()
+            };
+
+            if !messages.is_empty()
+                || proposal_changed
+                || !released_claims.is_empty()
+                || !handoffs.is_empty()
+            {
                 return Ok(WaitResult {
                     woke_up: true,
                     timed_out: false,
@@ -1938,6 +2067,8 @@ impl Store {
                     latest_seq,
                     messages,
                     proposals,
+                    released_claims,
+                    handoffs,
                 });
             }
 
@@ -1949,11 +2080,65 @@ impl Store {
                     latest_seq,
                     messages: Vec::new(),
                     proposals,
+                    released_claims: Vec::new(),
+                    handoffs: Vec::new(),
                 });
             }
 
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
+    }
+
+    fn matching_claim_releases_since(
+        &self,
+        since_seq: i64,
+        watch_globs: &[String],
+    ) -> Result<Vec<String>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload FROM events WHERE seq > ?1 AND type IN ('claim.released', 'claim.expired', 'claim.stolen') ORDER BY seq ASC",
+        )?;
+        let payloads: Vec<String> = stmt
+            .query_map(params![since_seq], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = BTreeSet::new();
+        for p in payloads {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&p) {
+                if let Some(arr) = val.get("globs").and_then(|v| v.as_array()) {
+                    for g in arr.iter().filter_map(|x| x.as_str()) {
+                        if watch_globs.iter().any(|w| globs_overlap(g, w)) {
+                            out.insert(g.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    fn matching_handoffs_since(
+        &self,
+        since_seq: i64,
+        agent_id: &str,
+    ) -> Result<Vec<Handoff>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT entity_id FROM events WHERE seq > ?1 AND type = 'handoff.created' AND actor != ?2 ORDER BY seq ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![since_seq, agent_id], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for hid in ids {
+            if let Some(h) = self.get_handoff(&hid)? {
+                let directed = h
+                    .to
+                    .as_deref()
+                    .is_none_or(|t| t == "#all" || t == agent_id || t == format!("@{agent_id}"));
+                if directed && h.status == "pending" {
+                    out.push(h);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn has_proposal_event_since(&self, since_seq: i64) -> Result<bool, AppError> {
@@ -2005,8 +2190,13 @@ impl Store {
             )?);
         }
 
+        let is_fresh = req.id.is_none();
         let id = req.id.unwrap_or_else(new_ulid);
         let created_at = req.created_at.unwrap_or_else(|| fmt_ts(now_utc()));
+
+        if is_fresh {
+            self.supersede_pending_handoffs(&req.from, req.task_id.as_deref())?;
+        }
 
         let handoff = Handoff {
             id: id.clone(),
@@ -2079,6 +2269,65 @@ impl Store {
             &serde_json::json!({ "accepted_by": agent_id }),
         )?;
         Ok(h)
+    }
+
+    pub fn dismiss_handoff(&self, handoff_id: &str, agent_id: &str) -> Result<Handoff, AppError> {
+        let mut h = self
+            .get_handoff(handoff_id)?
+            .ok_or_else(|| AppError::InvalidInput(format!("handoff `{handoff_id}` not found")))?;
+        h.status = "superseded".to_string();
+        let payload_json =
+            serde_json::to_string(&h).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        self.conn.execute(
+            "UPDATE handoffs SET status = 'superseded', payload_json = ?2 WHERE id = ?1",
+            params![handoff_id, payload_json],
+        )?;
+        self.append_event(
+            agent_id,
+            "handoff.dismissed",
+            Some(handoff_id),
+            &serde_json::json!({ "dismissed_by": agent_id }),
+        )?;
+        Ok(h)
+    }
+
+    fn supersede_pending_handoffs(
+        &self,
+        sender: &str,
+        task_id: Option<&str>,
+    ) -> Result<(), AppError> {
+        let ids: Vec<String> = match task_id {
+            Some(tid) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id FROM handoffs WHERE sender = ?1 AND status = 'pending' AND task_id = ?2",
+                )?;
+                let rows = stmt
+                    .query_map(params![sender, tid], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id FROM handoffs WHERE sender = ?1 AND status = 'pending' AND task_id IS NULL",
+                )?;
+                let rows = stmt
+                    .query_map(params![sender], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            }
+        };
+        for hid in ids {
+            if let Some(mut h) = self.get_handoff(&hid)? {
+                h.status = "superseded".to_string();
+                let payload_json = serde_json::to_string(&h)
+                    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+                self.conn.execute(
+                    "UPDATE handoffs SET status = 'superseded', payload_json = ?2 WHERE id = ?1",
+                    params![hid, payload_json],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn get_handoff(&self, id: &str) -> Result<Option<Handoff>, AppError> {
@@ -2167,6 +2416,85 @@ impl Store {
             .conn
             .query_row("SELECT MAX(seq) FROM events", [], |row| row.get(0))?;
         Ok(seq.unwrap_or(0))
+    }
+
+    pub fn list_cursors(&self) -> Result<BTreeMap<String, i64>, AppError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT agent_id, last_seq FROM cursors ORDER BY agent_id")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Computes a lightweight notification string when unread `@me` messages, unvoted proposals,
+    /// or incoming cross-lane requests have arrived since `agent_id`'s brief cursor.
+    pub fn compute_inbox_hint(&self, agent_id: &str) -> Result<Option<String>, AppError> {
+        let cursor = self.get_cursor(agent_id)?;
+        let latest = self.latest_seq()?;
+        let direct_msgs = if latest > cursor {
+            self.list_messages_since(cursor)?
+                .into_iter()
+                .filter(|m| {
+                    m.from != agent_id
+                        && m.to
+                            .iter()
+                            .any(|t| t == &format!("@{agent_id}") || t == agent_id)
+                })
+                .count()
+        } else {
+            0
+        };
+
+        let unvoted_props = self
+            .list_proposals(true)?
+            .into_iter()
+            .filter(|p| !p.votes.iter().any(|v| v.agent_id == agent_id))
+            .count();
+
+        let my_globs: Vec<String> = self
+            .list_claims(false)?
+            .into_iter()
+            .filter(|c| c.agent_id == agent_id)
+            .flat_map(|c| c.globs)
+            .collect();
+        let incoming_reqs = self
+            .list_tasks(false)?
+            .into_iter()
+            .filter(|t| {
+                t.kind == "request"
+                    && (t.owner.as_deref() == Some(agent_id)
+                        || (t.owner.is_none()
+                            && t.updated_by != agent_id
+                            && t.scope
+                                .iter()
+                                .any(|s| my_globs.iter().any(|g| globs_overlap(s, g)))))
+            })
+            .count();
+
+        let mut parts = Vec::new();
+        if direct_msgs > 0 {
+            parts.push(format!("{direct_msgs} unread @you message(s)"));
+        }
+        if unvoted_props > 0 {
+            parts.push(format!(
+                "{unvoted_props} open proposal(s) awaiting your vote"
+            ));
+        }
+        if incoming_reqs > 0 {
+            parts.push(format!("{incoming_reqs} incoming request(s)"));
+        }
+        if parts.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(format!(
+                "{} (cursor {cursor}/{latest}) — call parley_brief(mode='delta')",
+                parts.join(", ")
+            )))
+        }
     }
 
     pub fn list_recent_events(&self, limit: usize) -> Result<Vec<Event>, AppError> {

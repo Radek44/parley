@@ -1,5 +1,6 @@
 use crate::error::AppError;
 use crate::model::{Message, Proposal, Session, Task};
+use crate::util::path_matches_any_glob;
 use crate::WatchSnapshot;
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -118,6 +119,13 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
         open_reqs,
         snap.store_dir
     ));
+    let unclaimed = unclaimed_dirty_files(snap);
+    if !unclaimed.is_empty() {
+        out.push_str(&format!(
+            "- Unclaimed dirty worktree files: `{}`\n",
+            unclaimed.join("`, `")
+        ));
+    }
 
     out.push_str("\n### Peers & Claims\n");
     if snap.sessions.is_empty() {
@@ -137,12 +145,20 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
             } else {
                 claims.join("; ")
             };
+            let lag = peer_lag_text(snap, &s.agent_id);
+            let parent_note = s
+                .parent_agent_id
+                .as_deref()
+                .map(|p| format!(", parent: `{p}`"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- **{}** ({}, status: `{}`, branch: `{}`): {}\n",
+                "- **{}** ({}, status: `{}`, lag: `{}`, branch: `{}`{}): {}\n",
                 s.agent_id,
                 s.harness,
                 s.status,
+                lag,
                 s.branch.as_deref().unwrap_or("-"),
+                parent_note,
                 claim_str
             ));
         }
@@ -516,10 +532,16 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected
             } else {
                 status_style(&s.status)
             };
+            let agent_label = match s.parent_agent_id.as_deref() {
+                Some(p) => format!("{} ↳{}", s.agent_id, p),
+                None => s.agent_id.clone(),
+            };
+            let lag = peer_lag_text(snap, &s.agent_id);
             Row::new(vec![
-                Cell::from(s.agent_id.clone()),
+                Cell::from(agent_label),
                 Cell::from(s.harness.clone()),
                 Cell::from(s.status.clone()),
+                Cell::from(lag),
                 Cell::from(s.branch.clone().unwrap_or_else(|| "-".to_string())),
                 Cell::from(claim_text),
             ])
@@ -529,15 +551,24 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected
     let peers_table = Table::new(
         peer_rows,
         [
-            Constraint::Length(18),
-            Constraint::Length(12),
+            Constraint::Length(20),
+            Constraint::Length(11),
             Constraint::Length(8),
-            Constraint::Length(14),
+            Constraint::Length(6),
+            Constraint::Length(11),
             Constraint::Min(12),
         ],
     )
     .header(
-        Row::new(["Agent", "Harness", "Status", "Branch", "Active Claims"]).style(
+        Row::new([
+            "Agent",
+            "Harness",
+            "Status",
+            "Lag",
+            "Branch",
+            "Active Claims",
+        ])
+        .style(
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -595,6 +626,16 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, selected
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!("{}: {}", h.from, h.summary)),
+        ]));
+    }
+    let unclaimed = unclaimed_dirty_files(snap);
+    if !unclaimed.is_empty() {
+        urgent_lines.push(Line::from(vec![
+            Span::styled(
+                "[UNCLAIMED] ",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(unclaimed.join(", ")),
         ]));
     }
     if urgent_lines.is_empty() {
@@ -1199,6 +1240,31 @@ fn status_style(status: &str) -> Style {
         "blocked" | "expired" => Style::default().fg(Color::Red),
         _ => Style::default().fg(Color::DarkGray),
     }
+}
+
+fn peer_lag_text(snap: &WatchSnapshot, agent_id: &str) -> String {
+    match snap.cursors.get(agent_id).copied() {
+        Some(cur) if cur >= snap.latest_seq => "ok".to_string(),
+        Some(cur) => format!("-{}", snap.latest_seq - cur),
+        None => "-".to_string(),
+    }
+}
+
+fn unclaimed_dirty_files(snap: &WatchSnapshot) -> Vec<String> {
+    if snap.dirty_files.is_empty() {
+        return Vec::new();
+    }
+    let active_globs: Vec<String> = snap
+        .claims
+        .iter()
+        .filter(|c| c.status == "active" || c.status == "stale")
+        .flat_map(|c| c.globs.iter().cloned())
+        .collect();
+    snap.dirty_files
+        .iter()
+        .filter(|p| !p.starts_with(".parley/") && !path_matches_any_glob(p, &active_globs))
+        .cloned()
+        .collect()
 }
 
 fn short_ts(ts: &str) -> &str {

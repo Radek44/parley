@@ -22,6 +22,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Err(AppError::ChildExit(code)) => ExitCode::from((code & 0xff) as u8),
         Err(err) => {
             let code = err.exit_code() as u8;
             if format == OutputFormat::Json {

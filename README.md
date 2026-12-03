@@ -85,8 +85,10 @@ parley doctor
 # Agent session lifecycle
 parley brief --harness codex
 parley claim src/auth/** resource:full-gate --intent "Implement refresh token rotation"
+parley with-lock resource:test-suite -- cargo test
 parley fact auth.ttl "Access tokens expire in 15m" --scope src/auth/** --pinned --durable
 parley propose create --key auth.alg --title "Use EdDSA" --body "Switch JWT signing to Ed25519"
+parley wait --watch-glob src/auth/** --on-handoff --timeout 30
 parley handoff create --summary "Rotation complete" --verified-cmd "cargo test" --durable
 parley leave
 

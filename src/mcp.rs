@@ -249,11 +249,12 @@ fn call_tool(
         let target_cwd = resolve_target_cwd(session_cwd, workspace_override.as_deref())?;
         let engine = Engine::open(&target_cwd, store_override)?;
 
-        match name {
+        let mut val = match name {
             "parley_brief" => {
                 let model = opt_str(&args, "model");
                 let task_id = opt_str(&args, "task_id");
                 let summary = opt_str(&args, "summary");
+                let parent_agent_id = opt_str(&args, "parent_agent_id");
                 let scope = str_array(&args, "scope");
                 let mode = opt_str(&args, "mode").unwrap_or_else(|| "full".to_string());
                 let since_seq = args.get("since_seq").and_then(|v| v.as_i64());
@@ -268,6 +269,7 @@ fn call_tool(
                     model,
                     task_id,
                     summary,
+                    parent_agent_id,
                     scope,
                     mode,
                     since_seq,
@@ -493,6 +495,11 @@ fn call_tool(
             "parley_wait" => {
                 let thread_id = opt_str(&args, "thread_id");
                 let since_seq = args.get("since_seq").and_then(|v| v.as_i64());
+                let watch_globs = str_array(&args, "watch_globs");
+                let on_handoff = args
+                    .get("on_handoff")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let timeout = args
                     .get("timeout_seconds")
                     .and_then(|v| v.as_u64())
@@ -504,6 +511,8 @@ fn call_tool(
                     thread_id.as_deref(),
                     since_seq,
                     timeout,
+                    &watch_globs,
+                    on_handoff,
                 )?;
                 serde_json::to_value(&res).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
             }
@@ -545,8 +554,19 @@ fn call_tool(
                             engine.accept_handoff(agent_override, harness_override, &handoff_id)?;
                         Ok(json!({ "handoff": h }))
                     }
+                    "dismiss" => {
+                        let handoff_id = opt_str(&args, "handoff_id").ok_or_else(|| {
+                            AppError::InvalidInput("`handoff_id` is required".into())
+                        })?;
+                        let h = engine.dismiss_handoff(
+                            agent_override,
+                            harness_override,
+                            &handoff_id,
+                        )?;
+                        Ok(json!({ "handoff": h }))
+                    }
                     other => Err(AppError::InvalidInput(format!(
-                        "invalid parley_handoff action `{other}`; expected create|accept"
+                        "invalid parley_handoff action `{other}`; expected create|accept|dismiss"
                     ))),
                 }
             }
@@ -561,7 +581,24 @@ fn call_tool(
                 }))
             }
             other => Err(AppError::InvalidInput(format!("unknown tool `{other}`"))),
+        }?;
+
+        if matches!(
+            name,
+            "parley_claim"
+                | "parley_task"
+                | "parley_fact"
+                | "parley_message"
+                | "parley_propose"
+                | "parley_handoff"
+        ) {
+            if let Some(obj) = val.as_object_mut() {
+                if let Ok(Some(hint)) = engine.inbox_hint(agent_override, harness_override) {
+                    obj.insert("inbox_hint".to_string(), json!(hint));
+                }
+            }
         }
+        Ok(val)
     })();
 
     match res {
@@ -629,6 +666,7 @@ fn read_resource(
                 .brief(
                     default_agent,
                     default_harness,
+                    None,
                     None,
                     None,
                     None,
@@ -784,6 +822,7 @@ fn tool_definitions() -> Value {
                     "model": { "type": "string" },
                     "task_id": { "type": "string" },
                     "summary": { "type": "string" },
+                    "parent_agent_id": { "type": "string" },
                     "scope": { "type": "array", "items": { "type": "string" } },
                     "mode": { "type": "string", "enum": ["full", "delta"] },
                     "since_seq": { "type": "integer" },
@@ -914,7 +953,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "parley_wait",
-            "description": "Block up to timeout_seconds waiting for a peer reply in a thread or new incoming message/proposal update.",
+            "description": "Block up to timeout_seconds waiting for a peer reply, proposal update, matching claim release (`watch_globs`), or incoming handoff (`on_handoff`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -923,19 +962,21 @@ fn tool_definitions() -> Value {
                     "harness": { "type": "string" },
                     "thread_id": { "type": "string" },
                     "since_seq": { "type": "integer" },
-                    "timeout_seconds": { "type": "integer" }
+                    "timeout_seconds": { "type": "integer" },
+                    "watch_globs": { "type": "array", "items": { "type": "string" } },
+                    "on_handoff": { "type": "boolean" }
                 }
             }
         },
         {
             "name": "parley_handoff",
-            "description": "Create a structured handoff baton for another agent/session or accept an existing pending handoff.",
+            "description": "Create a structured handoff baton, accept an existing pending handoff, or dismiss an obsolete one.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "workspace": ws_prop,
-                    "action": { "type": "string", "enum": ["create", "accept"] },
+                    "action": { "type": "string", "enum": ["create", "accept", "dismiss"] },
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
                     "handoff_id": { "type": "string" },

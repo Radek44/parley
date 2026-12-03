@@ -15,13 +15,14 @@ description: Coordinate work across independent agents (Claude Code, Codex, Anti
 
 When working inside any multi-agent repository or git worktree:
 
-1. **Session Start / Post-Compaction**: Call `parley_brief` (passing `workspace: "<repo_or_worktree_path>"` when using a global MCP server, or run `parley brief --format md`) before scanning files or making edits.
-2. **Before Editing or Exclusive Gates**: Acquire a claim via `parley_claim` (supports paths/globs, `lane:<slug>`, and `resource:<slug>`). Respect active exclusive conflicts unless coordinating with the owner.
-   - **Shared Worktree Commits**: When sharing one working tree with peers, acquire `parley_claim` on `resource:git-commit` before staging/committing and stage only your lane's files (`git add <your-lane-files>` instead of `git add -A`), then release the claim immediately after committing.
+1. **Session Start / Post-Compaction**: Call `parley_brief` (passing `workspace: "<repo_or_worktree_path>"` when using a global MCP server, or run `parley brief --format md`) before scanning files or making edits. Pass `model` when known, and `parent_agent_id` for delegated sub-agents.
+2. **Before Editing or Exclusive Gates**: Acquire a claim via `parley_claim` (supports paths/globs, `lane:<slug>`, and `resource:<slug>`). Respect active exclusive conflicts and `lane_warnings`.
+   - **Scoped Command Locks**: Prefer `parley with-lock resource:<gate> -- <cmd...>` for serialized test/commit gates so locks always release on exit.
+   - **Shared Worktree Commits**: When sharing one working tree with peers, acquire `parley_claim` on `resource:git-commit` (or use `parley with-lock`) before staging/committing, stage only your lane's files (`git add <your-lane-files>`), and include any durable `.parley/` files you promoted.
 3. **Share Truths, Requests & Consensus**:
    - Record critical live safety rules with `parley_fact` (`pinned: true`).
    - File cross-lane change requests with `parley_task` (`kind: "request"`, `scope`, `repro_cmd`).
-   - Use `parley_message` (`thread_id`) + `parley_wait`, or `parley_propose` (auto-escalates to `needs_human` at `max_rounds`) when peers disagree.
+   - Use `parley_message` (`thread_id`) + `parley_wait` (also supports `watch_globs` and `on_handoff: true`), or `parley_propose` when peers disagree. Check any `inbox_hint` on tool responses via `parley_brief(mode: "delta")`.
 4. **Wrap-Up / Handoff**: Emit a structured handoff (`parley_handoff`) and close cleanly with `parley_leave`.
 "#;
 

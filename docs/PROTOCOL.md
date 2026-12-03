@@ -186,8 +186,9 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | `parley fact <key> <statement>` | Record/supersede fact (`--scope`, `--pinned`, `--doc-ref`, `--evidence-cmd`, `--commit`, `--passed`, `--durable`). |
 | `parley msg <body...>` | Send targeted/threaded message (`--to`, `--kind`, `--ref`, `--thread`, `--reply-to`). |
 | `parley propose <create\|vote\|list>` | Open proposal (`--key`, `--title`, `--body`, `--max-rounds`, `--durable`) or vote (`--stance agree\|counter\|object`, `--note`, `--escalate`, `--ratify`). |
-| `parley wait` | Block up to `--timeout` seconds for replies in `--thread` or incoming messages past `--since-seq`. |
-| `parley handoff <create\|accept\|list>` | Structured baton handoffs (`--to`, `--task`, `--summary`, `--changed-file`, `--verified-cmd`, `--remaining`, `--risk`, `--durable`). |
+| `parley wait` | Block up to `--timeout` seconds for thread/direct messages, proposal updates, `--watch-glob` claim releases, or `--on-handoff` arrivals. |
+| `parley handoff <create\|accept\|dismiss\|list>` | Structured baton handoffs (creating supersedes prior pending handoffs for the same sender/task; `--to`, `--task`, `--summary`, `--changed-file`, `--verified-cmd`, `--remaining`, `--risk`, `--durable`). |
+| `parley with-lock <target>... -- <cmd...>` | Acquire an exclusive strict lock over target(s), run the command, and always release the lock on exit. |
 | `parley promote <id>` | Export a live fact, task, handoff, or proposal to `.parley/`. |
 | `parley leave` | Leave session cleanly and release active claims. |
 | `parley status` | Full diagnostic view for humans. |
