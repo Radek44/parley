@@ -38,6 +38,8 @@ pub struct Session {
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
     /// `"active"` | `"stale"` | `"expired"` | `"left"`
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -261,6 +263,8 @@ pub struct PeerSummary {
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
     pub status: String,
     pub claims: Vec<ClaimSummary>,
 }

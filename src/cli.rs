@@ -91,6 +91,9 @@ pub enum Commands {
     /// Live terminal UI (or one-shot snapshot) to monitor peers, decisions, conversations, and tasks
     Watch(WatchArgs),
 
+    /// Run a command while exclusively holding one or more claims, releasing on exit
+    WithLock(WithLockArgs),
+
     /// Check store, SQLite journal mode, git discovery, and harness integration
     Doctor(DoctorArgs),
 
@@ -171,6 +174,8 @@ pub struct BriefArgs {
     pub task: Option<String>,
     #[arg(long)]
     pub summary: Option<String>,
+    #[arg(long = "parent")]
+    pub parent_agent_id: Option<String>,
     /// Advance read cursor (default: true)
     #[arg(long, conflicts_with = "no_ack")]
     pub ack: bool,
@@ -187,6 +192,8 @@ pub struct JoinArgs {
     pub task: Option<String>,
     #[arg(long)]
     pub summary: Option<String>,
+    #[arg(long = "parent")]
+    pub parent_agent_id: Option<String>,
     #[arg(long)]
     pub ttl: Option<i64>,
 }
@@ -376,6 +383,10 @@ pub struct WaitArgs {
     pub since_seq: Option<i64>,
     #[arg(long, default_value_t = 30)]
     pub timeout: u64,
+    #[arg(long = "watch-glob")]
+    pub watch_globs: Vec<String>,
+    #[arg(long)]
+    pub on_handoff: bool,
 }
 
 #[derive(Debug, Args)]
@@ -413,10 +424,26 @@ pub enum HandoffSubcommand {
     Accept {
         id: String,
     },
+    Dismiss {
+        id: String,
+    },
     List {
         #[arg(long)]
         all: bool,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct WithLockArgs {
+    /// Claim target(s) to acquire exclusively (e.g. resource:node-test, resource:git-commit)
+    #[arg(required = true)]
+    pub targets: Vec<String>,
+    /// Optional intent recorded on the temporary lock
+    #[arg(long)]
+    pub intent: Option<String>,
+    /// Command and arguments to run after `--`
+    #[arg(last = true, required = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -531,6 +558,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.model,
                 args.task,
                 args.summary,
+                args.parent_agent_id,
                 args.scope,
                 args.mode,
                 args.since_seq,
@@ -546,6 +574,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.model.as_deref(),
                 args.task.as_deref(),
                 args.summary.as_deref(),
+                args.parent_agent_id.as_deref(),
                 args.ttl,
             )?;
             format_output(cli.format, &sess, || {
@@ -592,6 +621,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     out.push_str("Protected Warnings:\n");
                     for pw in &res.protected_warnings {
                         out.push_str(&format!("- {pw}\n"));
+                    }
+                }
+                if !res.lane_warnings.is_empty() {
+                    out.push_str("Lane Ownership Warnings:\n");
+                    for lw in &res.lane_warnings {
+                        out.push_str(&format!("- {lw}\n"));
                     }
                 }
                 if !res.conflicts.is_empty() {
@@ -903,18 +938,31 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.thread.as_deref(),
                 args.since_seq,
                 args.timeout,
+                &args.watch_globs,
+                args.on_handoff,
             )?;
             format_output(cli.format, &res, || {
                 if res.woke_up {
                     let mut out = format!(
-                        "Woke up at seq {} ({} message(s))\n",
+                        "Woke up at seq {} ({} message(s), {} release(s), {} handoff(s))\n",
                         res.latest_seq,
-                        res.messages.len()
+                        res.messages.len(),
+                        res.released_claims.len(),
+                        res.handoffs.len()
                     );
                     for m in &res.messages {
                         out.push_str(&format!(
                             "- [#{} {}] {}: {}\n",
                             m.seq, m.kind, m.from, m.body
+                        ));
+                    }
+                    for g in &res.released_claims {
+                        out.push_str(&format!("- [RELEASED] `{g}`\n"));
+                    }
+                    for h in &res.handoffs {
+                        out.push_str(&format!(
+                            "- [HANDOFF `{}`] {}: {}\n",
+                            h.id, h.from, h.summary
                         ));
                     }
                     out
@@ -978,6 +1026,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     )
                 })
             }
+            HandoffSubcommand::Dismiss { id } => {
+                let h = engine.dismiss_handoff(agent, harness, &id)?;
+                format_output(cli.format, &h, || {
+                    format!("Dismissed handoff `{}` (now `{}`)\n", h.id, h.status)
+                })
+            }
             HandoffSubcommand::List { all } => {
                 let list = engine.store.list_handoffs(!all)?;
                 format_output(cli.format, &list, || {
@@ -1026,6 +1080,36 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             } else {
                 crate::watch::run_watch_tui(&engine, args.interval)?;
                 Ok(String::new())
+            }
+        }
+        Commands::WithLock(args) => {
+            let intent = args
+                .intent
+                .unwrap_or_else(|| format!("with-lock: {}", args.command.join(" ")));
+            engine.claim(
+                agent,
+                harness,
+                args.targets.clone(),
+                "exclusive".to_string(),
+                Some(intent),
+                None,
+                false,
+                true,
+                false,
+            )?;
+
+            let status_res = std::process::Command::new(&args.command[0])
+                .args(&args.command[1..])
+                .current_dir(cwd)
+                .status();
+
+            let _ = engine.release(agent, harness, Some(args.targets), false);
+
+            let status = status_res?;
+            if status.success() {
+                Ok(String::new())
+            } else {
+                Err(AppError::ChildExit(status.code().unwrap_or(1)))
             }
         }
         Commands::Doctor(_) => {

@@ -28,6 +28,7 @@ use crate::store::{
     ProposalVoteRequest, Store, TaskUpsertRequest, WaitResult,
 };
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// High-level coordination engine shared by the `parley` CLI and stdio MCP server.
@@ -72,6 +73,8 @@ pub struct WatchSnapshot {
     pub handoffs: Vec<Handoff>,
     pub messages: Vec<Message>,
     pub recent_events: Vec<Event>,
+    pub cursors: BTreeMap<String, i64>,
+    pub dirty_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,6 +158,7 @@ impl Engine {
         model: Option<String>,
         task_id: Option<String>,
         summary: Option<String>,
+        parent_agent_id: Option<String>,
         scope: Vec<String>,
         mode: String,
         since_seq: Option<i64>,
@@ -177,6 +181,7 @@ impl Engine {
                 branch: self.branch(),
                 task_id,
                 summary,
+                parent_agent_id,
                 scope,
                 mode,
                 since_seq,
@@ -186,6 +191,7 @@ impl Engine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn join(
         &self,
         agent_override: Option<&str>,
@@ -193,6 +199,7 @@ impl Engine {
         model: Option<&str>,
         task_id: Option<&str>,
         summary: Option<&str>,
+        parent_agent_id: Option<&str>,
         ttl_seconds: Option<i64>,
     ) -> Result<Session, AppError> {
         let norm_h = normalize_harness(harness);
@@ -205,6 +212,7 @@ impl Engine {
             self.branch().as_deref(),
             task_id,
             summary,
+            parent_agent_id,
             ttl_seconds,
             true,
         )
@@ -232,6 +240,7 @@ impl Engine {
                 None,
                 &self.worktree_str(),
                 self.branch().as_deref(),
+                None,
                 None,
                 None,
                 None,
@@ -463,6 +472,7 @@ impl Engine {
         Ok(outcome)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn wait(
         &self,
         agent_override: Option<&str>,
@@ -470,6 +480,8 @@ impl Engine {
         thread_id: Option<&str>,
         since_seq: Option<i64>,
         timeout_secs: u64,
+        watch_globs: &[String],
+        on_handoff: bool,
     ) -> Result<WaitResult, AppError> {
         let norm_h = normalize_harness(harness);
         let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
@@ -477,9 +489,15 @@ impl Engine {
             Some(s) => s,
             None => self.store.latest_seq()?,
         };
-        let res = self
-            .store
-            .wait_for_activity(&agent_id, thread_id, seq, timeout_secs)?;
+        let res = self.store.wait_for_activity(
+            &agent_id,
+            thread_id,
+            seq,
+            timeout_secs,
+            watch_globs,
+            on_handoff,
+            self.repo_root(),
+        )?;
         if res.woke_up && res.latest_seq > seq {
             self.store.advance_cursor(&agent_id, res.latest_seq)?;
         }
@@ -544,6 +562,33 @@ impl Engine {
             }
         }
         Ok(h)
+    }
+
+    pub fn dismiss_handoff(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        handoff_id: &str,
+    ) -> Result<Handoff, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        let h = self.store.dismiss_handoff(handoff_id, &agent_id)?;
+        if h.durable {
+            if let Some(root) = self.repo_root() {
+                durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
+            }
+        }
+        Ok(h)
+    }
+
+    pub fn inbox_hint(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        let norm_h = normalize_harness(harness);
+        let agent_id = self.resolve_agent(agent_override, Some(&norm_h))?;
+        self.store.compute_inbox_hint(&agent_id)
     }
 
     pub fn promote(
@@ -621,6 +666,11 @@ impl Engine {
             handoffs: self.store.list_handoffs(false)?,
             messages,
             recent_events: self.store.list_recent_events(event_limit)?,
+            cursors: self.store.list_cursors()?,
+            dirty_files: self
+                .repo_root()
+                .map(crate::git::worktree_dirty_paths)
+                .unwrap_or_default(),
         })
     }
 

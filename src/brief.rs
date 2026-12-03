@@ -25,6 +25,7 @@ pub struct BriefRequest {
     pub branch: Option<String>,
     pub task_id: Option<String>,
     pub summary: Option<String>,
+    pub parent_agent_id: Option<String>,
     pub scope: Vec<String>,
     pub mode: String,
     pub since_seq: Option<i64>,
@@ -59,6 +60,7 @@ pub fn build_brief(
         req.branch.as_deref(),
         req.task_id.as_deref(),
         req.summary.as_deref(),
+        req.parent_agent_id.as_deref(),
         None,
         true,
     )?;
@@ -237,6 +239,7 @@ pub fn build_brief(
                     model: s.model.clone(),
                     branch: s.branch.clone(),
                     task_id: s.task_id.clone(),
+                    parent_agent_id: s.parent_agent_id.clone(),
                     status: s.status.clone(),
                     claims: peer_claims,
                 }

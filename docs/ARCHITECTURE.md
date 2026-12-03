@@ -90,8 +90,8 @@ Live store path precedence:
 
 ## 5. Lanes, Protected Paths & Virtual Resource Claims
 
-- **Named Lanes (`[lanes]` in `.parley/config.toml`)**: `parley claim lane:quest-data` keeps `lane:quest-data` AND expands its configured globs (e.g., `src/rpg/data/**`), so claiming a lane automatically conflicts with direct edits to files inside that lane. Glob overlap checks compare literal within-segment prefixes and suffixes (so `tests/maps*.test.js` and `tests/engine*.test.js` stay disjoint).
-- **Virtual Resources (`resource:<slug>`)**: Non-file exclusive locks such as `resource:full-gate`, `resource:godot-gpu`, or `resource:git-commit` (recommended when multiple agents share one working tree and stage lane-scoped commits) serialize heavy test runs, commits, or shared hardware across harnesses and sibling clones sharing `PARLEY_DIR`.
+- **Named Lanes (`[lanes]` in `.parley/config.toml`)**: `parley claim lane:quest-data` keeps `lane:quest-data` AND expands its configured globs (e.g., `src/rpg/data/**`), so claiming a lane automatically conflicts with direct edits to files inside that lane. Glob overlap checks compare literal within-segment prefixes and suffixes (so `tests/maps*.test.js` and `tests/engine*.test.js` stay disjoint), and claims reverse-matching configured lanes with open tasks owned by another peer emit advisory `lane_warnings`.
+- **Virtual Resources (`resource:<slug>`) & `with-lock`**: Non-file exclusive locks such as `resource:full-gate`, `resource:godot-gpu`, or `resource:git-commit` serialize heavy test runs, commits, or shared hardware across harnesses and sibling clones sharing `PARLEY_DIR`. `parley with-lock resource:full-gate -- <cmd>` guarantees lock release even when the wrapped command fails.
 - **Protected Hotspots (`[protected]` in `.parley/config.toml`)**: Claiming paths matching `protected.globs` emits a `protected_warnings` alert with the configured coordination note.
 
 ---
@@ -113,9 +113,8 @@ Default TTLs: `session_ttl_seconds = 1200`, `claim_ttl_seconds = 1200`, `stale_g
 
 ### 6.2 Threaded Chat, `parley_wait`, and `Proposal` Escalation
 
-- Agents open discussions with `parley_message` (`thread_id`) or `parley_propose`.
-- **`parley_wait` / `parley wait`**: Blocks efficiently (150ms SQLite poll up to `timeout_seconds`) until a peer replies in the thread or a proposal updates.
-- **Anti-Loop Escalation & Quorum Hints**: Peers vote `agree`, `counter`, or `object`. Opposing stances increment `round`. Reaching `max_rounds` (default `3`) or passing `escalate: true` transitions the proposal to `needs_human` (surfaced in Tier 1 of `parley brief`), preventing infinite agent debate loops. When all active peers vote `agree` without ratifying, `vote_proposal` emits `quorum_reached: true` and an actionable ratification `hint`. Ratifying with `agree` + `ratify: true` (or pressing `a` in `parley watch`) records/supersedes the keyed `Fact` automatically.
+- **Threaded Chat, `parley_wait`, and `inbox_hint`**: `parley_wait` blocks efficiently (150 ms SQLite poll) for thread/direct replies, proposal changes, matching claim releases (`watch_globs`), or incoming handoffs (`on_handoff`). Mutating MCP calls also attach a lightweight `inbox_hint` whenever unread direct messages, unvoted proposals, or incoming requests arrive past the caller's read cursor.
+- **Anti-Loop Escalation, Sub-Agent Scoping & Quorum Hints**: Peers vote `agree`, `counter`, or `object`. Opposing stances increment `round` and auto-escalate to `needs_human` at `max_rounds`. Delegated workers pass `parent_agent_id` so they nest under their parent in `parley watch` and do not inflate lead quorum counts. Ratifying preserves the full proposal specification as the keyed `Fact` statement (ignoring conversational vote notes).
 
 ---
 

@@ -757,6 +757,7 @@ fn test_lease_expiry_and_stale_transition() {
             None,
             None,
             None,
+            None,
             Some(1),
             false,
         )
@@ -1679,4 +1680,608 @@ fn test_watch_once_snapshot() {
     assert!(md_out.contains("### Proposals & Decisions"));
     assert!(md_out.contains("### Pinned & Active Facts"));
     assert!(md_out.contains("### Recent Conversations"));
+}
+
+#[test]
+fn test_ratified_fact_preserves_proposal_body() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# TLS\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let (code, out, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "author-a",
+            "propose",
+            "create",
+            "--key",
+            "net.tls",
+            "--title",
+            "Enforce TLS 1.3",
+            "--body",
+            "All HTTP clients must reject TLS 1.2.",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let prop_id = serde_json::from_str::<Value>(&out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, out, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "voter-b",
+            "propose",
+            "vote",
+            &prop_id,
+            "--stance",
+            "agree",
+            "--note",
+            "Looks great from voter B",
+            "--ratify",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let stmt = v["ratified_fact"]["statement"].as_str().unwrap();
+    assert!(stmt.contains("Enforce TLS 1.3: All HTTP clients must reject TLS 1.2."));
+    assert!(!stmt.contains("Looks great from voter B"));
+}
+
+#[test]
+fn test_rejoin_clears_stale_summary() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Test\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(
+        run_parley(
+            &repo,
+            &["--agent", "rejoin-peer", "brief", "--summary", "Sprint 1"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "rejoin-peer",
+                "leave",
+                "--summary",
+                "Done Sprint 1"
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Rejoining without --summary must NOT inherit the old exit summary.
+    assert_eq!(run_parley(&repo, &["--agent", "rejoin-peer", "brief"]).0, 0);
+    let (code, status_out, _) = run_parley(&repo, &["--format", "json", "status"]);
+    assert_eq!(code, 0);
+    let st: Value = serde_json::from_str(&status_out).unwrap();
+    let sess = st["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent_id"] == "rejoin-peer")
+        .unwrap();
+    assert_eq!(sess["status"], "active");
+    assert!(
+        sess["summary"].is_null(),
+        "expected cleared summary, got {sess}"
+    );
+}
+
+#[test]
+fn test_handoff_auto_supersede_and_dismiss() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Handoff\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let (code, out1, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-a",
+            "handoff",
+            "create",
+            "--summary",
+            "First baton",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let h1 = serde_json::from_str::<Value>(&out1).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, out2, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-a",
+            "handoff",
+            "create",
+            "--summary",
+            "Second baton",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let h2 = serde_json::from_str::<Value>(&out2).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (_, list_all, _) = run_parley(&repo, &["--format", "json", "handoff", "list", "--all"]);
+    let items = serde_json::from_str::<Value>(&list_all).unwrap();
+    let h1_row = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == h1)
+        .unwrap();
+    let h2_row = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == h2)
+        .unwrap();
+    assert_eq!(h1_row["status"], "superseded");
+    assert_eq!(h2_row["status"], "pending");
+
+    let (code, dismiss_out, stderr) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "codex-a", "handoff", "dismiss", &h2,
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&dismiss_out).unwrap()["status"],
+        "superseded"
+    );
+
+    let (_, list_pending, _) = run_parley(&repo, &["--format", "json", "handoff", "list"]);
+    assert!(serde_json::from_str::<Value>(&list_pending)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn test_claim_lane_owner_warning_and_inbox_hint() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    std::fs::create_dir_all(repo.join("src/render")).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(
+        repo.join(".parley/config.toml"),
+        "[lanes]\nrender = [\"src/render/**\"]\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/render/view.js"), "").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "render-lead",
+                "task",
+                "add",
+                "--id",
+                "T-RENDER",
+                "--title",
+                "Own render lane",
+                "--owner",
+                "render-lead",
+                "--scope",
+                "lane:render"
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Direct message to mcp-agent creates unread inbox item.
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "render-lead",
+                "msg",
+                "--to",
+                "@mcp-agent",
+                "Please check before touching render!"
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Claiming src/render/view.js warns that open task T-RENDER is owned by render-lead.
+    let (code, claim_json, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "other-dev",
+            "claim",
+            "src/render/view.js",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let claim_val: Value = serde_json::from_str(&claim_json).unwrap();
+    let lw = claim_val["lane_warnings"].as_array().unwrap();
+    assert!(!lw.is_empty());
+    assert!(lw[0].as_str().unwrap().contains("T-RENDER"));
+
+    // MCP mutating call as mcp-agent surfaces `inbox_hint` for the unread @mcp-agent message.
+    let mut child = Command::new(bin())
+        .current_dir(&repo)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .args(["mcp", "--agent", "mcp-agent", "--harness", "codex"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_claim",
+                "arguments": { "action": "acquire", "globs": ["src/other/**"] }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let mcp_claim: Value = serde_json::from_str(line.trim()).unwrap();
+    let hint = mcp_claim["result"]["structuredContent"]["inbox_hint"]
+        .as_str()
+        .unwrap();
+    assert!(hint.contains("unread @you"));
+
+    drop(stdin);
+    let _ = child.wait();
+}
+
+#[test]
+fn test_wait_on_claim_release_and_handoff() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src/render")).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("src/render/ui.js"), "").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(
+        run_parley(&repo, &["--agent", "holder", "claim", "src/render/**"]).0,
+        0
+    );
+
+    let repo_clone = repo.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(
+            run_parley(
+                &repo_clone,
+                &["--agent", "holder", "release", "src/render/**"]
+            )
+            .0,
+            0
+        );
+    });
+
+    let (code, wait_out, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "waiter",
+            "wait",
+            "--watch-glob",
+            "src/render/**",
+            "--timeout",
+            "5",
+        ],
+    );
+    releaser.join().unwrap();
+    assert_eq!(code, 0, "stderr={stderr}");
+    let wait_val: Value = serde_json::from_str(&wait_out).unwrap();
+    assert_eq!(wait_val["woke_up"], true);
+    assert!(wait_val["released_claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g == "src/render/**"));
+
+    let repo_clone2 = repo.clone();
+    let handoffer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(
+            run_parley(
+                &repo_clone2,
+                &[
+                    "--agent",
+                    "holder",
+                    "handoff",
+                    "create",
+                    "--to",
+                    "waiter",
+                    "--summary",
+                    "Render tree is clear"
+                ]
+            )
+            .0,
+            0
+        );
+    });
+
+    let (code, wait_out2, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "waiter",
+            "wait",
+            "--on-handoff",
+            "--timeout",
+            "5",
+        ],
+    );
+    handoffer.join().unwrap();
+    assert_eq!(code, 0, "stderr={stderr}");
+    let wait_val2: Value = serde_json::from_str(&wait_out2).unwrap();
+    assert_eq!(wait_val2["woke_up"], true);
+    assert_eq!(wait_val2["handoffs"][0]["summary"], "Render tree is clear");
+}
+
+#[test]
+fn test_with_lock_releases_on_success_and_failure() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Lock\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let (code, _, stderr) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "lock-runner",
+            "with-lock",
+            "resource:node-test",
+            "--",
+            "sh",
+            "-c",
+            "exit 0",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    // Even when the wrapped command fails with exit 7, the lock MUST be released.
+    let (code, _, _) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "lock-runner",
+            "with-lock",
+            "resource:node-test",
+            "--",
+            "sh",
+            "-c",
+            "exit 7",
+        ],
+    );
+    assert_eq!(code, 7);
+
+    let (code, status_out, _) = run_parley(&repo, &["--format", "json", "status"]);
+    assert_eq!(code, 0);
+    let st: Value = serde_json::from_str(&status_out).unwrap();
+    let active_locks: Vec<&Value> = st["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["status"] == "active" || c["status"] == "stale")
+        .collect();
+    assert!(active_locks.is_empty(), "lock leaked: {active_locks:?}");
+}
+
+#[test]
+fn test_subagent_parent_and_distinct_harness_quorum() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Quorum\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(
+        run_parley(
+            &repo,
+            &["--agent", "lead-claude", "--harness", "claude", "brief"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &["--agent", "lead-codex", "--harness", "codex", "brief"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "worker-codex",
+                "--harness",
+                "codex",
+                "brief",
+                "--parent",
+                "lead-codex"
+            ]
+        )
+        .0,
+        0
+    );
+
+    let (code, prop_out, stderr) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "lead-codex",
+            "propose",
+            "create",
+            "--title",
+            "Align scoring",
+            "--body",
+            "Canonical scoring spec",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={stderr}");
+    let prop_id = serde_json::from_str::<Value>(&prop_out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Sub-agent vote must NOT trigger lead quorum while lead-claude hasn't voted.
+    let (code, vote_worker, _) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "worker-codex",
+            "propose",
+            "vote",
+            &prop_id,
+            "--stance",
+            "agree",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&vote_worker).unwrap()["quorum_reached"],
+        false
+    );
+
+    // Once the other lead votes agree, quorum_reached flips to true.
+    let (code, vote_lead, _) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "lead-claude",
+            "propose",
+            "vote",
+            &prop_id,
+            "--stance",
+            "agree",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&vote_lead).unwrap()["quorum_reached"],
+        true
+    );
+
+    // Watch snapshot exposes parent_agent_id and lag.
+    let (code, snap_out, _) = run_parley(&repo, &["--format", "json", "watch", "--once"]);
+    assert_eq!(code, 0);
+    let snap: Value = serde_json::from_str(&snap_out).unwrap();
+    let worker = snap["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent_id"] == "worker-codex")
+        .unwrap();
+    assert_eq!(worker["parent_agent_id"], "lead-codex");
 }
