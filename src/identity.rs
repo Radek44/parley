@@ -64,6 +64,24 @@ pub fn normalize_harness(raw: Option<&str>) -> String {
     }
 }
 
+/// Maps an MCP `initialize` `clientInfo.name` to a harness. Only well-known client
+/// families are mapped; unknown clients return `None` so they fall back to `other`
+/// instead of minting a new harness per client build.
+pub fn harness_from_client_name(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let family = [
+        ("claude", "claude-code"),
+        ("codex", "codex"),
+        ("antigravity", "antigravity"),
+        ("cursor", "cursor"),
+        ("gemini", "gemini-cli"),
+        ("opencode", "opencode"),
+    ]
+    .into_iter()
+    .find(|(needle, _)| lower.contains(needle))?;
+    Some(family.1.to_string())
+}
+
 /// Detects the calling harness from the process environment when `--harness`
 /// was not passed. `PARLEY_HARNESS` wins; otherwise only markers we have verified
 /// are used (Claude Code exports `CLAUDECODE=1` to tool subprocesses).
@@ -145,6 +163,17 @@ pub fn resolve_agent_id(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn client_names_map_to_harness_families() {
+        use super::harness_from_client_name as h;
+        assert_eq!(h("claude-code").as_deref(), Some("claude-code"));
+        assert_eq!(h("Claude Desktop").as_deref(), Some("claude-code"));
+        assert_eq!(h("codex-mcp-client").as_deref(), Some("codex"));
+        assert_eq!(h("cursor-vscode").as_deref(), Some("cursor"));
+        assert_eq!(h("Antigravity").as_deref(), Some("antigravity"));
+        assert_eq!(h("mcp-inspector"), None);
+    }
+
     use super::*;
     use tempfile::TempDir;
 

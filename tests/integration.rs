@@ -2452,3 +2452,95 @@ fn test_branch_switch_and_shared_worktree_warnings() {
     let (_, md, _) = run_parley(&repo, &["--agent", "alpha", "--harness", "codex", "brief"]);
     assert!(md.contains("shared_worktree"), "{md}");
 }
+
+/// Spawns `parley mcp` in `dir` with no `--harness`, sends `initialize` carrying
+/// `clientInfo`, and returns the result object.
+fn mcp_initialize(dir: &Path, client_name: &str) -> Value {
+    let mut child = Command::new(bin())
+        .current_dir(dir)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parley mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": client_name, "version": "1.0.0" }
+        }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    drop(stdin);
+    let _ = child.wait();
+    let resp: Value = serde_json::from_str(&line).expect("valid json-rpc response");
+    resp["result"].clone()
+}
+
+#[test]
+fn test_mcp_initialize_auto_joins_only_in_enabled_repo() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let store_dir = repo.join(".git").join("parley");
+
+    // Not enabled: handshake succeeds, but no instructions and no store side effects.
+    let result = mcp_initialize(&repo, "claude-code");
+    assert_eq!(result["serverInfo"]["name"], "parley");
+    assert!(result.get("instructions").is_none(), "{result}");
+    assert!(!store_dir.join("state.db").exists());
+
+    // `parley enable` is enough (no scaffolding needed).
+    let (code, out, err) = run_parley(&repo, &["--format", "json", "enable"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let en: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(en["enabled"], true);
+    assert_eq!(en["reason"], "enabled_marker");
+
+    let result = mcp_initialize(&repo, "claude-code");
+    let instructions = result["instructions"].as_str().expect("instructions");
+    assert!(instructions.contains("parley_brief"), "{instructions}");
+    let st = status_json(&repo);
+    let ids = active_session_ids(&st);
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert!(ids[0].starts_with("claude-code-"), "{ids:?}");
+    assert!(
+        instructions.contains(&ids[0]),
+        "instructions should name the agent: {instructions}"
+    );
+
+    // A second client sees the first as an active peer.
+    let result = mcp_initialize(&repo, "codex-mcp-client");
+    let instructions = result["instructions"].as_str().unwrap();
+    assert!(instructions.contains(&ids[0]), "{instructions}");
+    let ids = active_session_ids(&status_json(&repo));
+    assert!(ids.iter().any(|i| i.starts_with("codex-")), "{ids:?}");
+
+    // `parley disable` silences auto-join even though the store exists.
+    let (code, out, _) = run_parley(&repo, &["--format", "json", "disable"]);
+    assert_eq!(code, 0);
+    let en: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(en["enabled"], false);
+    let result = mcp_initialize(&repo, "cursor-vscode");
+    assert!(result.get("instructions").is_none(), "{result}");
+    let ids = active_session_ids(&status_json(&repo));
+    assert!(!ids.iter().any(|i| i.starts_with("cursor-")), "{ids:?}");
+
+    // `parley init` re-enables.
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+    assert!(store_dir.join("enabled").exists());
+    assert!(!store_dir.join("disabled").exists());
+}
