@@ -7374,3 +7374,205 @@ fn test_partial_force_steal_reason_and_release_request_flow() {
         "expected timed-out release request to auto-promote after owner left: {err}"
     );
 }
+
+#[test]
+fn test_counted_resource_claims_capacity_queue_and_slot_notification() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&dir);
+    let repo = repo.as_path();
+
+    let (c, _, err) = run_parley(repo, &["init", "--agent", "w1", "--harness", "codex"]);
+    assert_eq!(c, 0, "init failed: {err}");
+
+    // `--capacity` rejected on non-resource paths.
+    let (c, _, err) = run_parley(
+        repo,
+        &["--agent", "w1", "claim", "src/lib.rs", "--capacity", "2"],
+    );
+    assert_ne!(c, 0, "expected --capacity on file path to fail");
+    assert!(err.contains("resource:<slug>"), "err={err}");
+
+    // Two agents acquire shared seats on `resource:gpu-worker --capacity 2`.
+    let (c, w1_s, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "w1",
+            "claim",
+            "resource:gpu-worker",
+            "--capacity",
+            "2",
+            "--intent",
+            "eval run 1",
+        ],
+    );
+    assert_eq!(c, 0, "w1 claim failed: {err}");
+    let w1_v: Value = serde_json::from_str(&w1_s).unwrap();
+    assert_eq!(w1_v["claim"]["mode"], "shared");
+    assert_eq!(w1_v["claim"]["capacity"], 2);
+
+    let (c, w2_s, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "w2",
+            "claim",
+            "resource:gpu-worker",
+            "--capacity",
+            "2",
+            "--intent",
+            "eval run 2",
+        ],
+    );
+    assert_eq!(c, 0, "w2 claim failed: {err}");
+    let w2_v: Value = serde_json::from_str(&w2_s).unwrap();
+    assert_eq!(w2_v["claim"]["capacity"], 2);
+
+    // 3rd and 4th callers enter FIFO queue cleanly without ghost claims.
+    let (c, w3_s, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "w3",
+            "claim",
+            "resource:gpu-worker",
+            "--capacity",
+            "2",
+        ],
+    );
+    assert_eq!(c, 0, "w3 queue failed: {err}");
+    let w3_v: Value = serde_json::from_str(&w3_s).unwrap();
+    assert!(w3_v["claim"].is_null());
+    assert_eq!(w3_v["queue_position"], 1);
+    assert_eq!(w3_v["queued"]["status"], "waiting");
+
+    let (c, w4_s, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "w4",
+            "claim",
+            "resource:gpu-worker",
+            "--capacity",
+            "2",
+        ],
+    );
+    assert_eq!(c, 0, "w4 queue failed: {err}");
+    let w4_v: Value = serde_json::from_str(&w4_s).unwrap();
+    assert_eq!(w4_v["queue_position"], 2);
+
+    let (c, watch_md, _) = run_parley(repo, &["watch", "--once"]);
+    assert_eq!(c, 0);
+    assert!(watch_md.contains("cap=2"), "watch_md={watch_md}");
+    assert!(
+        watch_md.contains("Resource Queues") && watch_md.contains("w3"),
+        "watch_md={watch_md}"
+    );
+
+    // Capture seq, start wait --watch-glob for w3, then have w1 release seat.
+    let (c, brief3_s, _) = run_parley(repo, &["--format", "json", "--agent", "w3", "brief"]);
+    assert_eq!(c, 0);
+    let brief3: Value = serde_json::from_str(&brief3_s).unwrap();
+    let seq_before = brief3["next_cursor"].as_i64().unwrap();
+    assert_eq!(brief3["conflicts"].as_array().unwrap().len(), 0);
+    assert_eq!(brief3["resource_queues"].as_array().unwrap().len(), 2);
+
+    let repo_owned = repo.to_path_buf();
+    let seq_str = seq_before.to_string();
+    let waiter = std::thread::spawn(move || {
+        run_parley(
+            &repo_owned,
+            &[
+                "--format",
+                "json",
+                "--agent",
+                "w3",
+                "wait",
+                "--watch-glob",
+                "resource:gpu-worker",
+                "--since-seq",
+                &seq_str,
+                "--timeout",
+                "10",
+            ],
+        )
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let (c, _, err) = run_parley(repo, &["--agent", "w1", "release", "resource:gpu-worker"]);
+    assert_eq!(c, 0, "w1 release failed: {err}");
+
+    let (wc, w_out, w_err) = waiter.join().unwrap();
+    assert_eq!(wc, 0, "waiter failed: {w_err}");
+    let w_json: Value = serde_json::from_str(&w_out).unwrap();
+    assert_eq!(w_json["woke_up"], true, "w_json={w_json}");
+    assert!(
+        w_json["released_claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g == "resource:gpu-worker"),
+        "w_json={w_json}"
+    );
+
+    // Waiter received both the release event and the slot-available notification.
+    assert!(
+        w_json["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["body"].as_str().unwrap().contains("Slot available")),
+        "expected waiter messages to include Slot available: {w_json}"
+    );
+
+    let (c, w3_acq_s, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "w3",
+            "claim",
+            "resource:gpu-worker",
+            "--capacity",
+            "2",
+        ],
+    );
+    assert_eq!(c, 0, "w3 acquire after slot freed failed: {err}");
+    let w3_acq: Value = serde_json::from_str(&w3_acq_s).unwrap();
+    assert_eq!(w3_acq["claim"]["capacity"], 2);
+
+    // Sync w4's brief cursor, then have w2 leave -> w4 becomes #1 in queue and gets notified in delta brief.
+    let (c, _, _) = run_parley(repo, &["--agent", "w4", "brief"]);
+    assert_eq!(c, 0);
+    let (c, _, err) = run_parley(repo, &["--agent", "w2", "leave"]);
+    assert_eq!(c, 0, "w2 leave failed: {err}");
+
+    let (c, delta4_s, _) = run_parley(
+        repo,
+        &[
+            "--format", "json", "--agent", "w4", "brief", "--mode", "delta",
+        ],
+    );
+    assert_eq!(c, 0);
+    let delta4: Value = serde_json::from_str(&delta4_s).unwrap();
+    assert!(
+        delta4["unread_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["body"].as_str().unwrap().contains("Slot available")),
+        "expected w4 delta brief to receive Slot available after w2 left: {delta4}"
+    );
+    assert_eq!(c, 0, "w3 acquire after slot freed failed: {err}");
+    let w3_acq: Value = serde_json::from_str(&w3_acq_s).unwrap();
+    assert_eq!(w3_acq["claim"]["capacity"], 2);
+}

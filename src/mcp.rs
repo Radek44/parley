@@ -543,17 +543,22 @@ fn call_tool(
                     "acquire" => {
                         let globs = str_array(&args, "globs");
                         let mode = opt_str(&args, "mode").unwrap_or_else(|| "exclusive".to_string());
+                        let capacity = args
+                            .get("capacity")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok());
                         let intent = opt_str(&args, "intent");
                         let ttl = args.get("ttl_seconds").and_then(|v| v.as_i64());
                         let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
                         let reason = opt_str(&args, "reason");
                         let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
                         let held_by = opt_str(&args, "held_by");
-                        let r = engine.claim_full(
+                        let r = engine.claim_with_options(
                             agent_override,
                             harness_override,
                             globs,
                             mode,
+                            capacity,
                             intent,
                             ttl,
                             force,
@@ -1443,6 +1448,7 @@ fn tool_definitions() -> Value {
                     "harness": { "type": "string" },
                     "globs": { "type": "array", "items": { "type": "string" } },
                     "mode": { "type": "string", "enum": ["exclusive", "shared"] },
+                    "capacity": { "type": "integer", "description": "Pool capacity N for resource:<slug> claims (shared pool up to N holders; extras queued FIFO)" },
                     "intent": { "type": "string" },
                     "ttl_seconds": { "type": "integer" },
                     "force": { "type": "boolean" },

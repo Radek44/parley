@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::git::GitContext;
 use crate::model::{
     Claim, ClaimReleaseRequest, Conflict, Event, Fact, FactEvidence, Handoff, Message, Proposal,
-    ProposalVote, ProposalVoteOutcome, Session, Task, VerifiedCommand,
+    ProposalVote, ProposalVoteOutcome, ResourceQueueEntry, Session, Task, VerifiedCommand,
 };
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
@@ -214,6 +214,7 @@ pub struct ClaimAcquireRequest {
     pub worktree: String,
     pub globs: Vec<String>,
     pub mode: String,
+    pub capacity: Option<u32>,
     pub intent: Option<String>,
     pub ttl_seconds: Option<i64>,
     pub force: bool,
@@ -228,6 +229,10 @@ pub struct ClaimAcquireResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim: Option<Claim>,
     pub conflicts: Vec<Conflict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<ResourceQueueEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stolen_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -534,6 +539,7 @@ impl Store {
               globs_json       TEXT NOT NULL,
               exclusions_json  TEXT NOT NULL DEFAULT '[]',
               mode             TEXT NOT NULL CHECK (mode IN ('exclusive', 'shared')),
+              capacity         INTEGER,
               intent           TEXT,
               status           TEXT NOT NULL,
               ttl_seconds      INTEGER,
@@ -543,6 +549,17 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(status, lease_expires_at);
             CREATE INDEX IF NOT EXISTS idx_claims_agent ON claims(agent_id, status);
+
+            CREATE TABLE IF NOT EXISTS resource_queues (
+              id         TEXT PRIMARY KEY,
+              resource   TEXT NOT NULL,
+              agent_id   TEXT NOT NULL,
+              capacity   INTEGER NOT NULL,
+              intent     TEXT,
+              status     TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_resource_queues ON resource_queues(resource, status, created_at);
 
             CREATE TABLE IF NOT EXISTS claim_release_requests (
               id              TEXT PRIMARY KEY,
@@ -687,6 +704,7 @@ impl Store {
         self.ensure_column("claims", "ttl_seconds", "INTEGER")?;
         self.ensure_column("claims", "held_by", "TEXT")?;
         self.ensure_column("claims", "exclusions_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        self.ensure_column("claims", "capacity", "INTEGER")?;
         self.ensure_column("tasks", "kind", "TEXT NOT NULL DEFAULT 'task'")?;
         self.ensure_column("tasks", "scope_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("tasks", "repro_cmd", "TEXT")?;
@@ -889,6 +907,7 @@ impl Store {
                         "lease_expires_at": lease_expires_at,
                     }),
                 )?;
+                let _ = self.notify_next_resource_waiters(&globs);
             }
         }
 
@@ -1202,6 +1221,7 @@ impl Store {
     ) -> Result<usize, AppError> {
         let now_str = fmt_ts(now_utc());
         self.conn.execute_batch("SAVEPOINT sp_leave;")?;
+        let mut released_globs: Vec<String> = Vec::new();
         let res = (|| -> Result<usize, AppError> {
             let released = if keep_claims {
                 0
@@ -1222,6 +1242,7 @@ impl Store {
                         count += n;
                         let globs: Vec<String> =
                             serde_json::from_str(&globs_json).unwrap_or_default();
+                        released_globs.extend(globs.iter().cloned());
                         self.append_event(
                             agent_id,
                             "claim.released",
@@ -1232,6 +1253,10 @@ impl Store {
                 }
                 count
             };
+            self.conn.execute(
+                "UPDATE resource_queues SET status = 'cancelled' WHERE agent_id = ?1 AND status = 'waiting'",
+                params![agent_id],
+            )?;
             self.conn.execute(
                 "UPDATE sessions SET status = 'left', blocked_reason = NULL, blocked_since = NULL, last_seen_at = ?2, summary = COALESCE(?3, summary) WHERE agent_id = ?1",
                 params![agent_id, now_str, summary],
@@ -1247,6 +1272,7 @@ impl Store {
         match res {
             Ok(released) => {
                 self.conn.execute_batch("RELEASE SAVEPOINT sp_leave;")?;
+                let _ = self.notify_next_resource_waiters(&released_globs);
                 Ok(released)
             }
             Err(err) => {
@@ -1456,15 +1482,16 @@ impl Store {
         self.sweep_leases(now)?;
 
         let sql = if include_inactive {
-            "SELECT id, agent_id, worktree, globs_json, exclusions_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at, held_by FROM claims ORDER BY created_at DESC"
+            "SELECT id, agent_id, worktree, globs_json, exclusions_json, mode, capacity, intent, status, ttl_seconds, created_at, lease_expires_at, held_by FROM claims ORDER BY created_at DESC"
         } else {
-            "SELECT id, agent_id, worktree, globs_json, exclusions_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at, held_by FROM claims WHERE status IN ('active', 'stale') ORDER BY created_at DESC"
+            "SELECT id, agent_id, worktree, globs_json, exclusions_json, mode, capacity, intent, status, ttl_seconds, created_at, lease_expires_at, held_by FROM claims WHERE status IN ('active', 'stale') ORDER BY created_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
             .query_map([], |row| {
                 let globs_json: String = row.get(3)?;
                 let exclusions_json: String = row.get(4)?;
+                let cap_opt: Option<i64> = row.get(6)?;
                 let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
                 let exclusions: Vec<String> =
                     serde_json::from_str(&exclusions_json).unwrap_or_default();
@@ -1475,12 +1502,13 @@ impl Store {
                     globs,
                     exclusions,
                     mode: row.get(5)?,
-                    intent: row.get(6)?,
-                    held_by: row.get(11)?,
-                    status: row.get(7)?,
-                    ttl_seconds: row.get(8)?,
-                    created_at: row.get(9)?,
-                    lease_expires_at: row.get(10)?,
+                    capacity: cap_opt.and_then(|v| u32::try_from(v).ok()),
+                    intent: row.get(7)?,
+                    held_by: row.get(12)?,
+                    status: row.get(8)?,
+                    ttl_seconds: row.get(9)?,
+                    created_at: row.get(10)?,
+                    lease_expires_at: row.get(11)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1559,11 +1587,19 @@ impl Store {
                 "at least one path/glob, `lane:<slug>`, or `resource:<slug>` is required".into(),
             ));
         }
-        let mode = req.mode.to_ascii_lowercase();
+        let mut mode = req.mode.to_ascii_lowercase();
         if mode != "exclusive" && mode != "shared" {
             return Err(AppError::InvalidInput(format!(
                 "invalid claim mode `{mode}`; expected `exclusive` or `shared`"
             )));
+        }
+        if let Some(cap) = req.capacity {
+            if cap < 1 {
+                return Err(AppError::InvalidInput(
+                    "resource `--capacity` must be >= 1".into(),
+                ));
+            }
+            mode = "shared".to_string();
         }
         if !req.check_only {
             if let Some(sess) = self.get_session(&req.agent_id)? {
@@ -1591,6 +1627,11 @@ impl Store {
         }
         norm_globs.sort();
         norm_globs.dedup();
+        if req.capacity.is_some() && norm_globs.iter().any(|g| !g.starts_with("resource:")) {
+            return Err(AppError::InvalidInput(
+                "`--capacity` is only supported on `resource:<slug>` targets".into(),
+            ));
+        }
 
         // Check protected path hotspots.
         let mut protected_warnings = Vec::new();
@@ -1641,6 +1682,75 @@ impl Store {
             .iter()
             .any(|c| c.owner_status == "active" && (c.mode == "exclusive" || mode == "exclusive"));
 
+        if let Some(cap) = req.capacity {
+            if !(req.force || has_blocking) {
+                let active_claims = self.list_claims(false)?;
+                let mut effective_cap = cap;
+                let mut full_res: Option<(String, u32, usize)> = None;
+                for res in &norm_globs {
+                    let holders: Vec<&Claim> = active_claims
+                        .iter()
+                        .filter(|c| c.agent_id != req.agent_id && c.globs.iter().any(|g| g == res))
+                        .collect();
+                    let min_existing = holders.iter().filter_map(|c| c.capacity).min();
+                    let res_cap = min_existing.map(|e| e.min(cap)).unwrap_or(cap);
+                    effective_cap = effective_cap.min(res_cap);
+                    let distinct_holders: std::collections::HashSet<&str> =
+                        holders.iter().map(|c| c.agent_id.as_str()).collect();
+                    if distinct_holders.len() >= res_cap as usize {
+                        full_res = Some((res.clone(), res_cap, distinct_holders.len()));
+                        break;
+                    }
+                }
+                if let Some((res, res_cap, holders_count)) = full_res {
+                    if req.check_only {
+                        return Ok(ClaimAcquireResult {
+                            claim: None,
+                            conflicts,
+                            queued: None,
+                            queue_position: None,
+                            stolen_ids: Vec::new(),
+                            partially_stolen_ids: Vec::new(),
+                            protected_warnings,
+                            lane_warnings,
+                            takeover_hints,
+                        });
+                    }
+                    let (entry, pos) = self.enqueue_resource_waiter(
+                        &res,
+                        &req.agent_id,
+                        res_cap,
+                        req.intent.as_deref(),
+                    )?;
+                    self.append_event(
+                        &req.agent_id,
+                        "resource.queued",
+                        Some(&entry.id),
+                        &serde_json::json!({
+                            "resource": res,
+                            "capacity": res_cap,
+                            "holders": holders_count,
+                            "position": pos,
+                        }),
+                    )?;
+                    return Ok(ClaimAcquireResult {
+                        claim: None,
+                        conflicts,
+                        queued: Some(entry),
+                        queue_position: Some(pos),
+                        stolen_ids: Vec::new(),
+                        partially_stolen_ids: Vec::new(),
+                        protected_warnings,
+                        lane_warnings,
+                        takeover_hints,
+                    });
+                }
+                // Check FIFO head if someone else is already waiting? Grant anyway if seats are open,
+                // and mark caller's own waiting row as granted.
+                let _ = effective_cap;
+            }
+        }
+
         if req.check_only {
             if strict && !req.force && has_blocking {
                 return Err(AppError::StrictConflict {
@@ -1654,6 +1764,8 @@ impl Store {
             return Ok(ClaimAcquireResult {
                 claim: None,
                 conflicts,
+                queued: None,
+                queue_position: None,
                 stolen_ids: Vec::new(),
                 partially_stolen_ids: Vec::new(),
                 protected_warnings,
@@ -1699,6 +1811,8 @@ impl Store {
                 stolen_ids.push(c.claim_id.clone());
                 if !fully_removed {
                     partially_stolen_ids.push(c.claim_id.clone());
+                } else {
+                    let _ = self.notify_next_resource_waiters(&c.overlapping_globs);
                 }
                 let reason_text = clean_reason
                     .as_deref()
@@ -1748,11 +1862,12 @@ impl Store {
             created_at: String,
             held_by: Option<String>,
             exclusions_json: String,
+            capacity: Option<i64>,
         }
         let existing_same: Option<ExistingClaimRow> = self
             .conn
             .query_row(
-                "SELECT id, ttl_seconds, lease_expires_at, created_at, held_by, exclusions_json FROM claims WHERE agent_id = ?1 AND globs_json = ?2 AND mode = ?3 AND status IN ('active', 'stale') LIMIT 1",
+                "SELECT id, ttl_seconds, lease_expires_at, created_at, held_by, exclusions_json, capacity FROM claims WHERE agent_id = ?1 AND globs_json = ?2 AND mode = ?3 AND status IN ('active', 'stale') LIMIT 1",
                 params![req.agent_id, globs_json, mode],
                 |row| {
                     Ok(ExistingClaimRow {
@@ -1762,10 +1877,28 @@ impl Store {
                         created_at: row.get(3)?,
                         held_by: row.get(4)?,
                         exclusions_json: row.get(5)?,
+                        capacity: row.get(6)?,
                     })
                 },
             )
             .optional()?;
+
+        if req.capacity.is_some() {
+            for res in &norm_globs {
+                self.conn.execute(
+                    "UPDATE resource_queues SET status = 'granted' WHERE resource = ?1 AND agent_id = ?2 AND status = 'waiting'",
+                    params![res, req.agent_id],
+                )?;
+            }
+        }
+
+        let resolved_capacity = req.capacity.or_else(|| {
+            existing_same
+                .as_ref()
+                .and_then(|p| p.capacity)
+                .and_then(|v| u32::try_from(v).ok())
+        });
+        let cap_db: Option<i64> = resolved_capacity.map(i64::from);
 
         let claim = if let Some(prev) = existing_same {
             let ttl = req
@@ -1785,8 +1918,8 @@ impl Store {
             let next_excl_json = serde_json::to_string(&next_exclusions)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
             self.conn.execute(
-                "UPDATE claims SET status = 'active', intent = COALESCE(?2, intent), lease_expires_at = ?3, worktree = ?4, ttl_seconds = ?5, held_by = ?6, exclusions_json = ?7 WHERE id = ?1",
-                params![prev.id, req.intent, exp_str, req.worktree, ttl, next_held_by, next_excl_json],
+                "UPDATE claims SET status = 'active', intent = COALESCE(?2, intent), lease_expires_at = ?3, worktree = ?4, ttl_seconds = ?5, held_by = ?6, exclusions_json = ?7, capacity = ?8 WHERE id = ?1",
+                params![prev.id, req.intent, exp_str, req.worktree, ttl, next_held_by, next_excl_json, cap_db],
             )?;
             Claim {
                 id: prev.id,
@@ -1795,6 +1928,7 @@ impl Store {
                 globs: norm_globs,
                 exclusions: next_exclusions,
                 mode,
+                capacity: resolved_capacity,
                 intent: req.intent,
                 held_by: next_held_by,
                 status: "active".to_string(),
@@ -1807,14 +1941,14 @@ impl Store {
             let exp_str = fmt_ts(now + Duration::seconds(ttl));
             let id = new_ulid();
             self.conn.execute(
-                "INSERT INTO claims (id, agent_id, worktree, globs_json, exclusions_json, mode, intent, held_by, status, ttl_seconds, created_at, lease_expires_at) VALUES (?1, ?2, ?3, ?4, '[]', ?5, ?6, ?7, 'active', ?8, ?9, ?10)",
-                params![id, req.agent_id, req.worktree, globs_json, mode, req.intent, req.held_by, ttl, now_str, exp_str],
+                "INSERT INTO claims (id, agent_id, worktree, globs_json, exclusions_json, mode, capacity, intent, held_by, status, ttl_seconds, created_at, lease_expires_at) VALUES (?1, ?2, ?3, ?4, '[]', ?5, ?6, ?7, ?8, 'active', ?9, ?10, ?11)",
+                params![id, req.agent_id, req.worktree, globs_json, mode, cap_db, req.intent, req.held_by, ttl, now_str, exp_str],
             )?;
             self.append_event(
                 &req.agent_id,
                 "claim.acquired",
                 Some(&id),
-                &serde_json::json!({ "globs": norm_globs, "mode": mode, "intent": req.intent, "held_by": req.held_by }),
+                &serde_json::json!({ "globs": norm_globs, "mode": mode, "capacity": resolved_capacity, "intent": req.intent, "held_by": req.held_by }),
             )?;
             Claim {
                 id,
@@ -1823,6 +1957,7 @@ impl Store {
                 globs: norm_globs,
                 exclusions: Vec::new(),
                 mode,
+                capacity: resolved_capacity,
                 intent: req.intent,
                 held_by: req.held_by,
                 status: "active".to_string(),
@@ -1836,6 +1971,8 @@ impl Store {
         Ok(ClaimAcquireResult {
             claim: Some(claim),
             conflicts: remaining_conflicts,
+            queued: None,
+            queue_position: None,
             stolen_ids,
             partially_stolen_ids,
             protected_warnings,
@@ -1944,6 +2081,7 @@ impl Store {
         }
 
         let mut released_ids = Vec::new();
+        let mut released_globs = Vec::new();
         for c in active {
             if c.agent_id != agent_id {
                 continue;
@@ -1966,10 +2104,190 @@ impl Store {
                     Some(&c.id),
                     &serde_json::json!({ "globs": c.globs }),
                 )?;
+                released_globs.extend(c.globs);
                 released_ids.push(c.id);
             }
         }
+        if release_all {
+            self.conn.execute(
+                "UPDATE resource_queues SET status = 'cancelled' WHERE agent_id = ?1 AND status = 'waiting'",
+                params![agent_id],
+            )?;
+        } else {
+            for target in &norm_targets {
+                if target.starts_with("resource:") {
+                    self.conn.execute(
+                        "UPDATE resource_queues SET status = 'cancelled' WHERE resource = ?1 AND agent_id = ?2 AND status = 'waiting'",
+                        params![target, agent_id],
+                    )?;
+                }
+            }
+        }
+        let _ = self.notify_next_resource_waiters(&released_globs);
         Ok(released_ids)
+    }
+
+    fn enqueue_resource_waiter(
+        &self,
+        resource: &str,
+        agent_id: &str,
+        capacity: u32,
+        intent: Option<&str>,
+    ) -> Result<(ResourceQueueEntry, usize), AppError> {
+        let existing: Option<ResourceQueueEntry> = self
+            .conn
+            .query_row(
+                "SELECT id, resource, agent_id, capacity, intent, status, created_at \
+                 FROM resource_queues WHERE resource = ?1 AND agent_id = ?2 AND status = 'waiting' \
+                 ORDER BY created_at ASC, id ASC LIMIT 1",
+                params![resource, agent_id],
+                |row| {
+                    let cap_i: i64 = row.get(3)?;
+                    Ok(ResourceQueueEntry {
+                        id: row.get(0)?,
+                        resource: row.get(1)?,
+                        agent_id: row.get(2)?,
+                        capacity: u32::try_from(cap_i).unwrap_or(1),
+                        intent: row.get(4)?,
+                        status: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let entry = if let Some(mut prev) = existing {
+            if intent.is_some() {
+                self.conn.execute(
+                    "UPDATE resource_queues SET capacity = ?2, intent = ?3 WHERE id = ?1",
+                    params![prev.id, i64::from(capacity), intent],
+                )?;
+                prev.intent = intent.map(str::to_string);
+            } else {
+                self.conn.execute(
+                    "UPDATE resource_queues SET capacity = ?2 WHERE id = ?1",
+                    params![prev.id, i64::from(capacity)],
+                )?;
+            }
+            prev.capacity = capacity;
+            prev
+        } else {
+            let id = new_ulid();
+            let created_at = fmt_ts(now_utc());
+            self.conn.execute(
+                "INSERT INTO resource_queues (id, resource, agent_id, capacity, intent, status, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'waiting', ?6)",
+                params![id, resource, agent_id, i64::from(capacity), intent, created_at],
+            )?;
+            ResourceQueueEntry {
+                id,
+                resource: resource.to_string(),
+                agent_id: agent_id.to_string(),
+                capacity,
+                intent: intent.map(str::to_string),
+                status: "waiting".to_string(),
+                created_at,
+            }
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM resource_queues WHERE resource = ?1 AND status = 'waiting' ORDER BY created_at ASC, id ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![resource], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let pos = ids
+            .iter()
+            .position(|id| id == &entry.id)
+            .map(|i| i + 1)
+            .unwrap_or(1);
+        Ok((entry, pos))
+    }
+
+    pub fn list_resource_queues(
+        &self,
+        waiting_only: bool,
+    ) -> Result<Vec<ResourceQueueEntry>, AppError> {
+        let sql = if waiting_only {
+            "SELECT id, resource, agent_id, capacity, intent, status, created_at \
+             FROM resource_queues WHERE status = 'waiting' ORDER BY resource ASC, created_at ASC, id ASC"
+        } else {
+            "SELECT id, resource, agent_id, capacity, intent, status, created_at \
+             FROM resource_queues ORDER BY created_at DESC LIMIT 100"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let cap_i: i64 = row.get(3)?;
+                Ok(ResourceQueueEntry {
+                    id: row.get(0)?,
+                    resource: row.get(1)?,
+                    agent_id: row.get(2)?,
+                    capacity: u32::try_from(cap_i).unwrap_or(1),
+                    intent: row.get(4)?,
+                    status: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn notify_next_resource_waiters(&self, globs: &[String]) -> Result<(), AppError> {
+        let mut seen = BTreeSet::new();
+        for g in globs {
+            if !g.starts_with("resource:") || !seen.insert(g.clone()) {
+                continue;
+            }
+            let next: Option<ResourceQueueEntry> = self
+                .conn
+                .query_row(
+                    "SELECT id, resource, agent_id, capacity, intent, status, created_at \
+                     FROM resource_queues WHERE resource = ?1 AND status = 'waiting' \
+                     ORDER BY created_at ASC, id ASC LIMIT 1",
+                    params![g],
+                    |row| {
+                        let cap_i: i64 = row.get(3)?;
+                        Ok(ResourceQueueEntry {
+                            id: row.get(0)?,
+                            resource: row.get(1)?,
+                            agent_id: row.get(2)?,
+                            capacity: u32::try_from(cap_i).unwrap_or(1),
+                            intent: row.get(4)?,
+                            status: row.get(5)?,
+                            created_at: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(entry) = next {
+                self.append_event(
+                    "system",
+                    "resource.slot_available",
+                    Some(&entry.id),
+                    &serde_json::json!({
+                        "resource": g,
+                        "globs": [g],
+                        "next_agent": entry.agent_id,
+                        "capacity": entry.capacity,
+                    }),
+                )?;
+                let _ = self.send_message(MessageSendRequest {
+                    from: "system".to_string(),
+                    to: vec![format!("@{}", entry.agent_id)],
+                    kind: "info".to_string(),
+                    body: format!(
+                        "Slot available on `{g}` (you are #1 in queue); acquire with `parley claim {g} --capacity {}`.",
+                        entry.capacity
+                    ),
+                    refs: vec![g.clone()],
+                    thread_id: None,
+                    reply_to: None,
+                    allow_secret_like: true,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn get_claim(&self, claim_id: &str) -> Result<Option<Claim>, AppError> {
@@ -1977,11 +2295,12 @@ impl Store {
         let mut c: Option<Claim> = self
             .conn
             .query_row(
-                "SELECT id, agent_id, worktree, globs_json, exclusions_json, mode, intent, held_by, status, ttl_seconds, created_at, lease_expires_at FROM claims WHERE id = ?1",
+                "SELECT id, agent_id, worktree, globs_json, exclusions_json, mode, capacity, intent, held_by, status, ttl_seconds, created_at, lease_expires_at FROM claims WHERE id = ?1",
                 params![claim_id],
                 |row| {
                     let globs_json: String = row.get(3)?;
                     let exclusions_json: String = row.get(4)?;
+                    let cap_opt: Option<i64> = row.get(6)?;
                     let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
                     let exclusions: Vec<String> =
                         serde_json::from_str(&exclusions_json).unwrap_or_default();
@@ -1992,12 +2311,13 @@ impl Store {
                         globs,
                         exclusions,
                         mode: row.get(5)?,
-                        intent: row.get(6)?,
-                        held_by: row.get(7)?,
-                        status: row.get(8)?,
-                        ttl_seconds: row.get(9)?,
-                        created_at: row.get(10)?,
-                        lease_expires_at: row.get(11)?,
+                        capacity: cap_opt.and_then(|v| u32::try_from(v).ok()),
+                        intent: row.get(7)?,
+                        held_by: row.get(8)?,
+                        status: row.get(9)?,
+                        ttl_seconds: row.get(10)?,
+                        created_at: row.get(11)?,
+                        lease_expires_at: row.get(12)?,
                     })
                 },
             )
@@ -3705,7 +4025,7 @@ impl Store {
         watch_globs: &[String],
     ) -> Result<Vec<String>, AppError> {
         let mut stmt = self.conn.prepare(
-            "SELECT payload FROM events WHERE seq > ?1 AND type IN ('claim.released', 'claim.expired', 'claim.stolen', 'claim.partially_stolen') ORDER BY seq ASC",
+            "SELECT payload FROM events WHERE seq > ?1 AND type IN ('claim.released', 'claim.expired', 'claim.stolen', 'claim.partially_stolen', 'resource.slot_available') ORDER BY seq ASC",
         )?;
         let payloads: Vec<String> = stmt
             .query_map(params![since_seq], |row| row.get(0))?

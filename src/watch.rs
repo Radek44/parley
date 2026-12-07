@@ -194,15 +194,16 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
                         .as_deref()
                         .map(|h| format!(" held_by={h}"))
                         .unwrap_or_default();
+                    let cap = c.capacity.map(|n| format!(" cap={n}")).unwrap_or_default();
                     let excl = if c.exclusions.is_empty() {
                         String::new()
                     } else {
                         format!(" excl=[{}]", c.exclusions.join(","))
                     };
                     if c.status == "stale" {
-                        format!("{} [{} lapsed{hb}{excl}]", c.globs.join(","), c.mode)
+                        format!("{} [{} lapsed{cap}{hb}{excl}]", c.globs.join(","), c.mode)
                     } else {
-                        format!("{} [{}{hb}{excl}]", c.globs.join(","), c.mode)
+                        format!("{} [{}{cap}{hb}{excl}]", c.globs.join(","), c.mode)
                     }
                 })
                 .collect();
@@ -246,6 +247,16 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
                 parent_note,
                 build_note,
                 claim_str
+            ));
+        }
+    }
+
+    if !snap.resource_queues.is_empty() {
+        out.push_str("\n### Resource Queues\n");
+        for q in &snap.resource_queues {
+            out.push_str(&format!(
+                "- `{}`: **{}** [{} cap={}]\n",
+                q.resource, q.agent_id, q.status, q.capacity
             ));
         }
     }
