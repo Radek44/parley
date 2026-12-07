@@ -181,11 +181,12 @@ pub fn build_brief_with_meta(
         }
     }
 
-    // Messages since cursor.
+    // Messages since cursor (excluding seqs already delivered and marked read in message_reads).
+    let read_seqs = store.list_read_message_seqs(&req.agent_id, cursor)?;
     let all_new_msgs = store.list_messages_since(cursor)?;
     let relevant_msgs: Vec<Message> = all_new_msgs
         .into_iter()
-        .filter(|m| is_message_relevant(m, &req.agent_id))
+        .filter(|m| is_message_relevant(m, &req.agent_id) && !read_seqs.contains(&m.seq))
         .collect();
 
     let mut tier1_blockers: Vec<BriefMessage> = Vec::new();
@@ -357,12 +358,16 @@ pub fn build_brief_with_meta(
         git.is_some(),
     )?;
 
+    let mut delivered_msg_seqs: Vec<i64> = tier1_blockers.iter().map(|m| m.seq).collect();
+    let mut omitted_msg_seqs: Vec<i64> = Vec::new();
+
     let mut resp = BriefResponse {
         project_id: req.project_id.clone(),
         agent_id: req.agent_id.clone(),
         mode: mode.clone(),
         cursor,
         next_cursor: latest_seq,
+        unread_remaining: 0,
         estimated_tokens: 0,
         truncated: false,
         omitted: BTreeMap::new(),
@@ -425,9 +430,11 @@ pub fn build_brief_with_meta(
     for msg in tier2_direct {
         let cost = estimate_json_tokens(&msg);
         if used_tokens + cost <= max_tokens || resp.unread_messages.is_empty() {
+            delivered_msg_seqs.push(msg.seq);
             resp.unread_messages.push(msg);
             used_tokens += cost;
         } else {
+            omitted_msg_seqs.push(msg.seq);
             *resp.omitted.entry("messages".to_string()).or_insert(0) += 1;
         }
     }
@@ -482,10 +489,12 @@ pub fn build_brief_with_meta(
     // Tier 4a: Broadcast / topic messages.
     for msg in tier4_broadcast {
         let cost = estimate_json_tokens(&msg);
-        if used_tokens + cost <= max_tokens {
+        if used_tokens + cost <= max_tokens || resp.unread_messages.is_empty() {
+            delivered_msg_seqs.push(msg.seq);
             resp.unread_messages.push(msg);
             used_tokens += cost;
         } else {
+            omitted_msg_seqs.push(msg.seq);
             *resp.omitted.entry("messages".to_string()).or_insert(0) += 1;
         }
     }
@@ -537,6 +546,13 @@ pub fn build_brief_with_meta(
         }
     }
 
+    resp.unread_remaining = omitted_msg_seqs.len();
+    let safe_next_cursor = if let Some(&min_omitted) = omitted_msg_seqs.iter().min() {
+        (min_omitted - 1).max(cursor)
+    } else {
+        latest_seq.max(cursor)
+    };
+    resp.next_cursor = safe_next_cursor;
     resp.truncated = !resp.omitted.is_empty();
     resp.estimated_tokens = estimate_json_tokens(&resp);
 
@@ -572,8 +588,17 @@ pub fn build_brief_with_meta(
         empty_brief,
     };
 
-    if req.ack && latest_seq > cursor {
-        store.advance_cursor(&req.agent_id, latest_seq)?;
+    if req.ack {
+        if omitted_msg_seqs.is_empty() {
+            if latest_seq > cursor {
+                store.advance_cursor(&req.agent_id, latest_seq)?;
+                store.prune_message_reads(&req.agent_id, latest_seq)?;
+            }
+        } else {
+            let applied =
+                store.ack_delivered_messages(&req.agent_id, &delivered_msg_seqs, latest_seq)?;
+            resp.next_cursor = applied;
+        }
     }
 
     if mode == "full" {
@@ -861,9 +886,14 @@ fn canonical_str(p: &str) -> String {
 /// Renders `BriefResponse` as compact, high-signal Markdown.
 pub fn format_brief_markdown(b: &BriefResponse) -> String {
     let mut out = String::new();
+    let rem_note = if b.unread_remaining > 0 {
+        format!(" | {} unread remaining", b.unread_remaining)
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "## parley brief (`{}` | project: `{}` | mode: `{}` | cursor: {} -> {} | ~{} tokens)\n",
-        b.agent_id, b.project_id, b.mode, b.cursor, b.next_cursor, b.estimated_tokens
+        "## parley brief (`{}` | project: `{}` | mode: `{}` | cursor: {} -> {} | ~{} tokens{})\n",
+        b.agent_id, b.project_id, b.mode, b.cursor, b.next_cursor, b.estimated_tokens, rem_note
     ));
 
     if !b.pinned_facts.is_empty() {

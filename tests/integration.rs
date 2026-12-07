@@ -4342,3 +4342,200 @@ fn test_claim_ttl_preserved_renewed_by_writes_and_outlives_short_session() {
         .unwrap();
     assert_eq!(cw["status"], "active", "msg should keep claim alive: {cw}");
 }
+
+#[test]
+fn test_truncated_brief_and_wait_never_drop_unread_messages() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    // Peer joins at cursor 0.
+    assert_eq!(run_parley(&repo, &["--agent", "reader", "brief"]).0, 0);
+
+    // Alice posts several direct and broadcast messages with long bodies so max_tokens truncates.
+    for i in 1..=4 {
+        let body = format!(
+            "MSG_ITEM_{i}: {}",
+            "detailed context payload for truncation test ".repeat(8)
+        );
+        assert_eq!(
+            run_parley(
+                &repo,
+                &["--agent", "alice", "msg", "--to", "@reader", &body]
+            )
+            .0,
+            0
+        );
+    }
+
+    // First brief with small token budget returns only a subset and reports unread_remaining.
+    let (code, b1_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "reader",
+            "brief",
+            "--mode",
+            "delta",
+            "--max-tokens",
+            "180",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let b1: Value = serde_json::from_str(&b1_out).unwrap();
+    assert_eq!(b1["truncated"], true, "{b1}");
+    assert!(b1["unread_remaining"].as_u64().unwrap() > 0, "{b1}");
+    let mut seen: Vec<String> = b1["unread_messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap().to_string())
+        .collect();
+    assert!(seen.len() < 4, "expected truncation: {b1}");
+
+    // Also verify markdown header surfaces `unread remaining` (use --no-ack so JSON pass below still gets remaining items).
+    let (code, md1, _) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "reader",
+            "brief",
+            "--mode",
+            "delta",
+            "--max-tokens",
+            "180",
+            "--no-ack",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(md1.contains("unread remaining"), "{md1}");
+
+    // Full-budget follow-up brief collects the rest with no loss and no duplicates.
+    let (code, b2_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "reader",
+            "brief",
+            "--mode",
+            "delta",
+            "--max-tokens",
+            "5000",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let b2: Value = serde_json::from_str(&b2_out).unwrap();
+    for m in b2["unread_messages"].as_array().unwrap() {
+        let body = m["body"].as_str().unwrap().to_string();
+        assert!(!seen.contains(&body), "duplicate delivered: {body}");
+        seen.push(body);
+    }
+    let (code, b_md_check, _) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "reader", "brief", "--mode", "delta",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        serde_json::from_str::<Value>(&b_md_check).unwrap()["unread_messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    for i in 1..=4 {
+        assert!(
+            seen.iter()
+                .any(|s| s.starts_with(&format!("MSG_ITEM_{i}:"))),
+            "missing message {i} across truncated + follow-up briefs; seen={seen:?}"
+        );
+    }
+
+    // `wait --on-handoff` and `wait --thread` must NOT advance cursor past unreturned messages.
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "alice",
+                "msg",
+                "--to",
+                "@reader",
+                "--thread",
+                "t-other",
+                "UNRETURNED_OTHER_THREAD",
+            ]
+        )
+        .0,
+        0
+    );
+
+    let repo_clone = repo.clone();
+    let poster = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(
+            run_parley(
+                &repo_clone,
+                &[
+                    "--agent",
+                    "alice",
+                    "msg",
+                    "--to",
+                    "@reader",
+                    "--thread",
+                    "t-target",
+                    "RETURNED_TARGET_THREAD",
+                ]
+            )
+            .0,
+            0
+        );
+    });
+
+    let (code, wait_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "reader",
+            "wait",
+            "--thread",
+            "t-target",
+            "--timeout",
+            "5",
+        ],
+    );
+    poster.join().unwrap();
+    assert_eq!(code, 0, "stderr={err}");
+    let wait_val: Value = serde_json::from_str(&wait_out).unwrap();
+    assert_eq!(wait_val["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(wait_val["messages"][0]["body"], "RETURNED_TARGET_THREAD");
+
+    // Reader's next brief must still see UNRETURNED_OTHER_THREAD (and not duplicate RETURNED_TARGET_THREAD).
+    let (code, b3_out, err) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "reader", "brief", "--mode", "delta",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let b3: Value = serde_json::from_str(&b3_out).unwrap();
+    let bodies3: Vec<&str> = b3["unread_messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert!(
+        bodies3.contains(&"UNRETURNED_OTHER_THREAD"),
+        "wait swallowed earlier unreturned message: {bodies3:?}"
+    );
+    assert!(
+        !bodies3.contains(&"RETURNED_TARGET_THREAD"),
+        "already returned wait message duplicated: {bodies3:?}"
+    );
+}

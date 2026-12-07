@@ -641,8 +641,11 @@ impl Engine {
             on_handoff,
             self.repo_root(),
         )?;
-        if res.woke_up && res.latest_seq > seq {
-            self.store.advance_cursor(&agent_id, res.latest_seq)?;
+        if res.woke_up && !res.messages.is_empty() {
+            let delivered_seqs: Vec<i64> = res.messages.iter().map(|m| m.seq).collect();
+            let max_returned = *delivered_seqs.iter().max().unwrap_or(&seq);
+            self.store
+                .ack_delivered_messages(&agent_id, &delivered_seqs, max_returned)?;
         }
         Ok(res)
     }

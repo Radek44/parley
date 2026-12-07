@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Scoped pointer to a shared reference document (`[[docs]]` in `.parley/config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DocRef {
@@ -362,6 +366,8 @@ pub struct BriefResponse {
     pub mode: String,
     pub cursor: i64,
     pub next_cursor: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unread_remaining: usize,
     pub estimated_tokens: usize,
     pub truncated: bool,
     pub omitted: BTreeMap<String, usize>,

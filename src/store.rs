@@ -510,6 +510,12 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry(ts);
             CREATE INDEX IF NOT EXISTS idx_telemetry_agent ON telemetry(agent_id, ts);
+
+            CREATE TABLE IF NOT EXISTS message_reads (
+              agent_id TEXT NOT NULL,
+              seq      INTEGER NOT NULL,
+              PRIMARY KEY (agent_id, seq)
+            );
             "#,
         )?;
 
@@ -2673,6 +2679,69 @@ impl Store {
         Ok(())
     }
 
+    pub fn list_read_message_seqs(
+        &self,
+        agent_id: &str,
+        after_seq: i64,
+    ) -> Result<BTreeSet<i64>, AppError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT seq FROM message_reads WHERE agent_id = ?1 AND seq > ?2")?;
+        let rows = stmt
+            .query_map(params![agent_id, after_seq], |row| row.get::<_, i64>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn record_message_reads(&self, agent_id: &str, seqs: &[i64]) -> Result<(), AppError> {
+        for &seq in seqs {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO message_reads (agent_id, seq) VALUES (?1, ?2)",
+                params![agent_id, seq],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn prune_message_reads(&self, agent_id: &str, up_to_seq: i64) -> Result<(), AppError> {
+        self.conn.execute(
+            "DELETE FROM message_reads WHERE agent_id = ?1 AND seq <= ?2",
+            params![agent_id, up_to_seq],
+        )?;
+        Ok(())
+    }
+
+    /// Records individually delivered message seqs as read and advances `cursors.last_seq`
+    /// only up to `min(unread relevant seq) - 1` (bounded by `max_candidate_seq`) so omitted
+    /// or concurrent unreturned messages are never marked read.
+    pub fn ack_delivered_messages(
+        &self,
+        agent_id: &str,
+        delivered_seqs: &[i64],
+        max_candidate_seq: i64,
+    ) -> Result<i64, AppError> {
+        self.record_message_reads(agent_id, delivered_seqs)?;
+        let current_cursor = self.get_cursor(agent_id)?;
+        let ceiling = max_candidate_seq.max(current_cursor);
+        let read_seqs = self.list_read_message_seqs(agent_id, current_cursor)?;
+        let min_unread = self
+            .list_messages_since(current_cursor)?
+            .into_iter()
+            .filter(|m| m.seq <= ceiling)
+            .filter(|m| is_message_relevant_for(m, agent_id) && !read_seqs.contains(&m.seq))
+            .map(|m| m.seq)
+            .min();
+        let safe_cursor = match min_unread {
+            Some(seq) => (seq - 1).max(current_cursor),
+            None => ceiling,
+        };
+        if safe_cursor > current_cursor {
+            self.advance_cursor(agent_id, safe_cursor)?;
+            self.prune_message_reads(agent_id, safe_cursor)?;
+        }
+        Ok(safe_cursor)
+    }
+
     pub fn latest_seq(&self) -> Result<i64, AppError> {
         let seq: Option<i64> = self
             .conn
@@ -2698,8 +2767,10 @@ impl Store {
         let cursor = self.get_cursor(agent_id)?;
         let latest = self.latest_seq()?;
         let direct_msgs = if latest > cursor {
+            let read_seqs = self.list_read_message_seqs(agent_id, cursor)?;
             self.list_messages_since(cursor)?
                 .into_iter()
+                .filter(|m| !read_seqs.contains(&m.seq))
                 .filter(|m| {
                     m.from != agent_id
                         && m.to
@@ -2877,6 +2948,19 @@ impl Store {
         let path = self.store_dir.join("brief.md");
         let _ = atomic_write(&path, md.as_bytes());
     }
+}
+
+pub fn is_message_relevant_for(m: &Message, agent_id: &str) -> bool {
+    if m.from == agent_id {
+        return false;
+    }
+    m.to.iter().any(|t| {
+        let trimmed = t.trim();
+        trimmed == "#all"
+            || trimmed.starts_with('#')
+            || trimmed == format!("@{agent_id}")
+            || trimmed == agent_id
+    })
 }
 
 fn normalize_doc_refs(list: &[String], repo_root: Option<&Path>) -> Result<Vec<String>, AppError> {
