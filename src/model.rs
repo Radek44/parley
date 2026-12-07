@@ -62,6 +62,8 @@ pub struct Claim {
     pub intent: Option<String>,
     /// `"active"` | `"stale"` | `"expired"` | `"released"` | `"stolen"`
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<i64>,
     pub created_at: String,
     pub lease_expires_at: String,
 }

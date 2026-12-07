@@ -395,6 +395,7 @@ impl Store {
               mode             TEXT NOT NULL CHECK (mode IN ('exclusive', 'shared')),
               intent           TEXT,
               status           TEXT NOT NULL,
+              ttl_seconds      INTEGER,
               created_at       TEXT NOT NULL,
               lease_expires_at TEXT NOT NULL
             );
@@ -513,6 +514,7 @@ impl Store {
         )?;
 
         // Idempotent column migrations for any older v0.1 DBs.
+        self.ensure_column("claims", "ttl_seconds", "INTEGER")?;
         self.ensure_column("tasks", "kind", "TEXT NOT NULL DEFAULT 'task'")?;
         self.ensure_column("tasks", "scope_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("tasks", "repro_cmd", "TEXT")?;
@@ -601,10 +603,6 @@ impl Store {
                 "UPDATE sessions SET status = 'expired' WHERE agent_id = ?1",
                 params![agent_id],
             )?;
-            self.conn.execute(
-                "UPDATE claims SET status = 'expired' WHERE agent_id = ?1 AND status IN ('active', 'stale')",
-                params![agent_id],
-            )?;
             self.append_event(
                 "system",
                 "session.expired",
@@ -618,6 +616,32 @@ impl Store {
             params![cutoff],
         )?;
 
+        Ok(())
+    }
+
+    /// Renews active/stale claims for `agent_id` using each claim's stored `ttl_seconds`
+    /// (falling back to config default), without ever shortening an existing longer lease.
+    fn renew_agent_claims(&self, agent_id: &str, now: DateTime<Utc>) -> Result<(), AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, lease_expires_at, ttl_seconds FROM claims WHERE agent_id = ?1 AND status IN ('active', 'stale')",
+        )?;
+        let rows: Vec<(String, String, Option<i64>)> = stmt
+            .query_map(params![agent_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let default_ttl = self.config.leases.claim_ttl_seconds.max(1);
+        for (id, cur_exp_str, claim_ttl) in rows {
+            let ttl = claim_ttl.unwrap_or(default_ttl).max(1);
+            let candidate = now + Duration::seconds(ttl);
+            let current = parse_ts(&cur_exp_str).unwrap_or(now);
+            let new_exp = current.max(candidate);
+            self.conn.execute(
+                "UPDATE claims SET lease_expires_at = ?1, status = 'active' WHERE id = ?2",
+                params![fmt_ts(new_exp), id],
+            )?;
+        }
         Ok(())
     }
 
@@ -786,12 +810,7 @@ impl Store {
         )?;
 
         if renew_claims {
-            let claim_exp =
-                fmt_ts(now + Duration::seconds(self.config.leases.claim_ttl_seconds.max(1)));
-            self.conn.execute(
-                "UPDATE claims SET lease_expires_at = ?1, status = 'active' WHERE agent_id = ?2 AND status IN ('active', 'stale')",
-                params![claim_exp, agent_id],
-            )?;
+            self.renew_agent_claims(agent_id, now)?;
         }
 
         if let Some((from, to)) = &branch_change {
@@ -902,6 +921,9 @@ impl Store {
              WHERE agent_id = ?3 AND status = 'active' AND worktree = ?4 AND branch IS ?5",
             params![fmt_ts(now), exp, agent_id, worktree, branch],
         )?;
+        if n > 0 {
+            self.renew_agent_claims(agent_id, now)?;
+        }
         Ok(n > 0)
     }
 
@@ -949,9 +971,9 @@ impl Store {
         self.sweep_leases(now)?;
 
         let sql = if include_inactive {
-            "SELECT id, agent_id, worktree, globs_json, mode, intent, status, created_at, lease_expires_at FROM claims ORDER BY created_at DESC"
+            "SELECT id, agent_id, worktree, globs_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at FROM claims ORDER BY created_at DESC"
         } else {
-            "SELECT id, agent_id, worktree, globs_json, mode, intent, status, created_at, lease_expires_at FROM claims WHERE status IN ('active', 'stale') ORDER BY created_at DESC"
+            "SELECT id, agent_id, worktree, globs_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at FROM claims WHERE status IN ('active', 'stale') ORDER BY created_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
@@ -966,8 +988,9 @@ impl Store {
                     mode: row.get(4)?,
                     intent: row.get(5)?,
                     status: row.get(6)?,
-                    created_at: row.get(7)?,
-                    lease_expires_at: row.get(8)?,
+                    ttl_seconds: row.get(7)?,
+                    created_at: row.get(8)?,
+                    lease_expires_at: row.get(9)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1176,28 +1199,34 @@ impl Store {
             }
         }
 
-        let ttl = req
-            .ttl_seconds
-            .unwrap_or(self.config.leases.claim_ttl_seconds)
-            .max(1);
+        let default_ttl = self.config.leases.claim_ttl_seconds.max(1);
         let now_str = fmt_ts(now);
-        let exp_str = fmt_ts(now + Duration::seconds(ttl));
         let globs_json = serde_json::to_string(&norm_globs)
             .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
 
-        let existing_same: Option<String> = self
+        let existing_same: Option<(String, Option<i64>, String, String)> = self
             .conn
             .query_row(
-                "SELECT id FROM claims WHERE agent_id = ?1 AND globs_json = ?2 AND mode = ?3 AND status IN ('active', 'stale') LIMIT 1",
+                "SELECT id, ttl_seconds, lease_expires_at, created_at FROM claims WHERE agent_id = ?1 AND globs_json = ?2 AND mode = ?3 AND status IN ('active', 'stale') LIMIT 1",
                 params![req.agent_id, globs_json, mode],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
 
-        let claim = if let Some(existing_id) = existing_same {
+        let claim = if let Some((existing_id, existing_ttl, existing_exp_str, created_at)) =
+            existing_same
+        {
+            let ttl = req
+                .ttl_seconds
+                .or(existing_ttl)
+                .unwrap_or(default_ttl)
+                .max(1);
+            let candidate = now + Duration::seconds(ttl);
+            let existing_exp = parse_ts(&existing_exp_str).unwrap_or(now);
+            let exp_str = fmt_ts(existing_exp.max(candidate));
             self.conn.execute(
-                "UPDATE claims SET status = 'active', intent = COALESCE(?2, intent), lease_expires_at = ?3, worktree = ?4 WHERE id = ?1",
-                params![existing_id, req.intent, exp_str, req.worktree],
+                "UPDATE claims SET status = 'active', intent = COALESCE(?2, intent), lease_expires_at = ?3, worktree = ?4, ttl_seconds = ?5 WHERE id = ?1",
+                params![existing_id, req.intent, exp_str, req.worktree, ttl],
             )?;
             Claim {
                 id: existing_id,
@@ -1207,14 +1236,17 @@ impl Store {
                 mode,
                 intent: req.intent,
                 status: "active".to_string(),
-                created_at: now_str,
+                ttl_seconds: Some(ttl),
+                created_at,
                 lease_expires_at: exp_str,
             }
         } else {
+            let ttl = req.ttl_seconds.unwrap_or(default_ttl).max(1);
+            let exp_str = fmt_ts(now + Duration::seconds(ttl));
             let id = new_ulid();
             self.conn.execute(
-                "INSERT INTO claims (id, agent_id, worktree, globs_json, mode, intent, status, created_at, lease_expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8)",
-                params![id, req.agent_id, req.worktree, globs_json, mode, req.intent, now_str, exp_str],
+                "INSERT INTO claims (id, agent_id, worktree, globs_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9)",
+                params![id, req.agent_id, req.worktree, globs_json, mode, req.intent, ttl, now_str, exp_str],
             )?;
             self.append_event(
                 &req.agent_id,
@@ -1230,6 +1262,7 @@ impl Store {
                 mode,
                 intent: req.intent,
                 status: "active".to_string(),
+                ttl_seconds: Some(ttl),
                 created_at: now_str,
                 lease_expires_at: exp_str,
             }
