@@ -1495,6 +1495,7 @@ impl Store {
             acceptance,
             doc_refs,
             durable,
+            durable_path: None,
             updated_at,
             updated_by: req.updated_by,
         })
@@ -1634,6 +1635,7 @@ impl Store {
             supersedes_id: prev_active_id,
             superseded_by: None,
             durable: req.durable,
+            durable_path: None,
             created_at,
         })
     }
@@ -1945,6 +1947,7 @@ impl Store {
             max_rounds,
             status: "open".to_string(),
             durable: req.durable,
+            durable_path: None,
             created_at: created_at.clone(),
             updated_at: created_at,
         })
@@ -2436,6 +2439,7 @@ impl Store {
             risks,
             status: "pending".to_string(),
             durable: req.durable,
+            durable_path: None,
             created_at: created_at.clone(),
             accepted_by: None,
         };
@@ -2884,6 +2888,7 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         acceptance: row.get(8)?,
         doc_refs: serde_json::from_str(&doc_refs_json).unwrap_or_default(),
         durable: dur != 0,
+        durable_path: None,
         updated_at: row.get(11)?,
         updated_by: row.get(12)?,
     })
@@ -2907,6 +2912,7 @@ fn row_to_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<Fact> {
         supersedes_id: row.get(8)?,
         superseded_by: row.get(9)?,
         durable: dur != 0,
+        durable_path: None,
         created_at: row.get(11)?,
     })
 }
@@ -2948,6 +2954,7 @@ fn row_to_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
         max_rounds: row.get(10)?,
         status: row.get(11)?,
         durable: dur != 0,
+        durable_path: None,
         created_at: row.get(13)?,
         updated_at: row.get(14)?,
     })
