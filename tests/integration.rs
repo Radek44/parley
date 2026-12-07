@@ -2915,7 +2915,7 @@ fn test_setup_global_rules_and_claude_hooks_roundtrip() {
     assert!(settings["hooks"]["Stop"].is_array());
     assert!(settings["hooks"]["SessionEnd"].is_array());
     let pre_tool = settings["hooks"]["PreToolUse"].as_array().unwrap();
-    assert_eq!(pre_tool.len(), 2, "{pre_tool:?}");
+    assert_eq!(pre_tool.len(), 3, "{pre_tool:?}");
 
     let (code, doc_out, _) = run_parley(
         tmp.path(),
@@ -6410,4 +6410,134 @@ fn test_blocked_session_notification_hook_preserves_claims_and_clears_on_progres
             .len(),
         0
     );
+}
+
+#[test]
+fn test_pre_tool_hook_action_claims_check_alias_and_intent_messages() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_plain_repo(&dir);
+
+    let (c, _, err) = run_parley(
+        &repo,
+        &["init", "--agent", "worker", "--harness", "claude-code"],
+    );
+    assert_eq!(c, 0, "init failed: {err}");
+    let (c, _, err) = run_parley(
+        &repo,
+        &["--agent", "worker", "--harness", "claude-code", "brief"],
+    );
+    assert_eq!(c, 0, "worker brief failed: {err}");
+    let (c, _, err) = run_parley(&repo, &["--agent", "coord", "--harness", "codex", "brief"]);
+    assert_eq!(c, 0, "coord brief failed: {err}");
+
+    // Nothing unread or newly claimed -> `hook pre-tool` is completely silent.
+    let (c, pre_empty, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "worker",
+            "--harness",
+            "claude-code",
+            "hook",
+            "pre-tool",
+        ],
+    );
+    assert_eq!(c, 0, "pre-tool empty failed: {err}");
+    assert!(
+        pre_empty.trim().is_empty(),
+        "expected silent output, got: {pre_empty}"
+    );
+
+    // Peer claims an action key and sends a `kind=intent` announcement.
+    let (c, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "coord",
+            "claim",
+            "action:merge-queue/pr-42",
+            "--ttl",
+            "60",
+            "--intent",
+            "submitting PR 42",
+        ],
+    );
+    assert_eq!(c, 0, "action claim failed: {err}");
+    let (c, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "coord",
+            "msg",
+            "--to",
+            "worker",
+            "--kind",
+            "intent",
+            "Taking merge-queue for PR 42",
+        ],
+    );
+    assert_eq!(c, 0, "intent msg failed: {err}");
+
+    // Now `hook pre-tool` alerts on both the intent message and the new claim without advancing cursor.
+    let (c, pre_alert, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "worker",
+            "--harness",
+            "claude-code",
+            "hook",
+            "pre-tool",
+        ],
+    );
+    assert_eq!(c, 0, "pre-tool alert failed: {err}");
+    assert!(
+        pre_alert.contains("PARLEY PRE-TOOL:")
+            && pre_alert.contains("Taking merge-queue for PR 42")
+            && pre_alert.contains("action:merge-queue/pr-42"),
+        "expected unread intent & new claim in pre-tool alert, got:\n{pre_alert}"
+    );
+
+    // `claim --check` (alias for `--check-only`) detects the action conflict without creating a claim.
+    let (c, check_json_s, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "worker",
+            "claim",
+            "--check",
+            "action:Merge-Queue/PR-42",
+        ],
+    );
+    assert_eq!(c, 0, "claim --check failed: {err}");
+    let check_json: Value = serde_json::from_str(&check_json_s).unwrap();
+    assert!(check_json.get("claim").is_none());
+    assert_eq!(check_json["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        check_json["conflicts"][0]["overlapping_globs"][0],
+        "action:merge-queue/pr-42"
+    );
+
+    // Worker still gets the unread `intent` message on its next `brief` (hook did not ack it).
+    let (c, brief_json_s, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "worker",
+            "--harness",
+            "claude-code",
+            "brief",
+            "--mode",
+            "delta",
+        ],
+    );
+    assert_eq!(c, 0, "worker delta brief failed: {err}");
+    let brief_json: Value = serde_json::from_str(&brief_json_s).unwrap();
+    let msgs = brief_json["unread_messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["kind"], "intent");
 }

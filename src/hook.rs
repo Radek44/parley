@@ -296,6 +296,64 @@ pub fn run_hook_pre_edit(
     Ok(out)
 }
 
+/// Silent-when-solo PreToolUse hook for shell/MCP tools: checks unread direct messages,
+/// intents/requests/blockers, and new peer exclusive claims without advancing the cursor.
+pub fn run_hook_pre_tool(
+    cwd: &Path,
+    store_override: Option<&Path>,
+    agent: Option<&str>,
+    harness: Option<&str>,
+) -> Result<String, AppError> {
+    let git = detect_git_context(cwd);
+    let (enabled, has_db) = is_parley_enabled_without_creating(cwd, git.as_ref(), store_override)?;
+    if !enabled || !has_db {
+        return Ok(String::new());
+    }
+    let engine = Engine::open_for_cli(cwd, store_override)?;
+    let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    let _ = engine.store.clear_session_blocked(&agent_id);
+    let upgrade_warn = engine
+        .store
+        .upgrade_notice_for_current_build()
+        .ok()
+        .flatten();
+    match engine.store.compute_pre_tool_alert(&agent_id)? {
+        Some(alert) => {
+            let mut out = format!("PARLEY PRE-TOOL: {alert}\n");
+            if let Some(w) = upgrade_warn {
+                out.push_str(&format!("PARLEY UPGRADE: {w}\n"));
+            }
+            engine.record_telemetry(TelemetryRecord::simple(
+                "hook",
+                "hook.pre_tool",
+                Some(&agent_id),
+                Some(&norm_h),
+                0,
+                estimate_tokens(&out),
+                "warning",
+            ));
+            Ok(out)
+        }
+        None => {
+            engine.record_telemetry(
+                TelemetryRecord::simple(
+                    "hook",
+                    "hook.pre_tool",
+                    Some(&agent_id),
+                    Some(&norm_h),
+                    0,
+                    0,
+                    "silent",
+                )
+                .with_signal("silent_hook_checks", 1),
+            );
+            Ok(upgrade_warn
+                .map(|w| format!("PARLEY UPGRADE: {w}\n"))
+                .unwrap_or_default())
+        }
+    }
+}
+
 /// Silent-when-solo Stop hook: surfaces unread direct messages, incoming requests, or unvoted proposals.
 pub fn run_hook_stop(
     cwd: &Path,

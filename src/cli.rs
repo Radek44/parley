@@ -203,6 +203,8 @@ pub enum HookSubcommand {
         #[arg(long)]
         block: bool,
     },
+    /// Silent-when-solo PreToolUse hook for shell/MCP calls surfacing unread intents and new peer claims
+    PreTool,
     /// Silent-when-solo Stop hook checking unread peer messages or pending handoffs
     Stop,
     /// Silent-when-solo SessionEnd hook leaving the session and releasing claims
@@ -345,7 +347,7 @@ pub struct ClaimArgs {
     pub force: bool,
     #[arg(long)]
     pub strict: bool,
-    #[arg(long)]
+    #[arg(long, alias = "check")]
     pub check_only: bool,
 }
 
@@ -774,6 +776,9 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     file.as_deref(),
                     block,
                 )?,
+                HookSubcommand::PreTool => {
+                    crate::hook::run_hook_pre_tool(cwd, store, agent, harness)?
+                }
                 HookSubcommand::Stop => crate::hook::run_hook_stop(cwd, store, agent, harness)?,
                 HookSubcommand::SessionEnd => {
                     crate::hook::run_hook_session_end(cwd, store, agent, harness)?

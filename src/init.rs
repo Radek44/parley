@@ -30,6 +30,7 @@ description: Coordinate work across independent agents (Claude Code, Codex, Anti
    - **Pin CLI Identity Once Per Shell**: Run `eval "$(parley whoami --export)"` (or set `PARLEY_AGENT_ID` / `PARLEY_HARNESS`) so later CLI calls keep one consistent identity.
 2. **Before Editing or Exclusive Runs**: Acquire a claim with `parley_claim` (supports repo globs, `lane:<slug>`, and `resource:<slug>`). Respect active exclusive conflicts and `lane_warnings`.
    - **Own Namespace Needs No Claim**: Do not claim files solely inside your own namespace (e.g., `.parley/handoffs/<agent>-*` or private scratch files).
+   - **Action Claims Before One-Shot Side Effects**: Before external one-shot actions (merge-queue submit, deploy, release), check with `parley claim --check action:<key>`, take a short-lease claim (`action:<key>`), or send `kind="intent"`.
    - **Scoped Command Locks**: Prefer `parley with-lock resource:<gate> -- <cmd...>` when wrapping test gates or shared commands so locks release automatically on exit.
    - **Shared Worktree Commits**: When sharing one working tree with peers, acquire `parley_claim` on `resource:git-commit` (or use `parley with-lock`) before staging/committing, stage only your lane's files (`git add <your-lane-files>`), and include any durable `.parley/` changes you promoted so the tree stays clean.
 3. **Share Truths, Requests & Consensus**:

@@ -1398,7 +1398,7 @@ fn tool_definitions() -> Value {
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
                     "to": { "type": "array", "items": { "type": "string" } },
-                    "kind": { "type": "string", "enum": ["info", "question", "warning", "request", "blocker"] },
+                    "kind": { "type": "string", "enum": ["info", "question", "warning", "request", "blocker", "intent"] },
                     "body": { "type": "string" },
                     "refs": { "type": "array", "items": { "type": "string" } },
                     "thread_id": { "type": "string" },
