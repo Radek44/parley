@@ -126,6 +126,11 @@ pub fn run_hook_pre_edit(
 
     let engine = Engine::open_for_cli(cwd, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    let upgrade_warn = engine
+        .store
+        .upgrade_notice_for_current_build()
+        .ok()
+        .flatten();
     let res = match engine.claim(
         agent,
         harness,
@@ -173,7 +178,9 @@ pub fn run_hook_pre_edit(
             )
             .with_signal("silent_hook_checks", 1),
         );
-        return Ok(String::new());
+        return Ok(upgrade_warn
+            .map(|w| format!("PARLEY UPGRADE: {w}\n"))
+            .unwrap_or_default());
     }
     let owners: Vec<String> = res
         .conflicts
@@ -187,10 +194,13 @@ pub fn run_hook_pre_edit(
             )
         })
         .collect();
-    let out = format!(
+    let mut out = format!(
         "PARLEY CONFLICT: active exclusive claim(s) overlap this file — {}\n",
         owners.join("; ")
     );
+    if let Some(w) = upgrade_warn {
+        out.push_str(&format!("PARLEY UPGRADE: {w}\n"));
+    }
     engine.record_telemetry(
         TelemetryRecord::simple(
             "hook",
@@ -220,9 +230,17 @@ pub fn run_hook_stop(
     }
     let engine = Engine::open_for_cli(cwd, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    let upgrade_warn = engine
+        .store
+        .upgrade_notice_for_current_build()
+        .ok()
+        .flatten();
     match engine.inbox_hint(agent, harness)? {
         Some(hint) => {
-            let out = format!("PARLEY INBOX: {hint}\n");
+            let mut out = format!("PARLEY INBOX: {hint}\n");
+            if let Some(w) = upgrade_warn {
+                out.push_str(&format!("PARLEY UPGRADE: {w}\n"));
+            }
             engine.record_telemetry(
                 TelemetryRecord::simple(
                     "hook",
@@ -250,7 +268,9 @@ pub fn run_hook_stop(
                 )
                 .with_signal("silent_hook_checks", 1),
             );
-            Ok(String::new())
+            Ok(upgrade_warn
+                .map(|w| format!("PARLEY UPGRADE: {w}\n"))
+                .unwrap_or_default())
         }
     }
 }

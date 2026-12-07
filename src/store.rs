@@ -270,6 +270,8 @@ pub struct WaitResult {
     pub released_claims: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<Handoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_notice: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -349,6 +351,33 @@ impl Store {
             }
         };
 
+        let has_meta: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if has_meta {
+            let min_req: Option<u32> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'min_compatible_schema'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.parse::<u32>().ok());
+            if let Some(req) = min_req {
+                if req > crate::SCHEMA_VERSION {
+                    return Err(AppError::InvalidInput(format!(
+                        "store requires schema v{req}, but this parley build ({}) supports up to schema v{}; restart this session on the upgraded binary",
+                        crate::build_version(),
+                        crate::SCHEMA_VERSION
+                    )));
+                }
+            }
+        }
+
         let store = Self {
             conn,
             store_dir: store_dir.to_path_buf(),
@@ -356,6 +385,7 @@ impl Store {
             journal_mode,
         };
         store.init_schema()?;
+        store.record_build_upgrade_check()?;
         Ok(store)
     }
 
@@ -579,7 +609,74 @@ impl Store {
             .unwrap_or(0);
         let target_schema = existing_schema.max(crate::SCHEMA_VERSION);
         self.set_meta("schema_version", &target_schema.to_string())?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('min_compatible_schema', '1')",
+            [],
+        )?;
         Ok(())
+    }
+
+    fn record_build_upgrade_check(&self) -> Result<(), AppError> {
+        let cur_build = crate::build_version();
+        let cur_rank = crate::build_rank();
+        let prev_build = self.get_meta("latest_build")?;
+        let prev_rank = self.get_meta("latest_build_rank")?;
+
+        match (prev_build, prev_rank) {
+            (None, _) => {
+                self.set_meta("latest_build", &cur_build)?;
+                self.set_meta("latest_build_rank", &cur_rank)?;
+            }
+            (Some(pb), Some(pr)) if cur_build != pb && cur_rank > pr => {
+                self.set_meta("latest_build", &cur_build)?;
+                self.set_meta("latest_build_rank", &cur_rank)?;
+                self.append_event(
+                    "system",
+                    "parley.upgraded",
+                    None,
+                    &serde_json::json!({ "from_build": pb, "to_build": cur_build }),
+                )?;
+            }
+            (Some(pb), None) if cur_build != pb => {
+                self.set_meta("latest_build", &cur_build)?;
+                self.set_meta("latest_build_rank", &cur_rank)?;
+                self.append_event(
+                    "system",
+                    "parley.upgraded",
+                    None,
+                    &serde_json::json!({ "from_build": pb, "to_build": cur_build }),
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn upgrade_notice_for_current_build(&self) -> Result<Option<String>, AppError> {
+        let cur_build = crate::build_version();
+        let cur_rank = crate::build_rank();
+        let Some(latest_build) = self.get_meta("latest_build")? else {
+            return Ok(None);
+        };
+        let Some(latest_rank) = self.get_meta("latest_build_rank")? else {
+            return Ok(None);
+        };
+        if latest_build != cur_build && cur_rank < latest_rank {
+            Ok(Some(format!(
+                "Parley was upgraded to `{latest_build}`, and this session is on `{cur_build}`. Restart or reconnect to pick up the new build."
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn has_upgrade_event_since(&self, since_seq: i64) -> Result<bool, AppError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE seq > ?1 AND type = 'parley.upgraded'",
+            params![since_seq],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     fn ensure_column(&self, table: &str, column: &str, col_def: &str) -> Result<(), AppError> {
@@ -2415,11 +2512,16 @@ impl Store {
             } else {
                 Vec::new()
             };
+            let upgrade_notice = self.upgrade_notice_for_current_build()?;
+            let upgraded_since = latest_seq > since_seq
+                && upgrade_notice.is_some()
+                && self.has_upgrade_event_since(since_seq)?;
 
             if !messages.is_empty()
                 || proposal_changed
                 || !released_claims.is_empty()
                 || !handoffs.is_empty()
+                || upgraded_since
             {
                 return Ok(WaitResult {
                     woke_up: true,
@@ -2430,6 +2532,7 @@ impl Store {
                     proposals,
                     released_claims,
                     handoffs,
+                    upgrade_notice,
                 });
             }
 
@@ -2443,6 +2546,7 @@ impl Store {
                     proposals,
                     released_claims: Vec::new(),
                     handoffs: Vec::new(),
+                    upgrade_notice,
                 });
             }
 
