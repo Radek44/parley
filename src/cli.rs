@@ -390,6 +390,16 @@ pub enum TaskSubcommand {
     List {
         #[arg(long)]
         all: bool,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        updated_since: Option<String>,
+        #[arg(long)]
+        compact: bool,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
     },
 }
 
@@ -1060,25 +1070,78 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 record_cli_simple(&engine, agent, harness, "cli.task", &rendered, "ok", &[]);
                 Ok(rendered)
             }
-            TaskSubcommand::List { all } => {
-                let tasks = engine.store.list_tasks(all)?;
-                format_output(cli.format, &tasks, || {
-                    if tasks.is_empty() {
+            TaskSubcommand::List {
+                all,
+                owner,
+                status,
+                updated_since,
+                compact,
+                limit,
+            } => {
+                let res = engine
+                    .store
+                    .list_tasks_filtered(&crate::store::TaskListFilter {
+                        include_done: all,
+                        owner,
+                        status,
+                        updated_since,
+                        limit: (limit > 0).then_some(limit),
+                    })?;
+                let render_md = || {
+                    if res.tasks.is_empty() {
                         return "No tasks.\n".to_string();
                     }
                     let mut out = String::new();
-                    for t in &tasks {
+                    for t in &res.tasks {
                         let tag = if t.kind == "request" { "[REQ] " } else { "" };
+                        if compact {
+                            match t.owner.as_deref() {
+                                Some(o) => out.push_str(&format!(
+                                    "- `{}` {tag}[{}] {} ({o})\n",
+                                    t.id, t.status, t.title
+                                )),
+                                None => out.push_str(&format!(
+                                    "- `{}` {tag}[{}] {}\n",
+                                    t.id, t.status, t.title
+                                )),
+                            }
+                        } else {
+                            out.push_str(&format!(
+                                "- `{}` {tag}[{}] {} (owner: {})\n",
+                                t.id,
+                                t.status,
+                                t.title,
+                                t.owner.as_deref().unwrap_or("-")
+                            ));
+                        }
+                    }
+                    if res.remaining > 0 {
                         out.push_str(&format!(
-                            "- `{}` {tag}[{}] {} (owner: {})\n",
-                            t.id,
-                            t.status,
-                            t.title,
-                            t.owner.as_deref().unwrap_or("-")
+                            "... and {} more (pass --limit 0 or refine filters)\n",
+                            res.remaining
                         ));
                     }
                     out
-                })
+                };
+                if compact {
+                    let compact_rows: Vec<serde_json::Value> = res
+                        .tasks
+                        .iter()
+                        .map(|t| {
+                            serde_json::json!({
+                                "id": t.id,
+                                "kind": t.kind,
+                                "status": t.status,
+                                "owner": t.owner,
+                                "title": t.title,
+                                "updated_at": t.updated_at,
+                            })
+                        })
+                        .collect();
+                    format_output(cli.format, &compact_rows, render_md)
+                } else {
+                    format_output(cli.format, &res.tasks, render_md)
+                }
             }
         },
         Commands::Fact(args) => {
