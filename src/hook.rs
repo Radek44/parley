@@ -38,11 +38,13 @@ pub(crate) fn is_parley_enabled_without_creating(
 }
 
 /// Silent-when-solo SessionStart hook: emits Markdown brief only if the repo opted in.
+/// Defaults to `ack = false` so short headless runs do not consume unread peer messages.
 pub fn run_hook_session_start(
     cwd: &Path,
     store_override: Option<&Path>,
     agent: Option<&str>,
     harness: Option<&str>,
+    ack: bool,
 ) -> Result<String, AppError> {
     let git = detect_git_context(cwd);
     let (enabled, _) = is_parley_enabled_without_creating(cwd, git.as_ref(), store_override)?;
@@ -62,7 +64,7 @@ pub fn run_hook_session_start(
         "full".to_string(),
         None,
         None,
-        true,
+        ack,
     )?;
     let out = format_brief_markdown(&brief);
     engine.record_telemetry(TelemetryRecord::from_brief(

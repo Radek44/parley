@@ -149,8 +149,15 @@ pub struct HookArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum HookSubcommand {
-    /// Silent-when-solo SessionStart hook (prints brief only when repo is parley-enabled)
-    SessionStart,
+    /// Silent-when-solo SessionStart hook (prints brief without advancing cursor unless `--ack`)
+    SessionStart {
+        /// Advance the agent read cursor during SessionStart brief
+        #[arg(long)]
+        ack: bool,
+        /// explicitly skip advancing the cursor (default)
+        #[arg(long)]
+        no_ack: bool,
+    },
     /// Silent-when-solo PreToolUse hook checking conflicting active claims
     PreEdit {
         /// Optional file path being edited (otherwise parsed from stdin JSON tool_input)
@@ -653,8 +660,9 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             let agent = cli.agent.as_deref();
             let harness = cli.harness.as_deref();
             let out = match args.sub {
-                HookSubcommand::SessionStart => {
-                    crate::hook::run_hook_session_start(cwd, store, agent, harness)?
+                HookSubcommand::SessionStart { ack, no_ack } => {
+                    let do_ack = ack && !no_ack;
+                    crate::hook::run_hook_session_start(cwd, store, agent, harness, do_ack)?
                 }
                 HookSubcommand::PreEdit { file, block } => crate::hook::run_hook_pre_edit(
                     cwd,

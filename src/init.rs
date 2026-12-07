@@ -479,7 +479,7 @@ fn upsert_claude_hooks(
         hooks,
         "SessionStart",
         None,
-        "parley brief --harness claude-code --format md",
+        "parley brief --harness claude-code --format md --no-ack",
     );
     changed |= ensure_hook_entry(
         hooks,

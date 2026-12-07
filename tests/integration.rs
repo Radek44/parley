@@ -4066,3 +4066,140 @@ fn test_durable_writes_and_ingest_without_git_root() {
         "expected re-ingested fact: {brief_val}"
     );
 }
+
+#[test]
+fn test_session_start_hook_no_ack_and_init_hooks() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let fake_home = tmp.path().join("parley-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+
+    assert_eq!(
+        run_parley_env(&repo, &["init", "--hooks"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+    let claude_settings = std::fs::read_to_string(repo.join(".claude/settings.json")).unwrap();
+    assert!(
+        claude_settings.contains("--no-ack"),
+        "expected --no-ack in .claude/settings.json: {claude_settings}"
+    );
+
+    // Send a direct message to claude-peer.
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "codex-peer",
+                "--harness",
+                "codex",
+                "msg",
+                "--to",
+                "@claude-peer",
+                "Do not drop me",
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+
+    // Short SessionStart hook prints context WITHOUT advancing claude-peer's read cursor.
+    let (code, hook_out, err) = run_parley_env(
+        &repo,
+        &[
+            "--agent",
+            "claude-peer",
+            "--harness",
+            "claude-code",
+            "hook",
+            "session-start",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(hook_out.contains("Do not drop me"), "{hook_out}");
+
+    // Subsequent interactive delta brief still sees the message unread.
+    let (code, brief_out, err) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "claude-peer",
+            "--harness",
+            "claude-code",
+            "brief",
+            "--mode",
+            "delta",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let brief_val: Value = serde_json::from_str(&brief_out).unwrap();
+    assert!(
+        brief_val["unread_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["body"] == "Do not drop me"),
+        "expected unread message after hook session-start: {brief_val}"
+    );
+
+    // Explicit `--ack` opts in to advancing cursor.
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "codex-peer",
+                "--harness",
+                "codex",
+                "msg",
+                "--to",
+                "@claude-peer",
+                "Ack via opt-in",
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &[
+                "--agent",
+                "claude-peer",
+                "--harness",
+                "claude-code",
+                "hook",
+                "session-start",
+                "--ack",
+            ],
+            &[("PARLEY_HOME", &home_str)],
+        )
+        .0,
+        0
+    );
+    let (code, after_ack_out, _) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "claude-peer",
+            "--harness",
+            "claude-code",
+            "brief",
+            "--mode",
+            "delta",
+        ],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0);
+    let after_ack: Value = serde_json::from_str(&after_ack_out).unwrap();
+    assert!(after_ack["unread_messages"].as_array().unwrap().is_empty());
+}
