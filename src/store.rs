@@ -3052,6 +3052,16 @@ impl Store {
         Ok(seq.unwrap_or(0))
     }
 
+    pub fn count_unread_messages_for_agent(&self, agent_id: &str) -> Result<usize, AppError> {
+        let cursor = self.get_cursor(agent_id)?;
+        let read_seqs = self.list_read_message_seqs(agent_id, cursor)?;
+        let messages = self.list_messages_since(cursor)?;
+        Ok(messages
+            .iter()
+            .filter(|m| is_message_relevant_for(m, agent_id) && !read_seqs.contains(&m.seq))
+            .count())
+    }
+
     pub fn list_cursors(&self) -> Result<BTreeMap<String, i64>, AppError> {
         let mut stmt = self
             .conn

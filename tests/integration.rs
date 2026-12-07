@@ -4966,3 +4966,144 @@ fn test_sticky_mcp_identity_whoami_export_and_same_worktree_takeover_hint() {
         "expected same-worktree takeover hint mentioning stale-other and --force, got: {claim_val}"
     );
 }
+
+#[test]
+fn test_watch_unread_message_lag_lapsed_claims_and_registry_active_peers() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let home_str = home.to_string_lossy().into_owned();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Watch Lag\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(
+        run_parley_env(&repo, &["init"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+
+    // 1. Alice joins (`brief`), then Bob posts a fact (non-message event).
+    // Alice's lag stays `ok` (non-message events don't inflate lag) and spend has no `-` prefix.
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &["--agent", "alice", "brief"],
+            &[("PARLEY_HOME", &home_str)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &["--agent", "bob", "fact", "build.ok", "Green build"],
+            &[("PARLEY_HOME", &home_str)]
+        )
+        .0,
+        0
+    );
+
+    let (code, md1, err) =
+        run_parley_env(&repo, &["watch", "--once"], &[("PARLEY_HOME", &home_str)]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(
+        !md1.contains("spend `-"),
+        "spend should not carry a leading minus prefix:\n{md1}"
+    );
+    let alice_line1 = md1
+        .lines()
+        .find(|l| l.contains("**alice**"))
+        .expect("alice line in watch --once");
+    assert!(
+        alice_line1.contains("lag: `ok`"),
+        "expected lag `ok` after non-message fact event, got: {alice_line1}"
+    );
+
+    // 2. Bob sends a message to `@alice` -> lag shows `1 msg`.
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &["--agent", "bob", "msg", "--to", "@alice", "Please review"],
+            &[("PARLEY_HOME", &home_str)]
+        )
+        .0,
+        0
+    );
+    let (code, md2, err) =
+        run_parley_env(&repo, &["watch", "--once"], &[("PARLEY_HOME", &home_str)]);
+    assert_eq!(code, 0, "stderr={err}");
+    let alice_line2 = md2
+        .lines()
+        .find(|l| l.contains("**alice**"))
+        .expect("alice line in watch --once");
+    assert!(
+        alice_line2.contains("lag: `1 msg`"),
+        "expected lag `1 msg`, got: {alice_line2}"
+    );
+
+    // 3. Past session & claim TTL within stale grace: claim shows `lapsed`, discover reports 0 active_peers.
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &["--agent", "alice", "leave"],
+            &[("PARLEY_HOME", &home_str)]
+        )
+        .0,
+        0
+    );
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    std::fs::write(
+        repo.join(".parley/config.toml"),
+        "[leases]\nsession_ttl_seconds = 1\nclaim_ttl_seconds = 1\nstale_grace_seconds = 60\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &["--agent", "bob", "claim", "src/watch_me.rs"],
+            &[("PARLEY_HOME", &home_str)]
+        )
+        .0,
+        0
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    let (code, md3, err) =
+        run_parley_env(&repo, &["watch", "--once"], &[("PARLEY_HOME", &home_str)]);
+    assert_eq!(code, 0, "stderr={err}");
+    let bob_line = md3
+        .lines()
+        .find(|l| l.contains("**bob**"))
+        .expect("bob line in watch --once");
+    assert!(
+        bob_line.contains("lapsed]"),
+        "expected lapsed claim indicator for stale claim, got: {bob_line}"
+    );
+
+    let (code, disc_out, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "discover"],
+        &[("PARLEY_HOME", &home_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let projects: Value = serde_json::from_str(&disc_out).unwrap();
+    let repo_canon = std::fs::canonicalize(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let entry = projects
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["repo_root"] == repo_canon)
+        .expect("repo entry in discover");
+    assert_eq!(
+        entry["active_peers"], 0,
+        "lapsed sessions within grace should not count as active_peers: {entry}"
+    );
+}
