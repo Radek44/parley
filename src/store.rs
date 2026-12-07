@@ -307,6 +307,22 @@ pub struct HandoffAmendRequest {
     pub allow_secret_like: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TaskListFilter {
+    pub include_done: bool,
+    pub owner: Option<String>,
+    pub status: Option<String>,
+    pub updated_since: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskListResult {
+    pub tasks: Vec<Task>,
+    pub total_matched: usize,
+    pub remaining: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedGitStatus {
     ts: String,
@@ -1777,6 +1793,60 @@ impl Store {
             .query_map([], row_to_task)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn list_tasks_filtered(&self, filter: &TaskListFilter) -> Result<TaskListResult, AppError> {
+        let since_ts = crate::telemetry::parse_since_window(filter.updated_since.as_deref())?;
+        let owner_filter = filter
+            .owner
+            .as_deref()
+            .map(|o| o.trim().trim_start_matches('@').to_string())
+            .filter(|o| !o.is_empty());
+        let status_filter = filter
+            .status
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let include_done =
+            filter.include_done || matches!(status_filter.as_deref(), Some("done" | "cancelled"));
+
+        let all = self.list_tasks(include_done)?;
+        let mut matched: Vec<Task> = all
+            .into_iter()
+            .filter(|t| {
+                if let Some(owner) = &owner_filter {
+                    let task_owner = t.owner.as_deref().map(|o| o.trim_start_matches('@'));
+                    if task_owner != Some(owner.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(status) = &status_filter {
+                    if !t.status.eq_ignore_ascii_case(status) {
+                        return false;
+                    }
+                }
+                if let Some(since) = &since_ts {
+                    if t.updated_at.as_str() < since.as_str() {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let total_matched = matched.len();
+        if let Some(limit) = filter.limit.filter(|&n| n > 0) {
+            if matched.len() > limit {
+                matched.truncate(limit);
+            }
+        }
+        let remaining = total_matched.saturating_sub(matched.len());
+
+        Ok(TaskListResult {
+            tasks: matched,
+            total_matched,
+            remaining,
+        })
     }
 
     pub fn record_fact(

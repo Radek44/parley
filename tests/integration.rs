@@ -5871,3 +5871,206 @@ fn test_cheaper_polling_no_change_brief_done_count_and_own_tasks_first() {
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+fn test_task_list_filters_compact_mode_and_limit() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_plain_repo(&dir);
+
+    let (code, _, stderr) = run_parley(&repo, &["--agent", "alice", "--harness", "codex", "join"]);
+    assert_eq!(code, 0, "join failed: {stderr}");
+
+    // Create 30 tasks across owners and statuses, plus a done task.
+    for i in 0..27 {
+        let id = format!("t-alice-{i:02}");
+        let title = format!("Alice task {i:02}");
+        let status = if i % 2 == 0 { "open" } else { "in_progress" };
+        let (c, _, err) = run_parley(
+            &repo,
+            &[
+                "--agent",
+                "alice",
+                "task",
+                "add",
+                "--id",
+                &id,
+                "--title",
+                &title,
+                "--status",
+                status,
+                "--owner",
+                "alice",
+                "--scope",
+                "src/lib.rs",
+            ],
+        );
+        assert_eq!(c, 0, "task add failed: {err}");
+    }
+    for i in 0..3 {
+        let id = format!("t-bob-{i:02}");
+        let title = format!("Bob task {i:02}");
+        let (c, _, err) = run_parley(
+            &repo,
+            &[
+                "--agent", "bob", "task", "add", "--id", &id, "--title", &title, "--status",
+                "blocked", "--owner", "bob",
+            ],
+        );
+        assert_eq!(c, 0, "bob task add failed: {err}");
+    }
+    let (c, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "alice",
+            "task",
+            "update",
+            "t-alice-00",
+            "--status",
+            "done",
+        ],
+    );
+    assert_eq!(c, 0, "task update failed: {err}");
+
+    // Default limit caps active tasks (29 active total) at 25 in markdown and shows remaining.
+    let (c, list_default, err) = run_parley(&repo, &["--agent", "alice", "task", "list"]);
+    assert_eq!(c, 0, "task list default failed: {err}");
+    assert!(
+        list_default.contains("... and 4 more (pass --limit 0 or refine filters)"),
+        "expected default limit truncation notice, got:\n{list_default}"
+    );
+
+    // Filter by @alice + status=in_progress returns exact matching active tasks.
+    let (c, out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "task",
+            "list",
+            "--owner",
+            "@alice",
+            "--status",
+            "in_progress",
+            "--limit",
+            "0",
+        ],
+    );
+    assert_eq!(c, 0, "task list owner/status failed: {err}");
+    let list_alice_ip: Value = serde_json::from_str(&out).unwrap();
+    let ip_arr = list_alice_ip.as_array().unwrap();
+    assert_eq!(ip_arr.len(), 13);
+    assert!(ip_arr
+        .iter()
+        .all(|t| t["owner"] == "alice" && t["status"] == "in_progress"));
+
+    // Status=done auto-includes done tasks without --all.
+    let (c, out, err) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "alice", "task", "list", "--status", "done",
+        ],
+    );
+    assert_eq!(c, 0, "task list done failed: {err}");
+    let list_done: Value = serde_json::from_str(&out).unwrap();
+    let done_arr = list_done.as_array().unwrap();
+    assert_eq!(done_arr.len(), 1);
+    assert_eq!(done_arr[0]["id"], "t-alice-00");
+
+    // Compact JSON omits scope/repro_cmd/acceptance and respects --updated-since 24h & --limit 2.
+    let (c, out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "task",
+            "list",
+            "--owner",
+            "bob",
+            "--updated-since",
+            "24h",
+            "--compact",
+            "--limit",
+            "2",
+        ],
+    );
+    assert_eq!(c, 0, "task list compact failed: {err}");
+    let list_compact: Value = serde_json::from_str(&out).unwrap();
+    let compact_arr = list_compact.as_array().unwrap();
+    assert_eq!(compact_arr.len(), 2);
+    assert!(compact_arr[0].get("scope").is_none());
+    assert!(compact_arr[0].get("title").is_some());
+    assert!(compact_arr[0].get("status").is_some());
+
+    // MCP parley_task(action="list") exposes total & remaining metadata and filters.
+    let mut child = Command::new(bin())
+        .current_dir(&repo)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .args(["--agent", "alice", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_task",
+                "arguments": {
+                    "action": "list",
+                    "owner": "@bob",
+                    "compact": true,
+                    "limit": 2
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(resp["result"]["isError"], false);
+    let sc = &resp["result"]["structuredContent"];
+    assert_eq!(sc["total"], 3);
+    assert_eq!(sc["remaining"], 1);
+    let tasks = sc["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks[0].get("scope").is_none());
+
+    drop(stdin);
+    let _ = child.wait();
+}

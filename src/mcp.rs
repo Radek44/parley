@@ -619,8 +619,58 @@ fn call_tool(
                             .get("include_done")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        let tasks = engine.store.list_tasks(include_done)?;
-                        Ok(json!({ "tasks": tasks }))
+                        let owner = args
+                            .get("owner")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let status = args
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let updated_since = args
+                            .get("updated_since")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let compact = args
+                            .get("compact")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let limit = args
+                            .get("limit")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as usize)
+                            .unwrap_or(25);
+                        let res =
+                            engine
+                                .store
+                                .list_tasks_filtered(&crate::store::TaskListFilter {
+                                    include_done,
+                                    owner,
+                                    status,
+                                    updated_since,
+                                    limit: (limit > 0).then_some(limit),
+                                })?;
+                        let tasks_json = if compact {
+                            json!(res
+                                .tasks
+                                .iter()
+                                .map(|t| json!({
+                                    "id": t.id,
+                                    "kind": t.kind,
+                                    "status": t.status,
+                                    "owner": t.owner,
+                                    "title": t.title,
+                                    "updated_at": t.updated_at,
+                                }))
+                                .collect::<Vec<_>>())
+                        } else {
+                            json!(res.tasks)
+                        };
+                        Ok(json!({
+                            "tasks": tasks_json,
+                            "total": res.total_matched,
+                            "remaining": res.remaining,
+                        }))
                     }
                     other => Err(AppError::InvalidInput(format!(
                         "invalid parley_task action `{other}`; expected upsert|list"
@@ -1300,7 +1350,12 @@ fn tool_definitions() -> Value {
                     "acceptance": { "type": "string" },
                     "doc_refs": { "type": "array", "items": { "type": "string" } },
                     "durable": { "type": "boolean" },
-                    "include_done": { "type": "boolean" }
+                    "include_done": { "type": "boolean" },
+                    "owner": { "type": "string", "description": "Filter by task owner (leading @ optional)" },
+                    "status": { "type": "string", "description": "Filter by task status (open, in_progress, blocked, done, cancelled)" },
+                    "updated_since": { "type": "string", "description": "Filter tasks updated since window (e.g. 24h, 7d) or RFC3339 timestamp" },
+                    "compact": { "type": "boolean", "description": "Return compact task summaries (id, kind, status, owner, title, updated_at)" },
+                    "limit": { "type": "integer", "description": "Max tasks to return (default 25; pass 0 for unlimited)" }
                 }
             }
         },
