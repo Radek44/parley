@@ -1040,7 +1040,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.allow_secret_like,
             )?;
             let rendered = format_output(cli.format, &msg, || {
-                format!(
+                let mut s = format!(
                     "Sent message #{} [{}] to `{}`{}\n",
                     msg.seq,
                     msg.kind,
@@ -1049,7 +1049,11 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                         .as_deref()
                         .map(|t| format!(" (thread `{t}`)"))
                         .unwrap_or_default()
-                )
+                );
+                for w in &msg.warnings {
+                    s.push_str(&format!("Warning: {w}\n"));
+                }
+                s
             })?;
             record_cli_simple(&engine, agent, harness, "cli.msg", &rendered, "ok", &[]);
             Ok(rendered)

@@ -585,7 +585,10 @@ fn call_tool(
                 }))
             }
             "parley_message" => {
-                let to = str_array(&args, "to");
+                let to = match args.get("to") {
+                    Some(Value::String(s)) => vec![s.clone()],
+                    _ => str_array(&args, "to"),
+                };
                 let kind = opt_str(&args, "kind").unwrap_or_else(|| "info".to_string());
                 let body = opt_str(&args, "body")
                     .ok_or_else(|| AppError::InvalidInput("`body` is required".into()))?;
@@ -603,12 +606,17 @@ fn call_tool(
                     reply_to,
                     false,
                 )?;
-                Ok(json!({
+                let mut payload = json!({
                     "seq": msg.seq,
                     "id": msg.id,
+                    "to": msg.to,
                     "thread_id": msg.thread_id,
                     "created_at": msg.created_at
-                }))
+                });
+                if !msg.warnings.is_empty() {
+                    payload["warnings"] = json!(msg.warnings);
+                }
+                Ok(payload)
             }
             "parley_propose" => {
                 let action = opt_str(&args, "action").unwrap_or_else(|| "create".to_string());

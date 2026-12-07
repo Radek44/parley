@@ -1638,11 +1638,43 @@ impl Store {
                 "message `body` cannot be empty".into(),
             ));
         }
-        let to = if req.to.is_empty() {
-            vec!["#all".to_string()]
-        } else {
-            req.to
-        };
+        let mut to: Vec<String> = Vec::new();
+        for entry in &req.to {
+            for part in entry.split(',') {
+                let p = part.trim();
+                if !p.is_empty() && !to.iter().any(|existing| existing == p) {
+                    to.push(p.to_string());
+                }
+            }
+        }
+        if to.is_empty() {
+            to.push("#all".to_string());
+        }
+
+        let mut warnings = Vec::new();
+        for recipient in &to {
+            if recipient.starts_with('#') {
+                continue;
+            }
+            let target_id = recipient.trim_start_matches('@');
+            if target_id.is_empty() {
+                continue;
+            }
+            let known: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT agent_id FROM sessions WHERE agent_id = ?1 LIMIT 1",
+                    params![target_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if known.is_none() {
+                warnings.push(format!(
+                    "recipient `{recipient}` matches no known session in this store"
+                ));
+            }
+        }
+
         let id = new_ulid();
         let created_at = fmt_ts(now_utc());
         let to_json =
@@ -1684,6 +1716,7 @@ impl Store {
             thread_id: req.thread_id,
             reply_to: req.reply_to,
             created_at,
+            warnings,
         })
     }
 
@@ -2808,6 +2841,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         thread_id: row.get(7)?,
         reply_to: row.get(8)?,
         created_at: row.get(9)?,
+        warnings: Vec::new(),
     })
 }
 
