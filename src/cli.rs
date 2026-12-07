@@ -17,7 +17,7 @@ pub enum OutputFormat {
 #[derive(Debug, Parser)]
 #[command(
     name = "parley",
-    version,
+    version = env!("PARLEY_BUILD_VERSION"),
     about = "Parley: local-first coordination CLI and stdio MCP server for independent AI coding agents"
 )]
 pub struct Cli {
@@ -1597,9 +1597,16 @@ fn format_output<T: serde::Serialize, F: FnOnce() -> String>(
 
 fn format_status_md(s: &StatusReport) -> String {
     let mut out = String::new();
+    let schema_note = s
+        .schema_version
+        .as_deref()
+        .map(|v| format!(" (schema v{v})"))
+        .unwrap_or_default();
     out.push_str(&format!(
-        "## parley status\n- Project ID: `{}`\n- Store: `{}` ({})\n- Branch: `{}`\n- Latest seq: `{}`\n- Token Impact: spend `{}`, brief_saved `+{}`, modeled_saved `+{}`, est_net `{}`\n",
+        "## parley status\n- Project ID: `{}`\n- Build: `{}`{}\n- Store: `{}` ({})\n- Branch: `{}`\n- Latest seq: `{}`\n- Token Impact: spend `{}`, brief_saved `+{}`, modeled_saved `+{}`, est_net `{}`\n",
         s.project_id,
+        s.build_version,
+        schema_note,
         s.store_dir,
         s.journal_mode,
         s.branch.as_deref().unwrap_or("-"),
@@ -1613,14 +1620,23 @@ fn format_status_md(s: &StatusReport) -> String {
         ),
         crate::telemetry::format_compact_tokens(s.telemetry.estimated_net_tokens),
     ));
+    if let Some(ref warn) = s.mixed_builds_warning {
+        out.push_str(&format!("- WARNING: {warn}\n"));
+    }
     out.push_str(&format!("\n### Sessions ({})\n", s.sessions.len()));
     for sess in &s.sessions {
+        let build_note = sess
+            .build_id
+            .as_deref()
+            .map(|b| format!(" build={b}"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "- `{}` [{}] harness={} branch={}\n",
+            "- `{}` [{}] harness={} branch={}{}\n",
             sess.agent_id,
             sess.status,
             sess.harness,
-            sess.branch.as_deref().unwrap_or("-")
+            sess.branch.as_deref().unwrap_or("-"),
+            build_note
         ));
     }
     out.push_str(&format!("\n### Claims ({})\n", s.claims.len()));
@@ -1668,10 +1684,12 @@ fn format_status_md(s: &StatusReport) -> String {
 }
 
 fn format_doctor_md(d: &DoctorReport) -> String {
-    format!(
+    let mut out = format!(
         "## parley doctor\n\
          - Store OK: `{}`\n\
          - Project ID: `{}`\n\
+         - Build: `{}`\n\
+         - Schema Version: `{}`\n\
          - Store Dir: `{}`\n\
          - DB Path: `{}` ({})\n\
          - Git Detected: `{}`\n\
@@ -1684,6 +1702,8 @@ fn format_doctor_md(d: &DoctorReport) -> String {
          - Claude Hooks: `{}`\n",
         d.ok,
         d.project_id,
+        d.build_version,
+        d.schema_version.as_deref().unwrap_or("-"),
         d.store_dir,
         d.db_path,
         d.journal_mode,
@@ -1695,7 +1715,19 @@ fn format_doctor_md(d: &DoctorReport) -> String {
         d.mcp_json_exists,
         d.agents_md_managed,
         d.claude_hooks_configured,
-    )
+    );
+    if !d.session_builds.is_empty() {
+        let parts: Vec<String> = d
+            .session_builds
+            .iter()
+            .map(|(b, agents)| format!("`{b}` ({})", agents.join(", ")))
+            .collect();
+        out.push_str(&format!("- Session Builds: {}\n", parts.join("; ")));
+    }
+    if let Some(ref warn) = d.mixed_builds_warning {
+        out.push_str(&format!("- WARNING: {warn}\n"));
+    }
+    out
 }
 
 fn format_global_doctor_md(d: &GlobalDoctorReport) -> String {

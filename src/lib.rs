@@ -49,9 +49,58 @@ pub struct Engine {
     pub infer_identity: bool,
 }
 
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// Returns the current Parley build identifier (`<pkg_version> (<sha>[-dirty])`),
+/// honoring `PARLEY_BUILD_ID` when set.
+pub fn build_version() -> String {
+    std::env::var("PARLEY_BUILD_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env!("PARLEY_BUILD_VERSION").to_string())
+}
+
+fn session_builds_and_mixed_warning(
+    current_build: &str,
+    sessions: &[Session],
+) -> (BTreeMap<String, Vec<String>>, Option<String>) {
+    let mut by_build: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for s in sessions {
+        if s.status != "active" && s.status != "stale" {
+            continue;
+        }
+        if let Some(ref b) = s.build_id {
+            by_build
+                .entry(b.clone())
+                .or_default()
+                .push(s.agent_id.clone());
+        }
+    }
+    let has_foreign = by_build.keys().any(|b| b != current_build);
+    let warning = if by_build.len() > 1 || has_foreign {
+        let parts: Vec<String> = by_build
+            .iter()
+            .map(|(b, agents)| format!("{b}: [{}]", agents.join(", ")))
+            .collect();
+        Some(format!(
+            "mixed parley builds detected (current: {current_build}; live sessions: {})",
+            parts.join("; ")
+        ))
+    } else {
+        None
+    };
+    (by_build, warning)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusReport {
     pub project_id: String,
+    pub build_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_builds_warning: Option<String>,
     pub store_dir: String,
     pub journal_mode: String,
     pub repo_root: Option<String>,
@@ -70,6 +119,9 @@ pub struct StatusReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct WatchSnapshot {
     pub project_id: String,
+    pub build_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_builds_warning: Option<String>,
     pub store_dir: String,
     pub repo_root: Option<String>,
     pub branch: Option<String>,
@@ -93,6 +145,13 @@ pub struct WatchSnapshot {
 pub struct DoctorReport {
     pub ok: bool,
     pub project_id: String,
+    pub build_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_builds: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_builds_warning: Option<String>,
     pub store_dir: String,
     pub db_path: String,
     pub journal_mode: String,
@@ -858,14 +917,21 @@ impl Engine {
         let _ = durable::ingest_durable(&self.store, self.durable_root());
         let latest_seq = self.store.latest_seq()?;
         let since = (latest_seq - 20).max(0);
+        let sessions = self.store.list_sessions(true)?;
+        let current_build = build_version();
+        let (_, mixed_builds_warning) = session_builds_and_mixed_warning(&current_build, &sessions);
+        let schema_version = self.store.get_meta("schema_version")?;
         Ok(StatusReport {
             project_id: self.project_id.clone(),
+            build_version: current_build,
+            schema_version,
+            mixed_builds_warning,
             store_dir: self.store_dir.to_string_lossy().into_owned(),
             journal_mode: self.store.journal_mode().to_string(),
             repo_root: self.repo_root().map(|p| p.to_string_lossy().into_owned()),
             branch: self.branch(),
             latest_seq,
-            sessions: self.store.list_sessions(true)?,
+            sessions,
             claims: self.store.list_claims(true)?,
             tasks: self.store.list_tasks(true)?,
             facts: self.store.list_active_facts()?,
@@ -889,6 +955,8 @@ impl Engine {
             messages = messages.split_off(keep_from);
         }
         let sessions = self.store.list_sessions(true)?;
+        let current_build = build_version();
+        let (_, mixed_builds_warning) = session_builds_and_mixed_warning(&current_build, &sessions);
         let mut unread_counts = BTreeMap::new();
         for s in &sessions {
             unread_counts.insert(
@@ -898,6 +966,8 @@ impl Engine {
         }
         Ok(WatchSnapshot {
             project_id: self.project_id.clone(),
+            build_version: current_build,
+            mixed_builds_warning,
             store_dir: self.store_dir.to_string_lossy().into_owned(),
             repo_root: self.repo_root().map(|p| p.to_string_lossy().into_owned()),
             branch: self.branch(),
@@ -931,10 +1001,19 @@ impl Engine {
             std::fs::read_to_string(root.join(".claude").join("settings.json"))
                 .map(|s| s.contains("parley brief"))
                 .unwrap_or(false);
+        let current_build = build_version();
+        let sessions = self.store.list_sessions(false).unwrap_or_default();
+        let (session_builds, mixed_builds_warning) =
+            session_builds_and_mixed_warning(&current_build, &sessions);
+        let schema_version = self.store.get_meta("schema_version").ok().flatten();
 
         DoctorReport {
             ok: self.store.db_path().is_file(),
             project_id: self.project_id.clone(),
+            build_version: current_build,
+            schema_version,
+            session_builds,
+            mixed_builds_warning,
             store_dir: self.store_dir.to_string_lossy().into_owned(),
             db_path: self.store.db_path().to_string_lossy().into_owned(),
             journal_mode: self.store.journal_mode().to_string(),

@@ -310,7 +310,7 @@ fn handle_request(
                 },
                 "serverInfo": {
                     "name": "parley",
-                    "version": env!("CARGO_PKG_VERSION")
+                    "version": crate::build_version()
                 }
             });
             if let Some(text) = auto_join_instructions(

@@ -379,6 +379,17 @@ impl Store {
         Ok(())
     }
 
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, AppError> {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+    }
+
     fn init_schema(&self) -> Result<(), AppError> {
         self.conn.execute_batch(
             r#"
@@ -405,6 +416,7 @@ impl Store {
               branch           TEXT,
               task_id          TEXT,
               parent_agent_id  TEXT,
+              build_id         TEXT,
               status           TEXT NOT NULL,
               summary          TEXT,
               joined_at        TEXT NOT NULL,
@@ -554,12 +566,19 @@ impl Store {
         self.ensure_column("facts", "doc_refs_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("facts", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("sessions", "parent_agent_id", "TEXT")?;
+        self.ensure_column("sessions", "build_id", "TEXT")?;
         self.ensure_column("messages", "thread_id", "TEXT")?;
         self.ensure_column("messages", "reply_to", "TEXT")?;
         self.ensure_column("handoffs", "dismissed_by", "TEXT")?;
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, seq);",
         )?;
+        let existing_schema = self
+            .get_meta("schema_version")?
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let target_schema = existing_schema.max(crate::SCHEMA_VERSION);
+        self.set_meta("schema_version", &target_schema.to_string())?;
         Ok(())
     }
 
@@ -844,10 +863,11 @@ impl Store {
             ),
         };
 
+        let build_id = crate::build_version();
         self.conn.execute(
             r#"
-            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, parent_agent_id, status, summary, joined_at, last_seen_at, lease_expires_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?11)
+            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, parent_agent_id, build_id, status, summary, joined_at, last_seen_at, lease_expires_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?12, 'active', ?8, ?9, ?10, ?11)
             ON CONFLICT(agent_id) DO UPDATE SET
               harness = excluded.harness,
               model = excluded.model,
@@ -855,6 +875,7 @@ impl Store {
               branch = excluded.branch,
               task_id = excluded.task_id,
               parent_agent_id = excluded.parent_agent_id,
+              build_id = excluded.build_id,
               status = 'active',
               summary = excluded.summary,
               joined_at = excluded.joined_at,
@@ -872,7 +893,8 @@ impl Store {
                 final_summary,
                 joined_at,
                 now_str,
-                exp_str
+                exp_str,
+                build_id
             ],
         )?;
 
@@ -914,6 +936,7 @@ impl Store {
             branch: branch.map(str::to_string),
             task_id: final_task,
             parent_agent_id: final_parent,
+            build_id: Some(build_id),
             status: "active".to_string(),
             summary: final_summary,
             joined_at,
@@ -946,7 +969,7 @@ impl Store {
         let mut s: Option<Session> = self
             .conn
             .query_row(
-                "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id FROM sessions WHERE agent_id = ?1",
+                "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id FROM sessions WHERE agent_id = ?1",
                 params![agent_id],
                 |row| {
                     Ok(Session {
@@ -962,6 +985,7 @@ impl Store {
                         last_seen_at: row.get(9)?,
                         lease_expires_at: row.get(10)?,
                         parent_agent_id: row.get(11)?,
+                        build_id: row.get(12)?,
                     })
                 },
             )
@@ -983,10 +1007,11 @@ impl Store {
     ) -> Result<bool, AppError> {
         let now = now_utc();
         let exp = fmt_ts(now + Duration::seconds(self.config.leases.session_ttl_seconds.max(1)));
+        let build_id = crate::build_version();
         let n = self.conn.execute(
-            "UPDATE sessions SET last_seen_at = ?1, lease_expires_at = ?2 \
-             WHERE agent_id = ?3 AND status = 'active' AND worktree = ?4 AND branch IS ?5",
-            params![fmt_ts(now), exp, agent_id, worktree, branch],
+            "UPDATE sessions SET last_seen_at = ?1, lease_expires_at = ?2, build_id = ?3 \
+             WHERE agent_id = ?4 AND status = 'active' AND worktree = ?5 AND branch IS ?6",
+            params![fmt_ts(now), exp, build_id, agent_id, worktree, branch],
         )?;
         if n > 0 {
             self.renew_agent_claims(agent_id, now)?;
@@ -999,9 +1024,9 @@ impl Store {
         self.sweep_leases(now)?;
 
         let sql = if include_inactive {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id FROM sessions ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id FROM sessions ORDER BY last_seen_at DESC"
         } else {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id FROM sessions WHERE status IN ('active', 'stale') ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id FROM sessions WHERE status IN ('active', 'stale') ORDER BY last_seen_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
@@ -1019,6 +1044,7 @@ impl Store {
                     last_seen_at: row.get(9)?,
                     lease_expires_at: row.get(10)?,
                     parent_agent_id: row.get(11)?,
+                    build_id: row.get(12)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
