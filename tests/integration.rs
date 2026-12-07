@@ -5107,3 +5107,131 @@ fn test_watch_unread_message_lag_lapsed_claims_and_registry_active_peers() {
         "lapsed sessions within grace should not count as active_peers: {entry}"
     );
 }
+
+#[test]
+fn test_build_version_stamp_schema_version_and_mixed_build_warnings() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Build ID\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    // 1. `parley --version` includes pkg version and embedded commit/build stamp.
+    let (code, ver_out, err) = run_parley(&repo, &["--version"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(
+        ver_out.contains("0.5.2 (") && ver_out.contains(')'),
+        "expected git-stamped version, got: {ver_out}"
+    );
+
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+
+    // 2. MCP `initialize` `serverInfo.version` uses build_version() / PARLEY_BUILD_ID.
+    let mut child = Command::new(bin())
+        .current_dir(&repo)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env("PARLEY_BUILD_ID", "0.5.2 (mcp12345)")
+        .args([
+            "--agent",
+            "mcp-build-peer",
+            "--harness",
+            "claude-code",
+            "mcp",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let init_val: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        init_val["result"]["serverInfo"]["version"],
+        "0.5.2 (mcp12345)"
+    );
+    drop(stdin);
+    let _ = child.wait();
+
+    // 3. Join peers across two different build IDs -> status, watch --once, and doctor report schema v2 + mixed-build warning.
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &["--agent", "peer-old", "join"],
+            &[("PARLEY_BUILD_ID", "0.5.1 (old11111)")]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &["--agent", "peer-new", "join"],
+            &[("PARLEY_BUILD_ID", "0.5.2 (new22222)")]
+        )
+        .0,
+        0
+    );
+
+    let (code, status_json, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "status"],
+        &[("PARLEY_BUILD_ID", "0.5.2 (new22222)")],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let status_val: Value = serde_json::from_str(&status_json).unwrap();
+    assert_eq!(status_val["schema_version"], "2");
+    assert_eq!(status_val["build_version"], "0.5.2 (new22222)");
+    assert!(
+        status_val["mixed_builds_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("0.5.1 (old11111)") && w.contains("0.5.2 (new22222)")),
+        "expected mixed_builds_warning in status: {status_val}"
+    );
+    let old_sess = status_val["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent_id"] == "peer-old")
+        .unwrap();
+    assert_eq!(old_sess["build_id"], "0.5.1 (old11111)");
+
+    let (code, watch_md, err) = run_parley_env(
+        &repo,
+        &["watch", "--once"],
+        &[("PARLEY_BUILD_ID", "0.5.2 (new22222)")],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(watch_md.contains("WARNING: mixed parley builds"));
+    assert!(watch_md.contains("build: `0.5.1 (old11111)`"));
+
+    let (code, doc_json, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "doctor"],
+        &[("PARLEY_BUILD_ID", "0.5.2 (new22222)")],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let doc_val: Value = serde_json::from_str(&doc_json).unwrap();
+    assert_eq!(doc_val["schema_version"], "2");
+    assert_eq!(doc_val["session_builds"]["0.5.1 (old11111)"][0], "peer-old");
+    assert!(doc_val["mixed_builds_warning"].is_string());
+}

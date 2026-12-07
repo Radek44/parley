@@ -1,6 +1,6 @@
 [package]
 name = "parley"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 description = "Parley: local-first, harness-agnostic coordination CLI and stdio MCP server for independent AI coding agents"
 license = "MIT"

@@ -123,8 +123,9 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
         .count();
 
     out.push_str(&format!(
-        "## parley watch (`{}`)\n- Branch: `{}` | Latest seq: `{}` | Active/stale peers: `{}` | Open proposals: `{}` | Open requests: `{}`\n- Store: `{}`\n",
+        "## parley watch (`{}`)\n- Build: `{}` | Branch: `{}` | Latest seq: `{}` | Active/stale peers: `{}` | Open proposals: `{}` | Open requests: `{}`\n- Store: `{}`\n",
         snap.project_id,
+        snap.build_version,
         snap.branch.as_deref().unwrap_or("-"),
         snap.latest_seq,
         active_peers,
@@ -132,6 +133,9 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
         open_reqs,
         snap.store_dir
     ));
+    if let Some(ref warn) = snap.mixed_builds_warning {
+        out.push_str(&format!("- WARNING: {warn}\n"));
+    }
     out.push_str(&format!(
         "- Token Impact (`{}`): spend `{}`, brief_saved `+{}`, modeled_saved `+{}`, est_net `{}`\n",
         snap.telemetry.source,
@@ -182,14 +186,20 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
                 .as_deref()
                 .map(|p| format!(", parent: `{p}`"))
                 .unwrap_or_default();
+            let build_note = s
+                .build_id
+                .as_deref()
+                .map(|b| format!(", build: `{b}`"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- **{}** ({}, status: `{}`, lag: `{}`, branch: `{}`{}): {}\n",
+                "- **{}** ({}, status: `{}`, lag: `{}`, branch: `{}`{}{}): {}\n",
                 s.agent_id,
                 s.harness,
                 s.status,
                 lag,
                 s.branch.as_deref().unwrap_or("-"),
                 parent_note,
+                build_note,
                 claim_str
             ));
         }
@@ -853,6 +863,16 @@ fn render_header(
             Style::default()
                 .fg(Color::White)
                 .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    if snap.mixed_builds_warning.is_some() {
+        spans.push(Span::styled(
+            " MIXED_BUILDS ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::raw(" "));
