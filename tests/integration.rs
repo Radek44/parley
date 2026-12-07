@@ -5625,3 +5625,41 @@ fn test_non_durable_handoff_preserves_durable_and_emits_superseded_notice() {
         "expected replaced handoff notice in Markdown brief:\n{bob_md}"
     );
 }
+
+#[test]
+fn test_claim_renews_session_quietly_without_renewal_event_spam() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Quiet Claims\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+    assert_eq!(run_parley(&repo, &["--agent", "coder-1", "join"]).0, 0);
+
+    for f in ["src/a.rs", "src/b.rs", "src/c.rs"] {
+        assert_eq!(run_parley(&repo, &["--agent", "coder-1", "claim", f]).0, 0);
+    }
+
+    let (code, watch_json, err) = run_parley(&repo, &["--format", "json", "watch", "--once"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let val: Value = serde_json::from_str(&watch_json).unwrap();
+    let events = val["recent_events"].as_array().unwrap();
+    let claim_events = events
+        .iter()
+        .filter(|e| e["type"] == "claim.acquired")
+        .count();
+    let renewal_events = events
+        .iter()
+        .filter(|e| e["type"] == "session.renewed")
+        .count();
+    assert_eq!(claim_events, 3, "events={events:?}");
+    assert_eq!(
+        renewal_events, 0,
+        "claim should renew session quietly without emitting session.renewed: {events:?}"
+    );
+}
