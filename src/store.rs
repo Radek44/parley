@@ -666,6 +666,7 @@ impl Store {
         let exp_str = fmt_ts(now + Duration::seconds(ttl.max(1)));
 
         struct ExistingSessionRow {
+            harness: String,
             status: String,
             joined_at: String,
             model: Option<String>,
@@ -678,18 +679,19 @@ impl Store {
         let existing: Option<ExistingSessionRow> = self
             .conn
             .query_row(
-                "SELECT status, joined_at, model, task_id, summary, parent_agent_id, worktree, branch FROM sessions WHERE agent_id = ?1",
+                "SELECT harness, status, joined_at, model, task_id, summary, parent_agent_id, worktree, branch FROM sessions WHERE agent_id = ?1",
                 params![agent_id],
                 |row| {
                     Ok(ExistingSessionRow {
-                        status: row.get(0)?,
-                        joined_at: row.get(1)?,
-                        model: row.get(2)?,
-                        task_id: row.get(3)?,
-                        summary: row.get(4)?,
-                        parent_agent_id: row.get(5)?,
-                        worktree: row.get(6)?,
-                        branch: row.get(7)?,
+                        harness: row.get(0)?,
+                        status: row.get(1)?,
+                        joined_at: row.get(2)?,
+                        model: row.get(3)?,
+                        task_id: row.get(4)?,
+                        summary: row.get(5)?,
+                        parent_agent_id: row.get(6)?,
+                        worktree: row.get(7)?,
+                        branch: row.get(8)?,
                     })
                 },
             )
@@ -703,39 +705,53 @@ impl Store {
                 .then(|| (prev.branch.clone(), branch.map(str::to_string)))
         });
 
-        let (joined_at, is_new_join, final_model, final_task, final_summary, final_parent) =
-            match existing {
-                Some(prev) => {
-                    let rejoined = prev.status == "left" || prev.status == "expired";
-                    // Preserve `task_id` and `parent_agent_id` across leaves/expirations so subagents
-                    // keep their hierarchy and proposal quorum role; clear exit summary on explicit leave.
-                    let next_summary = if prev.status == "left" {
-                        summary.map(str::to_string)
+        let (
+            final_harness,
+            joined_at,
+            is_new_join,
+            final_model,
+            final_task,
+            final_summary,
+            final_parent,
+        ) = match existing {
+            Some(prev) => {
+                let rejoined = prev.status == "left" || prev.status == "expired";
+                let kept_harness = if harness == "other" && prev.harness != "other" {
+                    prev.harness
+                } else {
+                    harness.to_string()
+                };
+                // Preserve `task_id` and `parent_agent_id` across leaves/expirations so subagents
+                // keep their hierarchy and proposal quorum role; clear exit summary on explicit leave.
+                let next_summary = if prev.status == "left" {
+                    summary.map(str::to_string)
+                } else {
+                    summary.map(str::to_string).or(prev.summary)
+                };
+                (
+                    kept_harness,
+                    if rejoined {
+                        now_str.clone()
                     } else {
-                        summary.map(str::to_string).or(prev.summary)
-                    };
-                    (
-                        if rejoined {
-                            now_str.clone()
-                        } else {
-                            prev.joined_at
-                        },
-                        rejoined,
-                        model.map(str::to_string).or(prev.model),
-                        task_id.map(str::to_string).or(prev.task_id),
-                        next_summary,
-                        parent_agent_id.map(str::to_string).or(prev.parent_agent_id),
-                    )
-                }
-                None => (
-                    now_str.clone(),
-                    true,
-                    model.map(str::to_string),
-                    task_id.map(str::to_string),
-                    summary.map(str::to_string),
-                    parent_agent_id.map(str::to_string),
-                ),
-            };
+                        prev.joined_at
+                    },
+                    rejoined,
+                    model.map(str::to_string).or(prev.model),
+                    task_id.map(str::to_string).or(prev.task_id),
+                    next_summary,
+                    parent_agent_id.map(str::to_string).or(prev.parent_agent_id),
+                )
+            }
+            None => (
+                harness.to_string(),
+                now_str.clone(),
+                true,
+                model.map(str::to_string),
+                task_id.map(str::to_string),
+                summary.map(str::to_string),
+                parent_agent_id.map(str::to_string),
+            ),
+        };
 
         self.conn.execute(
             r#"
@@ -756,7 +772,7 @@ impl Store {
             "#,
             params![
                 agent_id,
-                harness,
+                final_harness,
                 final_model,
                 worktree,
                 branch,
@@ -797,7 +813,7 @@ impl Store {
             ev_type,
             Some(agent_id),
             &serde_json::json!({
-                "harness": harness,
+                "harness": final_harness,
                 "branch": branch,
                 "task_id": final_task,
                 "parent_agent_id": final_parent
@@ -806,7 +822,7 @@ impl Store {
 
         Ok(Session {
             agent_id: agent_id.to_string(),
-            harness: harness.to_string(),
+            harness: final_harness,
             model: final_model,
             worktree: worktree.to_string(),
             branch: branch.map(str::to_string),
@@ -837,6 +853,37 @@ impl Store {
             &serde_json::json!({ "released_claims": released, "summary": summary }),
         )?;
         Ok(released)
+    }
+
+    pub fn get_session(&self, agent_id: &str) -> Result<Option<Session>, AppError> {
+        let now = now_utc();
+        let mut s: Option<Session> = self
+            .conn
+            .query_row(
+                "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id FROM sessions WHERE agent_id = ?1",
+                params![agent_id],
+                |row| {
+                    Ok(Session {
+                        agent_id: row.get(0)?,
+                        harness: row.get(1)?,
+                        model: row.get(2)?,
+                        worktree: row.get(3)?,
+                        branch: row.get(4)?,
+                        task_id: row.get(5)?,
+                        status: row.get(6)?,
+                        summary: row.get(7)?,
+                        joined_at: row.get(8)?,
+                        last_seen_at: row.get(9)?,
+                        lease_expires_at: row.get(10)?,
+                        parent_agent_id: row.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(ref mut sess) = s {
+            sess.status = self.effective_status(&sess.status, &sess.lease_expires_at, now);
+        }
+        Ok(s)
     }
 
     /// Extends the lease of an already-active session without emitting an event.

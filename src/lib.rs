@@ -185,10 +185,27 @@ impl Engine {
             }
             let h = detected.unwrap_or_else(|| normalize_harness(None));
             let id = resolve_agent_id(None, &h, self.worktree_path(), &self.store_dir)?;
+            if h == "other" {
+                if let Some(sess) = self.store.get_session(&id)? {
+                    if sess.harness != "other" {
+                        return Ok((id, sess.harness));
+                    }
+                }
+            }
             return Ok((id, h));
         }
-        let h = normalize_harness(harness);
+        let mut h = match harness {
+            Some(raw) => normalize_harness(Some(raw)),
+            None => detect_harness_from_env().unwrap_or_else(|| normalize_harness(None)),
+        };
         let id = resolve_agent_id(explicit, &h, self.worktree_path(), &self.store_dir)?;
+        if harness.is_none() {
+            if let Some(sess) = self.store.get_session(&id)? {
+                if sess.harness != "other" {
+                    h = sess.harness;
+                }
+            }
+        }
         Ok((id, h))
     }
 
