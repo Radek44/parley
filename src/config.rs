@@ -71,6 +71,7 @@ pub struct LeaseConfig {
     pub session_ttl_seconds: i64,
     pub claim_ttl_seconds: i64,
     pub stale_grace_seconds: i64,
+    pub handoff_ttl_seconds: i64,
 }
 
 impl Default for LeaseConfig {
@@ -79,6 +80,7 @@ impl Default for LeaseConfig {
             session_ttl_seconds: 1200,
             claim_ttl_seconds: 1200,
             stale_grace_seconds: 600,
+            handoff_ttl_seconds: 86400,
         }
     }
 }

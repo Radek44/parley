@@ -4539,3 +4539,294 @@ fn test_truncated_brief_and_wait_never_drop_unread_messages() {
         "already returned wait message duplicated: {bodies3:?}"
     );
 }
+
+#[test]
+fn test_handoff_lifecycle_expiry_validation_amend_and_brief_filtering() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Handoff Lifecycle\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "alice",
+                "task",
+                "add",
+                "--id",
+                "T-42",
+                "--title",
+                "Finish guarded runner",
+            ]
+        )
+        .0,
+        0
+    );
+
+    // 1. Unknown --task fails with closest-match suggestion.
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "alice",
+            "handoff",
+            "create",
+            "--to",
+            "@bob",
+            "--task",
+            "Finish guarded runner",
+            "--summary",
+            "Should fail",
+        ],
+    );
+    assert_ne!(code, 0, "expected unknown task error");
+    assert!(
+        err.contains("T-42"),
+        "expected closest task suggestion `T-42`, got: {err}"
+    );
+
+    // 2. Missing --to warns in both JSON and text outputs.
+    let (code, bcast_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "handoff",
+            "create",
+            "--summary",
+            "Broadcast update",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let bcast_val: Value = serde_json::from_str(&bcast_out).unwrap();
+    let bcast_id = bcast_val["id"].as_str().unwrap().to_string();
+    assert!(
+        !bcast_val["warnings"].as_array().unwrap().is_empty(),
+        "expected missing `--to` warning: {bcast_val}"
+    );
+
+    // 3. Recipient-scoped supersession: `@bob` stays pending when `@carol` is created.
+    let (code, out_bob, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "handoff",
+            "create",
+            "--to",
+            "@bob",
+            "--task",
+            "T-42",
+            "--summary",
+            "For Bob v1",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let h_bob_v1 = serde_json::from_str::<Value>(&out_bob).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, out_carol, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "handoff",
+            "create",
+            "--to",
+            "@carol",
+            "--task",
+            "T-42",
+            "--summary",
+            "For Carol v1",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let h_carol = serde_json::from_str::<Value>(&out_carol).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4. Amend updates pending handoff for sender and rejects non-sender.
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "bob",
+            "handoff",
+            "amend",
+            &h_bob_v1,
+            "--summary",
+            "Hijacked",
+        ],
+    );
+    assert_ne!(code, 0, "non-sender amend must fail");
+    assert!(err.contains("only the sender"), "got: {err}");
+
+    let (code, amend_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "handoff",
+            "amend",
+            &h_bob_v1,
+            "--summary",
+            "For Bob v1 amended",
+            "--remaining",
+            "Check edge cases",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let amended: Value = serde_json::from_str(&amend_out).unwrap();
+    assert_eq!(amended["summary"], "For Bob v1 amended");
+    assert_eq!(amended["remaining"][0], "Check edge cases");
+
+    // Same sender + task + recipient supersedes Bob v1 while keeping Carol pending.
+    let (code, out_bob2, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "handoff",
+            "create",
+            "--to",
+            "bob",
+            "--task",
+            "T-42",
+            "--summary",
+            "For Bob v2",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let h_bob_v2 = serde_json::from_str::<Value>(&out_bob2).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (_, list_all, _) = run_parley(&repo, &["--format", "json", "handoff", "list", "--all"]);
+    let all_rows = serde_json::from_str::<Value>(&list_all).unwrap();
+    let find_status = |id: &str| -> String {
+        all_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap()["status"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(find_status(&h_bob_v1), "superseded");
+    assert_eq!(find_status(&h_bob_v2), "pending");
+    assert_eq!(find_status(&h_carol), "pending");
+
+    // 5. Full brief shows Bob only Bob's + broadcast handoffs, collapsing Carol's to count.
+    let (code, bob_brief_out, err) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "bob", "brief", "--mode", "full",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let bob_brief: Value = serde_json::from_str(&bob_brief_out).unwrap();
+    let bob_handoff_ids: Vec<&str> = bob_brief["pending_handoffs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap())
+        .collect();
+    assert!(bob_handoff_ids.contains(&h_bob_v2.as_str()));
+    assert!(bob_handoff_ids.contains(&bcast_id.as_str()));
+    assert!(!bob_handoff_ids.contains(&h_carol.as_str()));
+    assert_eq!(bob_brief["other_pending_handoffs"], 1);
+
+    // 6. Unauthorized dismiss rejected; authorized dismiss sets dismissed_by; non-pending accept/dismiss rejected.
+    let (code, _, _) = run_parley(
+        &repo,
+        &["--agent", "carol", "handoff", "dismiss", &h_bob_v2],
+    );
+    assert_ne!(code, 0, "carol cannot dismiss Bob's handoff");
+
+    let (code, dis_out, err) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "bob", "handoff", "dismiss", &h_bob_v2,
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let dis_val: Value = serde_json::from_str(&dis_out).unwrap();
+    assert_eq!(dis_val["status"], "superseded");
+    assert_eq!(dis_val["dismissed_by"], "bob");
+
+    assert_ne!(
+        run_parley(&repo, &["--agent", "bob", "handoff", "accept", &h_bob_v2]).0,
+        0,
+        "dismissed handoff cannot be accepted"
+    );
+    assert_eq!(
+        run_parley(&repo, &["--agent", "carol", "handoff", "accept", &h_carol]).0,
+        0
+    );
+    assert_ne!(
+        run_parley(&repo, &["--agent", "carol", "handoff", "accept", &h_carol]).0,
+        0,
+        "already-accepted handoff cannot be accepted again"
+    );
+    assert_ne!(
+        run_parley(&repo, &["--agent", "carol", "handoff", "dismiss", &h_carol]).0,
+        0,
+        "already-accepted handoff cannot be dismissed"
+    );
+
+    // 7. Short handoff TTL expires pending broadcast handoff.
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    std::fs::write(
+        repo.join(".parley/config.toml"),
+        "[leases]\nhandoff_ttl_seconds = 1\n",
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    let (code, pending_after_ttl, err) =
+        run_parley(&repo, &["--format", "json", "handoff", "list"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(
+        serde_json::from_str::<Value>(&pending_after_ttl)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "expected broadcast handoff to expire, got: {pending_after_ttl}"
+    );
+    let (_, all_after_ttl, _) =
+        run_parley(&repo, &["--format", "json", "handoff", "list", "--all"]);
+    let expired_row = serde_json::from_str::<Value>(&all_after_ttl)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == bcast_id)
+        .unwrap()
+        .clone();
+    assert_eq!(expired_row["status"], "expired");
+}
