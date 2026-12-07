@@ -10,7 +10,7 @@ use crate::model::{
 use crate::store::Store;
 use crate::util::{
     canonical_str, estimate_tokens, globs_overlap, normalize_claim_target, normalize_repo_path,
-    path_matches_any_glob,
+    path_matches_any_glob, path_matches_globs_with_exclusions,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -262,6 +262,7 @@ pub fn build_brief_with_meta(
                 .filter(|c| c.agent_id == s.agent_id)
                 .map(|c| ClaimSummary {
                     globs: c.globs.clone(),
+                    exclusions: c.exclusions.clone(),
                     mode: c.mode.clone(),
                     intent: c.intent.clone(),
                     held_by: c.held_by.clone(),
@@ -438,6 +439,8 @@ pub fn build_brief_with_meta(
             Vec::new()
         };
 
+    let release_requests = store.list_pending_release_requests(Some(&req.agent_id))?;
+
     let mut resp = BriefResponse {
         project_id: req.project_id.clone(),
         agent_id: req.agent_id.clone(),
@@ -451,6 +454,7 @@ pub fn build_brief_with_meta(
         observer: caller_session.observer,
         omitted: BTreeMap::new(),
         conflicts,
+        release_requests,
         pinned_facts,
         open_proposals: tier1_needs_human,
         peers: Vec::new(),
@@ -677,6 +681,7 @@ pub fn build_brief_with_meta(
         .count();
     let empty_brief = mode == "delta"
         && resp.conflicts.is_empty()
+        && resp.release_requests.is_empty()
         && resp.open_proposals.is_empty()
         && resp.unread_messages.is_empty()
         && resp.pending_handoffs.is_empty()
@@ -932,15 +937,18 @@ fn compute_reality_warnings(
 
         if wt_canon == my_canon {
             my_dirty_all = code_dirty.clone();
-            let my_globs: Vec<String> = claims
+            let my_active: Vec<&Claim> = claims
                 .iter()
                 .filter(|c| c.agent_id == my_agent_id && c.status != "expired")
-                .flat_map(|c| c.globs.iter().cloned())
                 .collect();
 
             let unclaimed: Vec<String> = code_dirty
                 .into_iter()
-                .filter(|p| !path_matches_any_glob(p, &my_globs))
+                .filter(|p| {
+                    !my_active
+                        .iter()
+                        .any(|c| path_matches_globs_with_exclusions(p, &c.globs, &c.exclusions))
+                })
                 .collect();
             if !unclaimed.is_empty() {
                 let total_count = unclaimed.len();
@@ -955,14 +963,17 @@ fn compute_reality_warnings(
                 });
             }
         } else {
-            let foreign_globs: Vec<String> = claims
+            let foreign_active: Vec<&Claim> = claims
                 .iter()
                 .filter(|c| canonical_str(&c.worktree) == wt_canon && c.status != "expired")
-                .flat_map(|c| c.globs.iter().cloned())
                 .collect();
             let unclaimed: Vec<String> = code_dirty
                 .into_iter()
-                .filter(|p| !path_matches_any_glob(p, &foreign_globs))
+                .filter(|p| {
+                    !foreign_active
+                        .iter()
+                        .any(|c| path_matches_globs_with_exclusions(p, &c.globs, &c.exclusions))
+                })
                 .collect();
             if !unclaimed.is_empty() {
                 let total_count = unclaimed.len();
@@ -1047,6 +1058,23 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                 c.owner_status,
                 c.overlapping_globs.join(", "),
                 c.intent.as_deref().unwrap_or("no intent")
+            ));
+        }
+    }
+
+    if !b.release_requests.is_empty() {
+        out.push_str("\n### Pending Claim Release Requests\n");
+        for r in &b.release_requests {
+            out.push_str(&format!(
+                "- `{}` from **{}** for claim `{}` ([{}]): {} (expires: {}; `parley claim --accept-release {}` or `--decline-release {}`)\n",
+                r.id,
+                r.requester,
+                r.claim_id,
+                r.globs.join(", "),
+                r.reason,
+                r.expires_at,
+                r.id,
+                r.id
             ));
         }
     }
@@ -1206,7 +1234,12 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                             .as_deref()
                             .map(|h| format!(" held_by={h}"))
                             .unwrap_or_default();
-                        format!("{} [{}{hb}]", c.globs.join(","), c.mode)
+                        let excl = if c.exclusions.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" excl=[{}]", c.exclusions.join(","))
+                        };
+                        format!("{} [{}{hb}{excl}]", c.globs.join(","), c.mode)
                     })
                     .collect::<Vec<_>>()
                     .join("; ")

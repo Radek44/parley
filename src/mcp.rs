@@ -546,9 +546,10 @@ fn call_tool(
                         let intent = opt_str(&args, "intent");
                         let ttl = args.get("ttl_seconds").and_then(|v| v.as_i64());
                         let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let reason = opt_str(&args, "reason");
                         let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
                         let held_by = opt_str(&args, "held_by");
-                        let r = engine.claim_with_held_by(
+                        let r = engine.claim_full(
                             agent_override,
                             harness_override,
                             globs,
@@ -556,6 +557,7 @@ fn call_tool(
                             intent,
                             ttl,
                             force,
+                            reason,
                             strict,
                             false,
                             held_by,
@@ -586,8 +588,54 @@ fn call_tool(
                         let ids = engine.release(agent_override, harness_override, None, true)?;
                         Ok(json!({ "released_ids": ids }))
                     }
+                    "request_release" => {
+                        let claim_id = req_str(&args, "claim_id")?;
+                        let globs = str_array(&args, "globs");
+                        let reason = req_str(&args, "reason")?;
+                        let timeout_secs = args.get("timeout_seconds").and_then(|v| v.as_i64());
+                        let req = engine.request_claim_release(
+                            agent_override,
+                            harness_override,
+                            &claim_id,
+                            globs,
+                            &reason,
+                            timeout_secs,
+                        )?;
+                        Ok(json!({ "release_request": req }))
+                    }
+                    "release_part" => {
+                        let claim_id = req_str(&args, "claim_id")?;
+                        let globs = str_array(&args, "globs");
+                        let claim = engine.release_claim_part(
+                            agent_override,
+                            harness_override,
+                            &claim_id,
+                            globs,
+                        )?;
+                        Ok(json!({ "claim": claim }))
+                    }
+                    "accept_release" => {
+                        let request_id = req_str(&args, "request_id")?;
+                        let (req, claim) = engine.accept_claim_release(
+                            agent_override,
+                            harness_override,
+                            &request_id,
+                        )?;
+                        Ok(json!({ "release_request": req, "claim": claim }))
+                    }
+                    "decline_release" => {
+                        let request_id = req_str(&args, "request_id")?;
+                        let reason = opt_str(&args, "reason");
+                        let req = engine.decline_claim_release(
+                            agent_override,
+                            harness_override,
+                            &request_id,
+                            reason.as_deref(),
+                        )?;
+                        Ok(json!({ "release_request": req }))
+                    }
                     other => Err(AppError::InvalidInput(format!(
-                        "invalid parley_claim action `{other}`; expected acquire|release|release_all"
+                        "invalid parley_claim action `{other}`; expected acquire|release|release_all|request_release|release_part|accept_release|decline_release"
                     ))),
                 }
             }
@@ -1303,6 +1351,10 @@ fn opt_str(v: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn req_str(v: &Value, key: &str) -> Result<String, AppError> {
+    opt_str(v, key).ok_or_else(|| AppError::InvalidInput(format!("missing required `{key}`")))
+}
+
 fn str_array(v: &Value, key: &str) -> Vec<String> {
     v.get(key)
         .and_then(|x| x.as_array())
@@ -1380,13 +1432,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "parley_claim",
-            "description": "Acquire, renew, or release claims over repo globs, named lanes (`lane:<slug>`), or virtual resources (`resource:<slug>`).",
+            "description": "Acquire, renew, release, partially carve out, or request release of claims over repo globs, named lanes (`lane:<slug>`), or virtual resources (`resource:<slug>`).",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "workspace": ws_prop,
-                    "action": { "type": "string", "enum": ["acquire", "release", "release_all"] },
+                    "action": { "type": "string", "enum": ["acquire", "release", "release_all", "request_release", "release_part", "accept_release", "decline_release"] },
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
                     "globs": { "type": "array", "items": { "type": "string" } },
@@ -1394,8 +1446,12 @@ fn tool_definitions() -> Value {
                     "intent": { "type": "string" },
                     "ttl_seconds": { "type": "integer" },
                     "force": { "type": "boolean" },
+                    "reason": { "type": "string", "description": "Required when force=true against an active peer claim, or reason for request_release/decline_release" },
                     "strict": { "type": "boolean" },
-                    "held_by": { "type": "string", "description": "External runner/writer id owning this claim across normal leave" }
+                    "held_by": { "type": "string", "description": "External runner/writer id owning this claim across normal leave" },
+                    "claim_id": { "type": "string", "description": "Target claim ID for request_release or release_part" },
+                    "request_id": { "type": "string", "description": "Release request ID for accept_release or decline_release" },
+                    "timeout_seconds": { "type": "integer", "description": "Escalation timeout in seconds for request_release" }
                 }
             }
         },

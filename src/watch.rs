@@ -1,6 +1,6 @@
 use crate::error::AppError;
 use crate::model::{Handoff, Message, Proposal, Session, Task};
-use crate::util::path_matches_any_glob;
+use crate::util::path_matches_globs_with_exclusions;
 use crate::WatchSnapshot;
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -194,10 +194,15 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
                         .as_deref()
                         .map(|h| format!(" held_by={h}"))
                         .unwrap_or_default();
-                    if c.status == "stale" {
-                        format!("{} [{} lapsed{hb}]", c.globs.join(","), c.mode)
+                    let excl = if c.exclusions.is_empty() {
+                        String::new()
                     } else {
-                        format!("{} [{}{hb}]", c.globs.join(","), c.mode)
+                        format!(" excl=[{}]", c.exclusions.join(","))
+                    };
+                    if c.status == "stale" {
+                        format!("{} [{} lapsed{hb}{excl}]", c.globs.join(","), c.mode)
+                    } else {
+                        format!("{} [{}{hb}{excl}]", c.globs.join(","), c.mode)
                     }
                 })
                 .collect();
@@ -2001,15 +2006,19 @@ fn unclaimed_dirty_files(snap: &WatchSnapshot) -> Vec<String> {
     if snap.dirty_files.is_empty() {
         return Vec::new();
     }
-    let active_globs: Vec<String> = snap
+    let active_claims: Vec<&crate::model::Claim> = snap
         .claims
         .iter()
         .filter(|c| c.status == "active")
-        .flat_map(|c| c.globs.iter().cloned())
         .collect();
     snap.dirty_files
         .iter()
-        .filter(|p| !p.starts_with(".parley/") && !path_matches_any_glob(p, &active_globs))
+        .filter(|p| {
+            !p.starts_with(".parley/")
+                && !active_claims
+                    .iter()
+                    .any(|c| path_matches_globs_with_exclusions(p, &c.globs, &c.exclusions))
+        })
         .cloned()
         .collect()
 }

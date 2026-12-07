@@ -247,6 +247,80 @@ fn segments_disjoint(a: &str, b: &str) -> bool {
     !sa.ends_with(sb) && !sb.ends_with(sa)
 }
 
+/// Checks if a normalized file path matches any of the given normalized globs/paths
+/// while not matching any excluded globs/paths.
+pub fn path_matches_globs_with_exclusions(
+    path: &str,
+    globs: &[String],
+    exclusions: &[String],
+) -> bool {
+    path_matches_any_glob(path, globs) && !path_matches_any_glob(path, exclusions)
+}
+
+/// Returns true when every target covered by `narrower` is also covered by `broader`.
+pub fn glob_covers(broader: &str, narrower: &str) -> bool {
+    let b = broader.trim_end_matches('/');
+    let n = narrower.trim_end_matches('/');
+    if b == n {
+        return true;
+    }
+    if is_url(b) || is_url(n) || is_virtual_target(b) || is_virtual_target(n) {
+        return false;
+    }
+    if b == "**" {
+        return true;
+    }
+    if !has_glob_meta(b) && (n == b || n.starts_with(&format!("{b}/"))) {
+        return true;
+    }
+    if let Some(b_dir) = b.strip_suffix("/**").or_else(|| (b == "**").then_some("")) {
+        if let Some(n_dir) = n.strip_suffix("/**").or_else(|| (n == "**").then_some("")) {
+            if b_dir.is_empty() || n_dir == b_dir || n_dir.starts_with(&format!("{b_dir}/")) {
+                return true;
+            }
+        }
+        if !has_glob_meta(n)
+            && (b_dir.is_empty() || n == b_dir || n.starts_with(&format!("{b_dir}/")))
+        {
+            return true;
+        }
+    }
+    if !has_glob_meta(n) {
+        if let Ok(gb) = Glob::new(b) {
+            if gb.compile_matcher().is_match(n) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Computes overlapping globs from `globs_a` against `globs_b`, factoring out
+/// carve-out `excl_a` and `excl_b` exclusions.
+pub fn globs_overlap_with_exclusions(
+    globs_a: &[String],
+    excl_a: &[String],
+    globs_b: &[String],
+    excl_b: &[String],
+) -> Vec<String> {
+    let mut overlapping = Vec::new();
+    for a in globs_a {
+        for b in globs_b {
+            if !globs_overlap(a, b) {
+                continue;
+            }
+            if excl_a.iter().any(|e| glob_covers(e, b)) || excl_b.iter().any(|e| glob_covers(e, a))
+            {
+                continue;
+            }
+            overlapping.push(a.clone());
+        }
+    }
+    overlapping.sort();
+    overlapping.dedup();
+    overlapping
+}
+
 /// Determines whether two normalized claim targets (paths, globs, `resource:*`, or `lane:*`) overlap.
 pub fn globs_overlap(a: &str, b: &str) -> bool {
     if is_url(a) || is_url(b) {
@@ -449,6 +523,44 @@ mod tests {
         assert!(!globs_overlap(
             "https://example.com/a/b",
             "https://example.com/a/c"
+        ));
+    }
+
+    #[test]
+    fn test_globs_overlap_with_exclusions() {
+        let globs_a = vec!["work/trial/**".to_string()];
+        let excl_a = vec![
+            "work/trial/a.py".to_string(),
+            "work/trial/sub/**".to_string(),
+        ];
+
+        assert!(globs_overlap_with_exclusions(
+            &globs_a,
+            &excl_a,
+            &["work/trial/a.py".to_string()],
+            &[],
+        )
+        .is_empty());
+        assert!(globs_overlap_with_exclusions(
+            &globs_a,
+            &excl_a,
+            &["work/trial/sub/helper.py".to_string()],
+            &[],
+        )
+        .is_empty());
+        assert_eq!(
+            globs_overlap_with_exclusions(&globs_a, &excl_a, &["work/trial/b.py".to_string()], &[]),
+            vec!["work/trial/**".to_string()]
+        );
+        assert!(!path_matches_globs_with_exclusions(
+            "work/trial/a.py",
+            &globs_a,
+            &excl_a
+        ));
+        assert!(path_matches_globs_with_exclusions(
+            "work/trial/b.py",
+            &globs_a,
+            &excl_a
         ));
     }
 }

@@ -348,7 +348,6 @@ pub struct WhoamiArgs {
 
 #[derive(Debug, Args)]
 pub struct ClaimArgs {
-    #[arg(required = true)]
     pub globs: Vec<String>,
     #[arg(long, default_value = "exclusive")]
     pub mode: String,
@@ -358,6 +357,9 @@ pub struct ClaimArgs {
     pub ttl: Option<i64>,
     #[arg(long)]
     pub force: bool,
+    /// Required justification when `--force` overrides an active peer claim, or reason for `--request-release` / `--decline-release`
+    #[arg(long)]
+    pub reason: Option<String>,
     #[arg(long)]
     pub strict: bool,
     #[arg(long, alias = "check")]
@@ -365,6 +367,21 @@ pub struct ClaimArgs {
     /// Record an external runner/writer holding this claim (preserved across normal `parley leave`)
     #[arg(long = "held-by")]
     pub held_by: Option<String>,
+    /// Politely ask the owner of `<CLAIM_ID>` to release matching `globs` (or the whole claim)
+    #[arg(long = "request-release")]
+    pub request_release: Option<String>,
+    /// Voluntarily carve out `globs` from one of your own active claims by adding exclusions
+    #[arg(long = "release-part")]
+    pub release_part: Option<String>,
+    /// Accept a pending release request ID and carve out its requested globs
+    #[arg(long = "accept-release")]
+    pub accept_release: Option<String>,
+    /// Decline a pending release request ID
+    #[arg(long = "decline-release")]
+    pub decline_release: Option<String>,
+    /// Escalation timeout in seconds for `--request-release` (auto-promotes only if owner goes stale/expired/left)
+    #[arg(long)]
+    pub timeout: Option<i64>,
 }
 
 #[derive(Debug, Args)]
@@ -993,7 +1010,111 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             }
         }
         Commands::Claim(args) => {
-            let res = match engine.claim_with_held_by(
+            if let Some(claim_id) = args.request_release {
+                let reason = args.reason.as_deref().ok_or_else(|| {
+                    AppError::InvalidInput(
+                        "`--request-release` requires `--reason \"<why>\"`".into(),
+                    )
+                })?;
+                let req = engine.request_claim_release(
+                    agent,
+                    harness,
+                    &claim_id,
+                    args.globs,
+                    reason,
+                    args.timeout,
+                )?;
+                let rendered = format_output(cli.format, &req, || {
+                    format!(
+                        "Release request `{}` sent to `{}` for claim `{}` [{}] (expires: {})\n",
+                        req.id,
+                        req.owner,
+                        req.claim_id,
+                        req.globs.join(", "),
+                        req.expires_at
+                    )
+                })?;
+                record_cli_simple(
+                    &engine,
+                    agent,
+                    harness,
+                    "cli.claim_request_release",
+                    &rendered,
+                    "ok",
+                    &[],
+                );
+                return Ok(rendered);
+            }
+            if let Some(claim_id) = args.release_part {
+                let claim = engine.release_claim_part(agent, harness, &claim_id, args.globs)?;
+                let rendered = format_output(cli.format, &claim, || {
+                    let excl = if claim.exclusions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", exclusions=[{}]", claim.exclusions.join(", "))
+                    };
+                    format!(
+                        "Claim `{}` status=`{}` globs=[{}]{}\n",
+                        claim.id,
+                        claim.status,
+                        claim.globs.join(", "),
+                        excl
+                    )
+                })?;
+                record_cli_simple(
+                    &engine,
+                    agent,
+                    harness,
+                    "cli.claim_release_part",
+                    &rendered,
+                    "ok",
+                    &[],
+                );
+                return Ok(rendered);
+            }
+            if let Some(req_id) = args.accept_release {
+                let (req, claim) = engine.accept_claim_release(agent, harness, &req_id)?;
+                let payload = serde_json::json!({ "request": req, "claim": claim });
+                let rendered = format_output(cli.format, &payload, || {
+                    format!(
+                        "Accepted release request `{}` for claim `{}` (status=`{}`)\n",
+                        req.id, claim.id, claim.status
+                    )
+                })?;
+                record_cli_simple(
+                    &engine,
+                    agent,
+                    harness,
+                    "cli.claim_accept_release",
+                    &rendered,
+                    "ok",
+                    &[],
+                );
+                return Ok(rendered);
+            }
+            if let Some(req_id) = args.decline_release {
+                let req = engine.decline_claim_release(
+                    agent,
+                    harness,
+                    &req_id,
+                    args.reason.as_deref(),
+                )?;
+                let rendered = format_output(cli.format, &req, || {
+                    format!("Declined release request `{}`.\n", req.id)
+                })?;
+                record_cli_simple(
+                    &engine,
+                    agent,
+                    harness,
+                    "cli.claim_decline_release",
+                    &rendered,
+                    "ok",
+                    &[],
+                );
+                return Ok(rendered);
+            }
+
+            let res = match engine.claim_full(
                 agent,
                 harness,
                 args.globs,
@@ -1001,6 +1122,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.intent,
                 args.ttl,
                 args.force,
+                args.reason,
                 args.strict,
                 args.check_only,
                 args.held_by,
@@ -1036,6 +1158,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     ));
                 } else {
                     out.push_str("Claim check completed.\n");
+                }
+                if !res.partially_stolen_ids.is_empty() {
+                    out.push_str(&format!(
+                        "Partially carved claims (exclusions added): {}\n",
+                        res.partially_stolen_ids.join(", ")
+                    ));
                 }
                 if !res.stolen_ids.is_empty() {
                     out.push_str(&format!(

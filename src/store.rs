@@ -2,13 +2,14 @@ use crate::config::Config;
 use crate::error::AppError;
 use crate::git::GitContext;
 use crate::model::{
-    Claim, Conflict, Event, Fact, FactEvidence, Handoff, Message, Proposal, ProposalVote,
-    ProposalVoteOutcome, Session, Task, VerifiedCommand,
+    Claim, ClaimReleaseRequest, Conflict, Event, Fact, FactEvidence, Handoff, Message, Proposal,
+    ProposalVote, ProposalVoteOutcome, Session, Task, VerifiedCommand,
 };
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
-    atomic_write, canonical_str, fmt_ts, globs_overlap, is_url, is_virtual_target, new_ulid,
-    normalize_claim_target, normalize_repo_path, normalize_scope_target, now_utc, parse_ts,
+    atomic_write, canonical_str, fmt_ts, glob_covers, globs_overlap, globs_overlap_with_exclusions,
+    is_url, is_virtual_target, new_ulid, normalize_claim_target, normalize_repo_path,
+    normalize_scope_target, now_utc, parse_ts,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -216,6 +217,7 @@ pub struct ClaimAcquireRequest {
     pub intent: Option<String>,
     pub ttl_seconds: Option<i64>,
     pub force: bool,
+    pub reason: Option<String>,
     pub strict: bool,
     pub check_only: bool,
     pub held_by: Option<String>,
@@ -228,6 +230,8 @@ pub struct ClaimAcquireResult {
     pub conflicts: Vec<Conflict>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stolen_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partially_stolen_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protected_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -528,6 +532,7 @@ impl Store {
               agent_id         TEXT NOT NULL,
               worktree         TEXT NOT NULL,
               globs_json       TEXT NOT NULL,
+              exclusions_json  TEXT NOT NULL DEFAULT '[]',
               mode             TEXT NOT NULL CHECK (mode IN ('exclusive', 'shared')),
               intent           TEXT,
               status           TEXT NOT NULL,
@@ -538,6 +543,20 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(status, lease_expires_at);
             CREATE INDEX IF NOT EXISTS idx_claims_agent ON claims(agent_id, status);
+
+            CREATE TABLE IF NOT EXISTS claim_release_requests (
+              id              TEXT PRIMARY KEY,
+              claim_id        TEXT NOT NULL,
+              requester       TEXT NOT NULL,
+              owner           TEXT NOT NULL,
+              globs_json      TEXT NOT NULL,
+              reason          TEXT NOT NULL,
+              status          TEXT NOT NULL,
+              timeout_seconds INTEGER NOT NULL,
+              created_at      TEXT NOT NULL,
+              expires_at      TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_claim_release_owner ON claim_release_requests(owner, status);
 
             CREATE TABLE IF NOT EXISTS tasks (
               id              TEXT PRIMARY KEY,
@@ -667,6 +686,7 @@ impl Store {
         // Idempotent column migrations for any older v0.1 DBs.
         self.ensure_column("claims", "ttl_seconds", "INTEGER")?;
         self.ensure_column("claims", "held_by", "TEXT")?;
+        self.ensure_column("claims", "exclusions_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("tasks", "kind", "TEXT NOT NULL DEFAULT 'task'")?;
         self.ensure_column("tasks", "scope_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("tasks", "repro_cmd", "TEXT")?;
@@ -873,6 +893,7 @@ impl Store {
         }
 
         self.sweep_handoffs(now)?;
+        self.sweep_release_requests(now)?;
 
         Ok(())
     }
@@ -1435,27 +1456,31 @@ impl Store {
         self.sweep_leases(now)?;
 
         let sql = if include_inactive {
-            "SELECT id, agent_id, worktree, globs_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at, held_by FROM claims ORDER BY created_at DESC"
+            "SELECT id, agent_id, worktree, globs_json, exclusions_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at, held_by FROM claims ORDER BY created_at DESC"
         } else {
-            "SELECT id, agent_id, worktree, globs_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at, held_by FROM claims WHERE status IN ('active', 'stale') ORDER BY created_at DESC"
+            "SELECT id, agent_id, worktree, globs_json, exclusions_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at, held_by FROM claims WHERE status IN ('active', 'stale') ORDER BY created_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
             .query_map([], |row| {
                 let globs_json: String = row.get(3)?;
+                let exclusions_json: String = row.get(4)?;
                 let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
+                let exclusions: Vec<String> =
+                    serde_json::from_str(&exclusions_json).unwrap_or_default();
                 Ok(Claim {
                     id: row.get(0)?,
                     agent_id: row.get(1)?,
                     worktree: row.get(2)?,
                     globs,
-                    mode: row.get(4)?,
-                    intent: row.get(5)?,
-                    held_by: row.get(10)?,
-                    status: row.get(6)?,
-                    ttl_seconds: row.get(7)?,
-                    created_at: row.get(8)?,
-                    lease_expires_at: row.get(9)?,
+                    exclusions,
+                    mode: row.get(5)?,
+                    intent: row.get(6)?,
+                    held_by: row.get(11)?,
+                    status: row.get(7)?,
+                    ttl_seconds: row.get(8)?,
+                    created_at: row.get(9)?,
+                    lease_expires_at: row.get(10)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1502,16 +1527,8 @@ impl Store {
             if incoming_mode == "shared" && claim.mode == "shared" {
                 continue;
             }
-            let mut overlapping = Vec::new();
-            for inc in incoming_globs {
-                for existing in &claim.globs {
-                    if globs_overlap(inc, existing) {
-                        overlapping.push(existing.clone());
-                    }
-                }
-            }
-            overlapping.sort();
-            overlapping.dedup();
+            let overlapping =
+                globs_overlap_with_exclusions(&claim.globs, &claim.exclusions, incoming_globs, &[]);
             if !overlapping.is_empty() {
                 let branch = sessions
                     .iter()
@@ -1638,6 +1655,7 @@ impl Store {
                 claim: None,
                 conflicts,
                 stolen_ids: Vec::new(),
+                partially_stolen_ids: Vec::new(),
                 protected_warnings,
                 lane_warnings,
                 takeover_hints,
@@ -1654,36 +1672,63 @@ impl Store {
             });
         }
 
+        let clean_reason =
+            guard_opt_text("reason", req.reason.clone(), &self.config.security, false)?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
         let mut stolen_ids = Vec::new();
+        let mut partially_stolen_ids = Vec::new();
         if req.force && !conflicts.is_empty() {
+            let has_active_owner = conflicts.iter().any(|c| c.owner_status == "active");
+            if has_active_owner && clean_reason.is_none() {
+                return Err(AppError::InvalidInput(
+                    "force-stealing an active claim requires `--reason \"<why>\"`; for a polite handoff use `parley claim --request-release <claim-id> --reason \"...\"`".into(),
+                ));
+            }
             for c in &conflicts {
-                self.conn.execute(
-                    "UPDATE claims SET status = 'stolen' WHERE id = ?1",
-                    params![c.claim_id],
+                let (fully_removed, remaining_globs, new_exclusions) = self.carve_claim_globs(
+                    &c.claim_id,
+                    &norm_globs,
+                    &req.agent_id,
+                    "stolen",
+                    "claim.stolen",
+                    "claim.partially_stolen",
+                    clean_reason.as_deref().or(req.intent.as_deref()),
                 )?;
                 stolen_ids.push(c.claim_id.clone());
-                self.append_event(
-                    &req.agent_id,
-                    "claim.stolen",
-                    Some(&c.claim_id),
-                    &serde_json::json!({
-                        "displaced_agent": c.owner,
-                        "globs": c.overlapping_globs,
-                        "intent": req.intent
-                    }),
-                )?;
+                if !fully_removed {
+                    partially_stolen_ids.push(c.claim_id.clone());
+                }
+                let reason_text = clean_reason
+                    .as_deref()
+                    .or(req.intent.as_deref())
+                    .unwrap_or("no reason given");
+                let body = if fully_removed {
+                    format!(
+                        "Claim {} ({}) was force-taken by {} (reason: {}).",
+                        c.claim_id,
+                        c.overlapping_globs.join(", "),
+                        req.agent_id,
+                        reason_text
+                    )
+                } else {
+                    format!(
+                        "Claim {} had [{}] partially force-taken by {} (reason: {}); remaining globs [{}] now exclude [{}].",
+                        c.claim_id,
+                        norm_globs.join(", "),
+                        req.agent_id,
+                        reason_text,
+                        remaining_globs.join(", "),
+                        new_exclusions.join(", "),
+                    )
+                };
                 let _ = self.send_message(MessageSendRequest {
                     from: req.agent_id.clone(),
                     to: vec![format!("@{}", c.owner)],
                     kind: "warning".to_string(),
-                    body: format!(
-                        "Claim {} ({}) was force-taken by {} ({}).",
-                        c.claim_id,
-                        c.overlapping_globs.join(", "),
-                        req.agent_id,
-                        req.intent.as_deref().unwrap_or("no intent given")
-                    ),
-                    refs: c.overlapping_globs.clone(),
+                    body,
+                    refs: norm_globs.clone(),
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
@@ -1702,11 +1747,12 @@ impl Store {
             lease_expires_at: String,
             created_at: String,
             held_by: Option<String>,
+            exclusions_json: String,
         }
         let existing_same: Option<ExistingClaimRow> = self
             .conn
             .query_row(
-                "SELECT id, ttl_seconds, lease_expires_at, created_at, held_by FROM claims WHERE agent_id = ?1 AND globs_json = ?2 AND mode = ?3 AND status IN ('active', 'stale') LIMIT 1",
+                "SELECT id, ttl_seconds, lease_expires_at, created_at, held_by, exclusions_json FROM claims WHERE agent_id = ?1 AND globs_json = ?2 AND mode = ?3 AND status IN ('active', 'stale') LIMIT 1",
                 params![req.agent_id, globs_json, mode],
                 |row| {
                     Ok(ExistingClaimRow {
@@ -1715,6 +1761,7 @@ impl Store {
                         lease_expires_at: row.get(2)?,
                         created_at: row.get(3)?,
                         held_by: row.get(4)?,
+                        exclusions_json: row.get(5)?,
                     })
                 },
             )
@@ -1730,15 +1777,23 @@ impl Store {
             let existing_exp = parse_ts(&prev.lease_expires_at).unwrap_or(now);
             let exp_str = fmt_ts(existing_exp.max(candidate));
             let next_held_by = req.held_by.clone().or(prev.held_by);
+            let next_exclusions: Vec<String> = if conflicts.is_empty() || req.force {
+                Vec::new()
+            } else {
+                serde_json::from_str(&prev.exclusions_json).unwrap_or_default()
+            };
+            let next_excl_json = serde_json::to_string(&next_exclusions)
+                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
             self.conn.execute(
-                "UPDATE claims SET status = 'active', intent = COALESCE(?2, intent), lease_expires_at = ?3, worktree = ?4, ttl_seconds = ?5, held_by = ?6 WHERE id = ?1",
-                params![prev.id, req.intent, exp_str, req.worktree, ttl, next_held_by],
+                "UPDATE claims SET status = 'active', intent = COALESCE(?2, intent), lease_expires_at = ?3, worktree = ?4, ttl_seconds = ?5, held_by = ?6, exclusions_json = ?7 WHERE id = ?1",
+                params![prev.id, req.intent, exp_str, req.worktree, ttl, next_held_by, next_excl_json],
             )?;
             Claim {
                 id: prev.id,
                 agent_id: req.agent_id,
                 worktree: req.worktree,
                 globs: norm_globs,
+                exclusions: next_exclusions,
                 mode,
                 intent: req.intent,
                 held_by: next_held_by,
@@ -1752,7 +1807,7 @@ impl Store {
             let exp_str = fmt_ts(now + Duration::seconds(ttl));
             let id = new_ulid();
             self.conn.execute(
-                "INSERT INTO claims (id, agent_id, worktree, globs_json, mode, intent, held_by, status, ttl_seconds, created_at, lease_expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10)",
+                "INSERT INTO claims (id, agent_id, worktree, globs_json, exclusions_json, mode, intent, held_by, status, ttl_seconds, created_at, lease_expires_at) VALUES (?1, ?2, ?3, ?4, '[]', ?5, ?6, ?7, 'active', ?8, ?9, ?10)",
                 params![id, req.agent_id, req.worktree, globs_json, mode, req.intent, req.held_by, ttl, now_str, exp_str],
             )?;
             self.append_event(
@@ -1766,6 +1821,7 @@ impl Store {
                 agent_id: req.agent_id,
                 worktree: req.worktree,
                 globs: norm_globs,
+                exclusions: Vec::new(),
                 mode,
                 intent: req.intent,
                 held_by: req.held_by,
@@ -1781,6 +1837,7 @@ impl Store {
             claim: Some(claim),
             conflicts: remaining_conflicts,
             stolen_ids,
+            partially_stolen_ids,
             protected_warnings,
             lane_warnings,
             takeover_hints,
@@ -1913,6 +1970,559 @@ impl Store {
             }
         }
         Ok(released_ids)
+    }
+
+    pub fn get_claim(&self, claim_id: &str) -> Result<Option<Claim>, AppError> {
+        let now = now_utc();
+        let mut c: Option<Claim> = self
+            .conn
+            .query_row(
+                "SELECT id, agent_id, worktree, globs_json, exclusions_json, mode, intent, held_by, status, ttl_seconds, created_at, lease_expires_at FROM claims WHERE id = ?1",
+                params![claim_id],
+                |row| {
+                    let globs_json: String = row.get(3)?;
+                    let exclusions_json: String = row.get(4)?;
+                    let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
+                    let exclusions: Vec<String> =
+                        serde_json::from_str(&exclusions_json).unwrap_or_default();
+                    Ok(Claim {
+                        id: row.get(0)?,
+                        agent_id: row.get(1)?,
+                        worktree: row.get(2)?,
+                        globs,
+                        exclusions,
+                        mode: row.get(5)?,
+                        intent: row.get(6)?,
+                        held_by: row.get(7)?,
+                        status: row.get(8)?,
+                        ttl_seconds: row.get(9)?,
+                        created_at: row.get(10)?,
+                        lease_expires_at: row.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(ref mut claim) = c {
+            let blocked = self
+                .get_session(&claim.agent_id)?
+                .is_some_and(|s| s.status == "blocked" || s.status == "away");
+            if blocked && (claim.status == "active" || claim.status == "stale") {
+                claim.status = "active".to_string();
+            } else {
+                claim.status = self.effective_status(&claim.status, &claim.lease_expires_at, now);
+            }
+        }
+        Ok(c)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn carve_claim_globs(
+        &self,
+        claim_id: &str,
+        carve_globs: &[String],
+        actor: &str,
+        final_status: &str,
+        full_event: &str,
+        partial_event: &str,
+        reason: Option<&str>,
+    ) -> Result<(bool, Vec<String>, Vec<String>), AppError> {
+        let existing = self
+            .get_claim(claim_id)?
+            .ok_or_else(|| AppError::InvalidInput(format!("unknown claim `{claim_id}`")))?;
+
+        let remaining: Vec<String> = existing
+            .globs
+            .iter()
+            .filter(|g| !carve_globs.iter().any(|cg| glob_covers(cg, g)))
+            .cloned()
+            .collect();
+
+        if remaining.is_empty() {
+            self.conn.execute(
+                "UPDATE claims SET status = ?2 WHERE id = ?1",
+                params![claim_id, final_status],
+            )?;
+            self.append_event(
+                actor,
+                full_event,
+                Some(claim_id),
+                &serde_json::json!({
+                    "displaced_agent": existing.agent_id,
+                    "globs": existing.globs,
+                    "reason": reason,
+                }),
+            )?;
+            return Ok((true, Vec::new(), existing.exclusions));
+        }
+
+        let mut exclusions = existing.exclusions.clone();
+        for cg in carve_globs {
+            if remaining.iter().any(|rg| globs_overlap(rg, cg)) {
+                exclusions.push(cg.clone());
+            }
+        }
+        exclusions.sort();
+        exclusions.dedup();
+
+        let rem_json = serde_json::to_string(&remaining)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        let excl_json = serde_json::to_string(&exclusions)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        self.conn.execute(
+            "UPDATE claims SET globs_json = ?2, exclusions_json = ?3 WHERE id = ?1",
+            params![claim_id, rem_json, excl_json],
+        )?;
+        self.append_event(
+            actor,
+            partial_event,
+            Some(claim_id),
+            &serde_json::json!({
+                "displaced_agent": existing.agent_id,
+                "globs": carve_globs,
+                "stolen_globs": carve_globs,
+                "remaining_globs": remaining,
+                "exclusions": exclusions,
+                "reason": reason,
+            }),
+        )?;
+        Ok((false, remaining, exclusions))
+    }
+
+    pub fn request_claim_release(
+        &self,
+        requester: &str,
+        claim_id: &str,
+        globs: Vec<String>,
+        reason: &str,
+        timeout_seconds: Option<i64>,
+        repo_root: Option<&Path>,
+    ) -> Result<ClaimReleaseRequest, AppError> {
+        let claim = self
+            .get_claim(claim_id)?
+            .ok_or_else(|| AppError::InvalidInput(format!("unknown claim `{claim_id}`")))?;
+        if claim.status != "active" && claim.status != "stale" {
+            return Err(AppError::InvalidInput(format!(
+                "claim `{claim_id}` is `{}` and not active",
+                claim.status
+            )));
+        }
+        if claim.agent_id == requester {
+            return Err(AppError::InvalidInput(format!(
+                "claim `{claim_id}` already belongs to `{requester}`; use `--release-part` or `parley release` instead"
+            )));
+        }
+        let clean_reason = guard_text("reason", reason.trim(), &self.config.security, false)?;
+        if clean_reason.is_empty() {
+            return Err(AppError::InvalidInput(
+                "release request requires non-empty `--reason`".into(),
+            ));
+        }
+
+        let target_globs = if globs.is_empty() {
+            claim.globs.clone()
+        } else {
+            let mut norm = Vec::with_capacity(globs.len());
+            for g in &globs {
+                norm.push(normalize_claim_target(g, repo_root)?);
+            }
+            norm.sort();
+            norm.dedup();
+            norm
+        };
+
+        let now = now_utc();
+        let timeout_secs = timeout_seconds.unwrap_or(300).max(1);
+        let created_at = fmt_ts(now);
+        let expires_at = fmt_ts(now + Duration::seconds(timeout_secs));
+        let id = new_ulid();
+        let globs_json = serde_json::to_string(&target_globs)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+
+        self.conn.execute(
+            "INSERT INTO claim_release_requests (id, claim_id, requester, owner, globs_json, reason, status, timeout_seconds, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, ?9)",
+            params![
+                id,
+                claim_id,
+                requester,
+                claim.agent_id,
+                globs_json,
+                clean_reason,
+                timeout_secs,
+                created_at,
+                expires_at
+            ],
+        )?;
+        self.append_event(
+            requester,
+            "claim.release_requested",
+            Some(&id),
+            &serde_json::json!({
+                "claim_id": claim_id,
+                "owner": claim.agent_id,
+                "globs": target_globs,
+                "reason": clean_reason,
+                "timeout_seconds": timeout_secs,
+            }),
+        )?;
+        let _ = self.send_message(MessageSendRequest {
+            from: requester.to_string(),
+            to: vec![format!("@{}", claim.agent_id)],
+            kind: "request".to_string(),
+            body: format!(
+                "Release request `{id}` for claim `{claim_id}` [{}]: {clean_reason}. Accept with `parley claim --accept-release {id}` (or `parley claim --release-part {claim_id} {}`), or decline with `parley claim --decline-release {id}`.",
+                target_globs.join(", "),
+                target_globs.join(" "),
+            ),
+            refs: target_globs.clone(),
+            thread_id: None,
+            reply_to: None,
+            allow_secret_like: true,
+        });
+
+        Ok(ClaimReleaseRequest {
+            id,
+            claim_id: claim_id.to_string(),
+            requester: requester.to_string(),
+            owner: claim.agent_id,
+            globs: target_globs,
+            reason: clean_reason,
+            status: "pending".to_string(),
+            timeout_seconds: timeout_secs,
+            created_at,
+            expires_at,
+        })
+    }
+
+    pub fn release_claim_part(
+        &self,
+        owner: &str,
+        claim_id: &str,
+        globs: Vec<String>,
+        repo_root: Option<&Path>,
+    ) -> Result<Claim, AppError> {
+        let claim = self
+            .get_claim(claim_id)?
+            .ok_or_else(|| AppError::InvalidInput(format!("unknown claim `{claim_id}`")))?;
+        if claim.agent_id != owner {
+            return Err(AppError::InvalidInput(format!(
+                "claim `{claim_id}` is owned by `{}`, not `{owner}`",
+                claim.agent_id
+            )));
+        }
+        if claim.status != "active" && claim.status != "stale" {
+            return Err(AppError::InvalidInput(format!(
+                "claim `{claim_id}` is `{}` and cannot be partially released",
+                claim.status
+            )));
+        }
+        if globs.is_empty() {
+            return Err(AppError::InvalidInput(
+                "pass at least one path/glob to `--release-part` (or use `parley release` for full release)".into(),
+            ));
+        }
+        let mut norm = Vec::with_capacity(globs.len());
+        for g in &globs {
+            norm.push(normalize_claim_target(g, repo_root)?);
+        }
+        norm.sort();
+        norm.dedup();
+
+        let _ = self.carve_claim_globs(
+            claim_id,
+            &norm,
+            owner,
+            "released",
+            "claim.released",
+            "claim.released",
+            Some("voluntary partial release"),
+        )?;
+
+        let pending = self.list_pending_release_requests(Some(owner))?;
+        for req in pending {
+            if req.claim_id == claim_id
+                && req
+                    .globs
+                    .iter()
+                    .all(|rg| norm.iter().any(|ng| glob_covers(ng, rg)))
+            {
+                self.conn.execute(
+                    "UPDATE claim_release_requests SET status = 'accepted' WHERE id = ?1",
+                    params![req.id],
+                )?;
+                let _ = self.send_message(MessageSendRequest {
+                    from: owner.to_string(),
+                    to: vec![format!("@{}", req.requester)],
+                    kind: "info".to_string(),
+                    body: format!(
+                        "Release request `{}` accepted by `{owner}`: carved out [{}] from claim `{claim_id}`.",
+                        req.id,
+                        norm.join(", ")
+                    ),
+                    refs: norm.clone(),
+                    thread_id: None,
+                    reply_to: None,
+                    allow_secret_like: true,
+                });
+            }
+        }
+
+        self.get_claim(claim_id)?
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("claim disappeared after carve")))
+    }
+
+    fn get_release_request(&self, req_id: &str) -> Result<Option<ClaimReleaseRequest>, AppError> {
+        self.conn
+            .query_row(
+                "SELECT id, claim_id, requester, owner, globs_json, reason, status, timeout_seconds, created_at, expires_at \
+                 FROM claim_release_requests WHERE id = ?1",
+                params![req_id],
+                |row| {
+                    let globs_json: String = row.get(4)?;
+                    let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
+                    Ok(ClaimReleaseRequest {
+                        id: row.get(0)?,
+                        claim_id: row.get(1)?,
+                        requester: row.get(2)?,
+                        owner: row.get(3)?,
+                        globs,
+                        reason: row.get(5)?,
+                        status: row.get(6)?,
+                        timeout_seconds: row.get(7)?,
+                        created_at: row.get(8)?,
+                        expires_at: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn accept_claim_release(
+        &self,
+        owner: &str,
+        req_id: &str,
+        repo_root: Option<&Path>,
+    ) -> Result<(ClaimReleaseRequest, Claim), AppError> {
+        let mut req = self
+            .get_release_request(req_id)?
+            .ok_or_else(|| AppError::InvalidInput(format!("unknown release request `{req_id}`")))?;
+        if req.owner != owner {
+            return Err(AppError::InvalidInput(format!(
+                "release request `{req_id}` belongs to owner `{}`, not `{owner}`",
+                req.owner
+            )));
+        }
+        if req.status != "pending" {
+            return Err(AppError::InvalidInput(format!(
+                "release request `{req_id}` is already `{}`",
+                req.status
+            )));
+        }
+        let updated_claim =
+            self.release_claim_part(owner, &req.claim_id, req.globs.clone(), repo_root)?;
+        self.conn.execute(
+            "UPDATE claim_release_requests SET status = 'accepted' WHERE id = ?1",
+            params![req_id],
+        )?;
+        self.append_event(
+            owner,
+            "claim.release_accepted",
+            Some(req_id),
+            &serde_json::json!({ "claim_id": req.claim_id, "globs": req.globs }),
+        )?;
+        req.status = "accepted".to_string();
+        Ok((req, updated_claim))
+    }
+
+    pub fn decline_claim_release(
+        &self,
+        owner: &str,
+        req_id: &str,
+        reason: Option<&str>,
+    ) -> Result<ClaimReleaseRequest, AppError> {
+        let mut req = self
+            .get_release_request(req_id)?
+            .ok_or_else(|| AppError::InvalidInput(format!("unknown release request `{req_id}`")))?;
+        if req.owner != owner {
+            return Err(AppError::InvalidInput(format!(
+                "release request `{req_id}` belongs to owner `{}`, not `{owner}`",
+                req.owner
+            )));
+        }
+        if req.status != "pending" {
+            return Err(AppError::InvalidInput(format!(
+                "release request `{req_id}` is already `{}`",
+                req.status
+            )));
+        }
+        let clean_reason = guard_opt_text(
+            "reason",
+            reason.map(str::to_string),
+            &self.config.security,
+            false,
+        )?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+        self.conn.execute(
+            "UPDATE claim_release_requests SET status = 'declined' WHERE id = ?1",
+            params![req_id],
+        )?;
+        self.append_event(
+            owner,
+            "claim.release_declined",
+            Some(req_id),
+            &serde_json::json!({ "claim_id": req.claim_id, "reason": clean_reason }),
+        )?;
+        let _ = self.send_message(MessageSendRequest {
+            from: owner.to_string(),
+            to: vec![format!("@{}", req.requester)],
+            kind: "info".to_string(),
+            body: format!(
+                "Release request `{req_id}` for claim `{}` ([{}]) was declined by `{owner}`{}.",
+                req.claim_id,
+                req.globs.join(", "),
+                clean_reason
+                    .as_deref()
+                    .map(|r| format!(": {r}"))
+                    .unwrap_or_default()
+            ),
+            refs: req.globs.clone(),
+            thread_id: None,
+            reply_to: None,
+            allow_secret_like: true,
+        });
+        req.status = "declined".to_string();
+        Ok(req)
+    }
+
+    pub fn list_pending_release_requests(
+        &self,
+        owner: Option<&str>,
+    ) -> Result<Vec<ClaimReleaseRequest>, AppError> {
+        let sql = if owner.is_some() {
+            "SELECT id, claim_id, requester, owner, globs_json, reason, status, timeout_seconds, created_at, expires_at \
+             FROM claim_release_requests WHERE status = 'pending' AND owner = ?1 ORDER BY created_at ASC"
+        } else {
+            "SELECT id, claim_id, requester, owner, globs_json, reason, status, timeout_seconds, created_at, expires_at \
+             FROM claim_release_requests WHERE status = 'pending' ORDER BY created_at ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ClaimReleaseRequest> {
+            let globs_json: String = row.get(4)?;
+            let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
+            Ok(ClaimReleaseRequest {
+                id: row.get(0)?,
+                claim_id: row.get(1)?,
+                requester: row.get(2)?,
+                owner: row.get(3)?,
+                globs,
+                reason: row.get(5)?,
+                status: row.get(6)?,
+                timeout_seconds: row.get(7)?,
+                created_at: row.get(8)?,
+                expires_at: row.get(9)?,
+            })
+        };
+        let rows = if let Some(o) = owner {
+            stmt.query_map(params![o], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(rows)
+    }
+
+    pub fn sweep_release_requests(&self, now: DateTime<Utc>) -> Result<(), AppError> {
+        let now_str = fmt_ts(now);
+        let expired: Vec<ClaimReleaseRequest> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, claim_id, requester, owner, globs_json, reason, status, timeout_seconds, created_at, expires_at \
+                 FROM claim_release_requests WHERE status = 'pending' AND expires_at <= ?1 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![now_str], |row| {
+                    let globs_json: String = row.get(4)?;
+                    let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
+                    Ok(ClaimReleaseRequest {
+                        id: row.get(0)?,
+                        claim_id: row.get(1)?,
+                        requester: row.get(2)?,
+                        owner: row.get(3)?,
+                        globs,
+                        reason: row.get(5)?,
+                        status: row.get(6)?,
+                        timeout_seconds: row.get(7)?,
+                        created_at: row.get(8)?,
+                        expires_at: row.get(9)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        for req in expired {
+            let owner_status = self
+                .get_session(&req.owner)?
+                .map(|s| s.status)
+                .unwrap_or_else(|| "expired".to_string());
+            // Never auto-promote away from an active, blocked-on-human, or intentionally paused session.
+            if matches!(owner_status.as_str(), "active" | "blocked" | "away") {
+                continue;
+            }
+            if let Some(claim) = self.get_claim(&req.claim_id)? {
+                if claim.status == "active" || claim.status == "stale" {
+                    let _ = self.carve_claim_globs(
+                        &req.claim_id,
+                        &req.globs,
+                        "system",
+                        "stolen",
+                        "claim.stolen",
+                        "claim.partially_stolen",
+                        Some(&format!(
+                            "release request {} timed out with owner {}",
+                            req.id, owner_status
+                        )),
+                    )?;
+                }
+            }
+            self.conn.execute(
+                "UPDATE claim_release_requests SET status = 'promoted' WHERE id = ?1",
+                params![req.id],
+            )?;
+            self.append_event(
+                "system",
+                "claim.release_promoted",
+                Some(&req.id),
+                &serde_json::json!({
+                    "claim_id": req.claim_id,
+                    "requester": req.requester,
+                    "owner": req.owner,
+                    "owner_status": owner_status,
+                    "globs": req.globs,
+                }),
+            )?;
+            let _ = self.send_message(MessageSendRequest {
+                from: "system".to_string(),
+                to: vec![format!("@{}", req.requester), format!("@{}", req.owner)],
+                kind: "info".to_string(),
+                body: format!(
+                    "Release request `{}` for claim `{}` ([{}]) auto-promoted after owner `{}` became `{owner_status}`; `{}` may now acquire the scope.",
+                    req.id,
+                    req.claim_id,
+                    req.globs.join(", "),
+                    req.owner,
+                    req.requester,
+                ),
+                refs: req.globs,
+                thread_id: None,
+                reply_to: None,
+                allow_secret_like: true,
+            });
+        }
+        Ok(())
     }
 
     pub fn upsert_task(
@@ -3095,7 +3705,7 @@ impl Store {
         watch_globs: &[String],
     ) -> Result<Vec<String>, AppError> {
         let mut stmt = self.conn.prepare(
-            "SELECT payload FROM events WHERE seq > ?1 AND type IN ('claim.released', 'claim.expired', 'claim.stolen') ORDER BY seq ASC",
+            "SELECT payload FROM events WHERE seq > ?1 AND type IN ('claim.released', 'claim.expired', 'claim.stolen', 'claim.partially_stolen') ORDER BY seq ASC",
         )?;
         let payloads: Vec<String> = stmt
             .query_map(params![since_seq], |row| row.get(0))?
