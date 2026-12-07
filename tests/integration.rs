@@ -6953,3 +6953,191 @@ fn test_away_pause_leave_keep_claims_held_by_and_msg_warnings() {
         "expected away warning, got: {warnings:?}"
     );
 }
+
+#[test]
+fn test_wait_watch_globs_wakes_on_leave_and_claim_expiry_and_surfaces_brief_warning() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_plain_repo(&dir);
+
+    // 1. Waiter watches `src/hot.rs`; owner releases via `parley leave`.
+    let (c, _, err) = run_parley(&repo, &["--agent", "owner", "--harness", "codex", "join"]);
+    assert_eq!(c, 0, "owner join failed: {err}");
+    let (c, _, err) = run_parley(&repo, &["--agent", "owner", "claim", "src/hot.rs"]);
+    assert_eq!(c, 0, "owner claim failed: {err}");
+    let (c, b_s, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "waiter",
+            "--harness",
+            "claude",
+            "brief",
+        ],
+    );
+    assert_eq!(c, 0, "waiter brief failed: {err}");
+    let b_cursor = serde_json::from_str::<Value>(&b_s).unwrap()["next_cursor"]
+        .as_i64()
+        .unwrap();
+    let since_arg = b_cursor.to_string();
+
+    let repo_bg = repo.clone();
+    let since_bg = since_arg.clone();
+    let waiter_thread = std::thread::spawn(move || {
+        run_parley(
+            &repo_bg,
+            &[
+                "--format",
+                "json",
+                "--agent",
+                "waiter",
+                "wait",
+                "--since-seq",
+                &since_bg,
+                "--watch-glob",
+                "src/hot.rs",
+                "--timeout",
+                "8",
+            ],
+        )
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let (c, _, err) = run_parley(&repo, &["--agent", "owner", "leave"]);
+    assert_eq!(c, 0, "owner leave failed: {err}");
+
+    let (wc, w_out, w_err) = waiter_thread.join().unwrap();
+    assert_eq!(wc, 0, "wait after leave failed: {w_err}");
+    let w_json: Value = serde_json::from_str(&w_out).unwrap();
+    assert_eq!(w_json["woke_up"], true, "expected waiter to wake on leave");
+    assert_eq!(w_json["released_claims"][0], "src/hot.rs");
+
+    let (c, rel_log_s, err) = run_parley(
+        &repo,
+        &["--format", "json", "log", "--type", "claim.released"],
+    );
+    assert_eq!(c, 0, "log claim.released failed: {err}");
+    let rel_log: Value = serde_json::from_str(&rel_log_s).unwrap();
+    assert_eq!(rel_log.as_array().unwrap().len(), 1);
+    assert_eq!(rel_log[0]["payload"]["reason"], "leave");
+    assert_eq!(rel_log[0]["payload"]["globs"][0], "src/hot.rs");
+
+    // 2. Short-TTL repo: claim expires naturally while waiter is sleeping -> waiter wakes and brief warns both peers.
+    let dir2 = TempDir::new().unwrap();
+    let repo2 = init_plain_repo(&dir2);
+    let pdir2 = repo2.join(".parley");
+    std::fs::create_dir_all(&pdir2).unwrap();
+    std::fs::write(
+        pdir2.join("config.toml"),
+        "[leases]\nsession_ttl_seconds = 60\nclaim_ttl_seconds = 1\nstale_grace_seconds = 1\n",
+    )
+    .unwrap();
+
+    let (c, _, err) = run_parley(
+        &repo2,
+        &["--agent", "holder", "--harness", "codex", "brief"],
+    );
+    assert_eq!(c, 0, "holder initial brief failed: {err}");
+    let (c, _, err) = run_parley(&repo2, &["--agent", "holder", "claim", "src/expiring.rs"]);
+    assert_eq!(c, 0, "holder claim failed: {err}");
+    // Advance holder's cursor past claim.acquired while keeping claim active.
+    let (c, _, err) = run_parley(&repo2, &["--agent", "holder", "brief"]);
+    assert_eq!(c, 0, "holder second brief failed: {err}");
+
+    let (c, w2_s, err) = run_parley(
+        &repo2,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "watcher",
+            "--harness",
+            "claude",
+            "brief",
+            "--scope",
+            "src/expiring.rs",
+        ],
+    );
+    assert_eq!(c, 0, "watcher brief failed: {err}");
+    let w2_cursor = serde_json::from_str::<Value>(&w2_s).unwrap()["next_cursor"]
+        .as_i64()
+        .unwrap();
+    let w2_since = w2_cursor.to_string();
+
+    let repo2_bg = repo2.clone();
+    let watcher_thread = std::thread::spawn(move || {
+        run_parley(
+            &repo2_bg,
+            &[
+                "--format",
+                "json",
+                "--agent",
+                "watcher",
+                "wait",
+                "--since-seq",
+                &w2_since,
+                "--watch-glob",
+                "src/expiring.rs",
+                "--timeout",
+                "8",
+            ],
+        )
+    });
+
+    let (wc2, w2_out, w2_err) = watcher_thread.join().unwrap();
+    assert_eq!(wc2, 0, "wait after expiry failed: {w2_err}");
+    let w2_json: Value = serde_json::from_str(&w2_out).unwrap();
+    assert_eq!(
+        w2_json["woke_up"], true,
+        "expected waiter to wake on claim expiry"
+    );
+    assert_eq!(w2_json["released_claims"][0], "src/expiring.rs");
+
+    let (c, exp_log_s, err) = run_parley(
+        &repo2,
+        &["--format", "json", "log", "--type", "claim.expired"],
+    );
+    assert_eq!(c, 0, "log claim.expired failed: {err}");
+    let exp_log: Value = serde_json::from_str(&exp_log_s).unwrap();
+    assert_eq!(exp_log.as_array().unwrap().len(), 1);
+    assert_eq!(exp_log[0]["payload"]["agent_id"], "holder");
+    assert_eq!(exp_log[0]["payload"]["globs"][0], "src/expiring.rs");
+
+    // Owner gets `claim_expired`; watcher gets `peer_claim_expired`.
+    let (c, holder_after_s, err) =
+        run_parley(&repo2, &["--format", "json", "--agent", "holder", "brief"]);
+    assert_eq!(c, 0, "holder brief after expiry failed: {err}");
+    let holder_after: Value = serde_json::from_str(&holder_after_s).unwrap();
+    assert!(
+        holder_after["reality_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "claim_expired"),
+        "expected claim_expired warning for holder: {holder_after}"
+    );
+
+    let (c, watcher_after_s, err) = run_parley(
+        &repo2,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "watcher",
+            "brief",
+            "--scope",
+            "src/expiring.rs",
+        ],
+    );
+    assert_eq!(c, 0, "watcher brief after expiry failed: {err}");
+    let watcher_after: Value = serde_json::from_str(&watcher_after_s).unwrap();
+    assert!(
+        watcher_after["reality_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "peer_claim_expired"),
+        "expected peer_claim_expired warning for watcher: {watcher_after}"
+    );
+}

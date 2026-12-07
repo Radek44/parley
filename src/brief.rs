@@ -351,7 +351,7 @@ pub fn build_brief_with_meta(
 
     // Tier 6: Git Reality Reconciliation (scoped strictly to caller + active/stale peer worktrees).
     let facts_for_reality = store.list_active_facts()?;
-    let all_reality = compute_reality_warnings(
+    let mut all_reality = compute_reality_warnings(
         store,
         config,
         git,
@@ -361,6 +361,39 @@ pub fn build_brief_with_meta(
         &claims,
         &facts_for_reality,
     );
+    if latest_seq > cursor {
+        for (owner, globs, expired_at) in store.expired_claims_since(cursor)? {
+            if owner == req.agent_id {
+                let total_count = globs.len();
+                all_reality.push(RealityWarning {
+                    kind: "claim_expired".to_string(),
+                    worktree: None,
+                    paths: globs.into_iter().take(10).collect(),
+                    total_count,
+                    detail: Some(format!(
+                        "your claim expired at {expired_at}; re-claim if work is still active"
+                    )),
+                });
+            } else if !caller_globs.is_empty() {
+                let overlapping: Vec<String> = globs
+                    .into_iter()
+                    .filter(|g| caller_globs.iter().any(|cg| globs_overlap(g, cg)))
+                    .collect();
+                if !overlapping.is_empty() {
+                    let total_count = overlapping.len();
+                    all_reality.push(RealityWarning {
+                        kind: "peer_claim_expired".to_string(),
+                        worktree: None,
+                        paths: overlapping.into_iter().take(10).collect(),
+                        total_count,
+                        detail: Some(format!(
+                            "peer `{owner}` claim expired at {expired_at}; scope is now free"
+                        )),
+                    });
+                }
+            }
+        }
+    }
 
     // Token-budgeted assembly.
     let max_tokens = req.max_tokens.unwrap_or_else(|| {
