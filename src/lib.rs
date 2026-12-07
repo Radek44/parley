@@ -23,7 +23,8 @@ use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
 use crate::identity::{detect_harness_from_env, normalize_harness, resolve_agent_id};
 use crate::model::{
-    BriefResponse, Event, Fact, Handoff, Message, Proposal, ProposalVoteOutcome, Session, Task,
+    BriefResponse, Claim, ClaimReleaseRequest, Event, Fact, Handoff, Message, Proposal,
+    ProposalVoteOutcome, Session, Task,
 };
 use crate::store::{
     derive_project_id, resolve_store_dir, ClaimAcquireRequest, ClaimAcquireResult,
@@ -471,7 +472,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn claim_with_held_by(
+    pub fn claim_full(
         &self,
         agent_override: Option<&str>,
         harness: Option<&str>,
@@ -480,6 +481,7 @@ impl Engine {
         intent: Option<String>,
         ttl_seconds: Option<i64>,
         force: bool,
+        reason: Option<String>,
         strict: bool,
         check_only: bool,
         held_by: Option<String>,
@@ -497,6 +499,7 @@ impl Engine {
                 intent,
                 ttl_seconds,
                 force,
+                reason,
                 strict,
                 check_only,
                 held_by,
@@ -506,6 +509,105 @@ impl Engine {
         if !check_only {
             self.touch_registry();
         }
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_with_held_by(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        globs: Vec<String>,
+        mode: String,
+        intent: Option<String>,
+        ttl_seconds: Option<i64>,
+        force: bool,
+        strict: bool,
+        check_only: bool,
+        held_by: Option<String>,
+    ) -> Result<ClaimAcquireResult, AppError> {
+        self.claim_full(
+            agent_override,
+            harness,
+            globs,
+            mode,
+            intent,
+            ttl_seconds,
+            force,
+            None,
+            strict,
+            check_only,
+            held_by,
+        )
+    }
+
+    pub fn request_claim_release(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        claim_id: &str,
+        globs: Vec<String>,
+        reason: &str,
+        timeout_seconds: Option<i64>,
+    ) -> Result<ClaimReleaseRequest, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let req = self.store.request_claim_release(
+            &agent_id,
+            claim_id,
+            globs,
+            reason,
+            timeout_seconds,
+            self.repo_root(),
+        )?;
+        self.touch_registry();
+        Ok(req)
+    }
+
+    pub fn release_claim_part(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        claim_id: &str,
+        globs: Vec<String>,
+    ) -> Result<Claim, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let claim = self
+            .store
+            .release_claim_part(&agent_id, claim_id, globs, self.repo_root())?;
+        self.touch_registry();
+        Ok(claim)
+    }
+
+    pub fn accept_claim_release(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        req_id: &str,
+    ) -> Result<(ClaimReleaseRequest, Claim), AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let res = self
+            .store
+            .accept_claim_release(&agent_id, req_id, self.repo_root())?;
+        self.touch_registry();
+        Ok(res)
+    }
+
+    pub fn decline_claim_release(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        req_id: &str,
+        reason: Option<&str>,
+    ) -> Result<ClaimReleaseRequest, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let res = self
+            .store
+            .decline_claim_release(&agent_id, req_id, reason)?;
+        self.touch_registry();
         Ok(res)
     }
 

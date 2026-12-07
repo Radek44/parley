@@ -188,7 +188,27 @@ fn test_multi_agent_worktree_lifecycle_and_force_steal() {
     );
     assert_eq!(code, 3, "expected exit code 3, got {code}, out={out}");
 
-    // 4. Claude force-steals claim; Codex receives warning on delta brief.
+    // 4. Claude force-steals claim; active owner requires --reason, then Codex receives warning.
+    let (code_no_reason, _, err_no_reason) = run_parley(
+        &main_repo,
+        &[
+            "--agent",
+            "claude-rev",
+            "--harness",
+            "claude-code",
+            "claim",
+            "src/auth/jwt.rs",
+            "--force",
+            "--intent",
+            "Emergency hotfix",
+        ],
+    );
+    assert_ne!(
+        code_no_reason, 0,
+        "expected --force without --reason to fail against active claim"
+    );
+    assert!(err_no_reason.contains("--reason"), "err={err_no_reason}");
+
     let (code, out, _) = run_parley(
         &main_repo,
         &[
@@ -201,6 +221,8 @@ fn test_multi_agent_worktree_lifecycle_and_force_steal() {
             "claim",
             "src/auth/jwt.rs",
             "--force",
+            "--reason",
+            "Emergency hotfix",
             "--intent",
             "Emergency hotfix",
         ],
@@ -7139,5 +7161,216 @@ fn test_wait_watch_globs_wakes_on_leave_and_claim_expiry_and_surfaces_brief_warn
             .iter()
             .any(|w| w["kind"] == "peer_claim_expired"),
         "expected peer_claim_expired warning for watcher: {watcher_after}"
+    );
+}
+
+#[test]
+fn test_partial_force_steal_reason_and_release_request_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&dir);
+    let repo = repo.as_path();
+
+    let (c, _, err) = run_parley(repo, &["init", "--agent", "owner", "--harness", "codex"]);
+    assert_eq!(c, 0, "init failed: {err}");
+
+    // 1. Owner claims `work/trial/**`.
+    let (c, out, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "owner",
+            "claim",
+            "work/trial/**",
+            "--intent",
+            "Trial suite",
+        ],
+    );
+    assert_eq!(c, 0, "owner claim failed: {err}");
+    let owner_claim: Value = serde_json::from_str(&out).unwrap();
+    let owner_claim_id = owner_claim["claim"]["id"].as_str().unwrap().to_string();
+
+    // 2. Peer force-steals `work/trial/a.py` with `--reason`: owner's claim stays active with exclusion!
+    let (c, _, err) = run_parley(
+        repo,
+        &["--agent", "peer-b", "claim", "work/trial/a.py", "--force"],
+    );
+    assert_ne!(
+        c, 0,
+        "expected --force against active claim without --reason to fail"
+    );
+    assert!(err.contains("--reason"), "err={err}");
+
+    let (c, steal_out, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "peer-b",
+            "claim",
+            "work/trial/a.py",
+            "--force",
+            "--reason",
+            "Need a.py for urgent fix",
+        ],
+    );
+    assert_eq!(c, 0, "partial force-steal failed: {err}");
+    let steal_val: Value = serde_json::from_str(&steal_out).unwrap();
+    assert_eq!(steal_val["partially_stolen_ids"][0], owner_claim_id);
+
+    // Owner's status shows claim still active over `work/trial/**` with exclusion `work/trial/a.py`,
+    // and `work/trial/b.py` still conflicts strictly while `work/trial/a.py` (after B releases) does not.
+    let (c, st_out, _) = run_parley(repo, &["--format", "json", "status"]);
+    assert_eq!(c, 0);
+    let st: Value = serde_json::from_str(&st_out).unwrap();
+    let owner_claims: Vec<&Value> = st["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|cl| cl["id"] == owner_claim_id)
+        .collect();
+    assert_eq!(owner_claims[0]["status"], "active");
+    assert_eq!(owner_claims[0]["exclusions"][0], "work/trial/a.py");
+
+    let (c, _, _) = run_parley(
+        repo,
+        &[
+            "--agent",
+            "peer-c",
+            "claim",
+            "work/trial/b.py",
+            "--strict",
+            "--check",
+        ],
+    );
+    assert_eq!(
+        c, 3,
+        "work/trial/b.py should still be blocked by owner claim"
+    );
+
+    let (c, _, err) = run_parley(repo, &["--agent", "peer-b", "release", "work/trial/a.py"]);
+    assert_eq!(c, 0, "release failed: {err}");
+    let (c, _, err) = run_parley(
+        repo,
+        &[
+            "--agent",
+            "peer-c",
+            "claim",
+            "work/trial/a.py",
+            "--strict",
+            "--check",
+        ],
+    );
+    assert_eq!(
+        c, 0,
+        "excluded work/trial/a.py should no longer conflict: {err}"
+    );
+
+    // 3. Polite release request: peer-c asks for `work/trial/c.py`; owner sees it in brief and accepts.
+    let (c, req_out, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "peer-c",
+            "claim",
+            "--request-release",
+            &owner_claim_id,
+            "--reason",
+            "Adding unit test for c.py",
+            "--timeout",
+            "1",
+            "work/trial/c.py",
+        ],
+    );
+    assert_eq!(c, 0, "request-release failed: {err}");
+    let req_val: Value = serde_json::from_str(&req_out).unwrap();
+    let req_id = req_val["id"].as_str().unwrap().to_string();
+
+    let (c, owner_brief_s, _) =
+        run_parley(repo, &["--format", "json", "--agent", "owner", "brief"]);
+    assert_eq!(c, 0);
+    let owner_brief: Value = serde_json::from_str(&owner_brief_s).unwrap();
+    assert_eq!(owner_brief["release_requests"][0]["id"], req_id);
+
+    let (c, acc_out, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "owner",
+            "claim",
+            "--accept-release",
+            &req_id,
+        ],
+    );
+    assert_eq!(c, 0, "accept-release failed: {err}");
+    let acc_val: Value = serde_json::from_str(&acc_out).unwrap();
+    assert_eq!(acc_val["request"]["status"], "accepted");
+    let excls = acc_val["claim"]["exclusions"].as_array().unwrap();
+    assert!(excls.iter().any(|e| e == "work/trial/c.py"));
+
+    // 4. Timeout safety: active owner NEVER auto-promoted; expired/idle owner IS auto-promoted.
+    let (c, req2_out, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "peer-c",
+            "claim",
+            "--request-release",
+            &owner_claim_id,
+            "--reason",
+            "Taking d.py if idle",
+            "--timeout",
+            "1",
+            "work/trial/d.py",
+        ],
+    );
+    assert_eq!(c, 0, "second request-release failed: {err}");
+    let _req2: Value = serde_json::from_str(&req2_out).unwrap();
+
+    // Sleep past 1s request timeout, then keep owner active -> must NOT promote.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let (c, _, _) = run_parley(repo, &["--agent", "owner", "join", "--ttl", "300"]);
+    assert_eq!(c, 0);
+    let (chk_d_while_active, _, _) = run_parley(
+        repo,
+        &[
+            "--agent",
+            "peer-c",
+            "claim",
+            "work/trial/d.py",
+            "--strict",
+            "--check",
+        ],
+    );
+    assert_eq!(
+        chk_d_while_active, 3,
+        "timed-out request must NOT auto-promote while owner session is active"
+    );
+
+    // Once owner leaves (or expires) and a fresh request times out, sweep promotes it.
+    let (c, _, _) = run_parley(repo, &["--agent", "owner", "leave", "--keep-claims"]);
+    assert_eq!(c, 0);
+    let (chk_d_after_leave, _, err) = run_parley(
+        repo,
+        &[
+            "--agent",
+            "peer-c",
+            "claim",
+            "work/trial/d.py",
+            "--strict",
+            "--check",
+        ],
+    );
+    assert_eq!(
+        chk_d_after_leave, 0,
+        "expected timed-out release request to auto-promote after owner left: {err}"
     );
 }

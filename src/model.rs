@@ -68,6 +68,8 @@ pub struct Claim {
     pub agent_id: String,
     pub worktree: String,
     pub globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusions: Vec<String>,
     /// `"exclusive"` | `"shared"`
     pub mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,6 +82,22 @@ pub struct Claim {
     pub ttl_seconds: Option<i64>,
     pub created_at: String,
     pub lease_expires_at: String,
+}
+
+/// Polite release request asking an active claim owner to vacate part or all of a claim.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimReleaseRequest {
+    pub id: String,
+    pub claim_id: String,
+    pub requester: String,
+    pub owner: String,
+    pub globs: Vec<String>,
+    pub reason: String,
+    /// `"pending"` | `"accepted"` | `"declined"` | `"promoted"`
+    pub status: String,
+    pub timeout_seconds: i64,
+    pub created_at: String,
+    pub expires_at: String,
 }
 
 /// Shared unit of work or cross-lane change request (`tasks` table).
@@ -278,6 +296,8 @@ pub struct RealityWarning {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimSummary {
     pub globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusions: Vec<String>,
     pub mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
@@ -398,6 +418,8 @@ pub struct BriefResponse {
     pub observer: bool,
     pub omitted: BTreeMap<String, usize>,
     pub conflicts: Vec<Conflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_requests: Vec<ClaimReleaseRequest>,
     #[serde(default)]
     pub pinned_facts: Vec<BriefFact>,
     #[serde(default)]
