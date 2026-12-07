@@ -223,13 +223,17 @@ pub struct Handoff {
     pub remaining: Vec<String>,
     #[serde(default)]
     pub risks: Vec<String>,
-    /// `"pending"` | `"accepted"` | `"superseded"`
+    /// `"pending"` | `"accepted"` | `"superseded"` | `"expired"`
     pub status: String,
     pub durable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_path: Option<String>,
     pub created_at: String,
     pub accepted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Claim overlap warning or strict conflict record.
@@ -379,6 +383,8 @@ pub struct BriefResponse {
     pub peers: Vec<PeerSummary>,
     pub unread_messages: Vec<BriefMessage>,
     pub pending_handoffs: Vec<BriefHandoff>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub other_pending_handoffs: usize,
     #[serde(default)]
     pub incoming_requests: Vec<BriefTask>,
     pub tasks: Vec<BriefTask>,

@@ -694,6 +694,48 @@ impl Engine {
         Ok(handoff)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn amend_handoff(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        handoff_id: &str,
+        to: Option<Option<String>>,
+        task_id: Option<Option<String>>,
+        summary: Option<String>,
+        changed_files: Option<Vec<String>>,
+        verified: Option<Vec<crate::model::VerifiedCommand>>,
+        remaining: Option<Vec<String>>,
+        risks: Option<Vec<String>>,
+        durable: Option<bool>,
+        allow_secret_like: bool,
+    ) -> Result<Handoff, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let mut h = self.store.amend_handoff(
+            store::HandoffAmendRequest {
+                handoff_id: handoff_id.to_string(),
+                agent_id,
+                to,
+                task_id,
+                summary,
+                changed_files,
+                verified,
+                remaining,
+                risks,
+                durable,
+                allow_secret_like,
+            },
+            self.repo_root(),
+        )?;
+        if h.durable {
+            let root = self.durable_root();
+            let written = durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
+            h.durable_path = Some(written.to_string_lossy().into_owned());
+        }
+        Ok(h)
+    }
+
     pub fn accept_handoff(
         &self,
         agent_override: Option<&str>,

@@ -227,25 +227,25 @@ pub fn build_brief_with_meta(
         )
     });
 
-    let all_handoffs: Vec<BriefHandoff> = pending_handoffs_raw
-        .into_iter()
-        .filter(|h| {
-            if mode == "delta" && cursor > 0 {
-                h.to.as_deref()
-                    .is_none_or(|t| is_direct_target(t, &req.agent_id))
-                    && h.from != req.agent_id
-            } else {
-                true
-            }
-        })
-        .map(|h| BriefHandoff {
-            id: h.id,
-            from: h.from,
-            task_id: h.task_id,
-            summary: h.summary,
-            remaining: h.remaining,
-        })
-        .collect();
+    let mut all_handoffs: Vec<BriefHandoff> = Vec::new();
+    let mut other_pending_handoffs: usize = 0;
+    for h in pending_handoffs_raw {
+        let incoming_to_me = h.from != req.agent_id
+            && h.to
+                .as_deref()
+                .is_none_or(|t| is_direct_target(t, &req.agent_id));
+        if incoming_to_me {
+            all_handoffs.push(BriefHandoff {
+                id: h.id,
+                from: h.from,
+                task_id: h.task_id,
+                summary: h.summary,
+                remaining: h.remaining,
+            });
+        } else {
+            other_pending_handoffs += 1;
+        }
+    }
 
     // Tier 3: Active & stale peers.
     let all_peers: Vec<PeerSummary> = if mode == "delta" && cursor > 0 {
@@ -377,6 +377,7 @@ pub fn build_brief_with_meta(
         peers: Vec::new(),
         unread_messages: tier1_blockers,
         pending_handoffs: Vec::new(),
+        other_pending_handoffs,
         incoming_requests: Vec::new(),
         tasks: Vec::new(),
         facts: Vec::new(),
@@ -987,7 +988,7 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         }
     }
 
-    if !b.pending_handoffs.is_empty() {
+    if !b.pending_handoffs.is_empty() || b.other_pending_handoffs > 0 {
         out.push_str("\n### Pending Handoffs\n");
         for h in &b.pending_handoffs {
             let task = h.task_id.as_deref().unwrap_or("-");
@@ -998,6 +999,12 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
             if !h.remaining.is_empty() {
                 out.push_str(&format!("  - Remaining: {}\n", h.remaining.join("; ")));
             }
+        }
+        if b.other_pending_handoffs > 0 {
+            out.push_str(&format!(
+                "- ({} other pending handoff(s) not addressed to `{}`; inspect with `parley handoff list`)\n",
+                b.other_pending_handoffs, b.agent_id
+            ));
         }
     }
 

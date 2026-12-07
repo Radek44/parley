@@ -499,6 +499,31 @@ pub enum HandoffSubcommand {
         #[arg(long)]
         allow_secret_like: bool,
     },
+    Amend {
+        id: String,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long = "changed-file")]
+        changed_files: Vec<String>,
+        #[arg(long = "verified-cmd")]
+        verified_cmds: Vec<String>,
+        #[arg(long, default_value_t = 0)]
+        verified_exit: i32,
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        remaining: Vec<String>,
+        #[arg(long)]
+        risk: Vec<String>,
+        #[arg(long)]
+        durable: bool,
+        #[arg(long)]
+        allow_secret_like: bool,
+    },
     Accept {
         id: String,
     },
@@ -1278,7 +1303,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     allow_secret_like,
                 )?;
                 let rendered = format_output(cli.format, &h, || {
-                    format!(
+                    let mut out = format!(
                         "Created handoff `{}` (durable: {}): {}{}\n",
                         h.id,
                         h.durable,
@@ -1287,7 +1312,55 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                             .as_deref()
                             .map(|dp| format!(" (durable: {dp})"))
                             .unwrap_or_default()
-                    )
+                    );
+                    for w in &h.warnings {
+                        out.push_str(&format!("Warning: {w}\n"));
+                    }
+                    out
+                })?;
+                record_cli_simple(&engine, agent, harness, "cli.handoff", &rendered, "ok", &[]);
+                Ok(rendered)
+            }
+            HandoffSubcommand::Amend {
+                id,
+                to,
+                task,
+                summary,
+                changed_files,
+                verified_cmds,
+                verified_exit,
+                commit,
+                remaining,
+                risk,
+                durable,
+                allow_secret_like,
+            } => {
+                let verified = (!verified_cmds.is_empty()).then(|| {
+                    verified_cmds
+                        .into_iter()
+                        .map(|cmd| VerifiedCommand {
+                            command: cmd,
+                            exit_code: verified_exit,
+                            commit: commit.clone(),
+                        })
+                        .collect()
+                });
+                let h = engine.amend_handoff(
+                    agent,
+                    harness,
+                    &id,
+                    to.map(Some),
+                    task.map(Some),
+                    summary,
+                    (!changed_files.is_empty()).then_some(changed_files),
+                    verified,
+                    (!remaining.is_empty()).then_some(remaining),
+                    (!risk.is_empty()).then_some(risk),
+                    durable.then_some(true),
+                    allow_secret_like,
+                )?;
+                let rendered = format_output(cli.format, &h, || {
+                    format!("Amended handoff `{}`: {}\n", h.id, h.summary)
                 })?;
                 record_cli_simple(&engine, agent, harness, "cli.handoff", &rendered, "ok", &[]);
                 Ok(rendered)

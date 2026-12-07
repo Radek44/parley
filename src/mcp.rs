@@ -773,8 +773,49 @@ fn call_tool(
                         )?;
                         Ok(json!({ "handoff": h }))
                     }
+                    "amend" => {
+                        let handoff_id = opt_str(&args, "handoff_id").ok_or_else(|| {
+                            AppError::InvalidInput("`handoff_id` is required".into())
+                        })?;
+                        let to = if args.get("to").is_some() {
+                            Some(opt_str(&args, "to"))
+                        } else {
+                            None
+                        };
+                        let task_id = if args.get("task_id").is_some() {
+                            Some(opt_str(&args, "task_id"))
+                        } else {
+                            None
+                        };
+                        let changed_files = args
+                            .get("changed_files")
+                            .map(|_| str_array(&args, "changed_files"));
+                        let verified = args.get("verified").and_then(|v| {
+                            serde_json::from_value::<Vec<VerifiedCommand>>(v.clone()).ok()
+                        });
+                        let remaining = args
+                            .get("remaining")
+                            .map(|_| str_array(&args, "remaining"));
+                        let risks = args.get("risks").map(|_| str_array(&args, "risks"));
+                        let durable = args.get("durable").and_then(|v| v.as_bool());
+                        let h = engine.amend_handoff(
+                            agent_override,
+                            harness_override,
+                            &handoff_id,
+                            to,
+                            task_id,
+                            opt_str(&args, "summary"),
+                            changed_files,
+                            verified,
+                            remaining,
+                            risks,
+                            durable,
+                            false,
+                        )?;
+                        Ok(json!({ "handoff": h }))
+                    }
                     other => Err(AppError::InvalidInput(format!(
-                        "invalid parley_handoff action `{other}`; expected create|accept|dismiss"
+                        "invalid parley_handoff action `{other}`; expected create|accept|dismiss|amend"
                     ))),
                 }
             }
@@ -1256,13 +1297,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "parley_handoff",
-            "description": "Create a structured handoff baton, accept an existing pending handoff, or dismiss an obsolete one.",
+            "description": "Create a structured handoff baton, amend your own pending handoff, accept an existing pending handoff, or dismiss an obsolete one.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "workspace": ws_prop,
-                    "action": { "type": "string", "enum": ["create", "accept", "dismiss"] },
+                    "action": { "type": "string", "enum": ["create", "amend", "accept", "dismiss"] },
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
                     "handoff_id": { "type": "string" },

@@ -287,10 +287,33 @@ pub struct HandoffCreateRequest {
     pub allow_secret_like: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct HandoffAmendRequest {
+    pub handoff_id: String,
+    pub agent_id: String,
+    pub to: Option<Option<String>>,
+    pub task_id: Option<Option<String>>,
+    pub summary: Option<String>,
+    pub changed_files: Option<Vec<String>>,
+    pub verified: Option<Vec<VerifiedCommand>>,
+    pub remaining: Option<Vec<String>>,
+    pub risks: Option<Vec<String>>,
+    pub durable: Option<bool>,
+    pub allow_secret_like: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedGitStatus {
     ts: String,
     paths: Vec<String>,
+}
+
+struct RawHandoffRow {
+    payload: String,
+    status: String,
+    durable: bool,
+    accepted_by: Option<String>,
+    dismissed_by: Option<String>,
 }
 
 /// A session branch switch as `(from, to)`; `None` means detached HEAD.
@@ -478,7 +501,8 @@ impl Store {
               status         TEXT NOT NULL,
               durable        INTEGER NOT NULL DEFAULT 0,
               created_at     TEXT NOT NULL,
-              accepted_by    TEXT
+              accepted_by    TEXT,
+              dismissed_by   TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status);
 
@@ -530,6 +554,7 @@ impl Store {
         self.ensure_column("sessions", "parent_agent_id", "TEXT")?;
         self.ensure_column("messages", "thread_id", "TEXT")?;
         self.ensure_column("messages", "reply_to", "TEXT")?;
+        self.ensure_column("handoffs", "dismissed_by", "TEXT")?;
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, seq);",
         )?;
@@ -622,6 +647,40 @@ impl Store {
             params![cutoff],
         )?;
 
+        self.sweep_handoffs(now)?;
+
+        Ok(())
+    }
+
+    pub fn sweep_handoffs(&self, now: DateTime<Utc>) -> Result<(), AppError> {
+        let ttl = self.config.leases.handoff_ttl_seconds;
+        if ttl <= 0 {
+            return Ok(());
+        }
+        let cutoff = fmt_ts(now - Duration::seconds(ttl));
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json, status, durable, accepted_by, dismissed_by FROM handoffs WHERE status = 'pending' AND created_at <= ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![cutoff], Self::read_handoff_tuple)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for row in rows {
+            let mut h = Self::decode_handoff_row(row)?;
+            h.status = "expired".to_string();
+            let updated_json =
+                serde_json::to_string(&h).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+            self.conn.execute(
+                "UPDATE handoffs SET status = 'expired', payload_json = ?2 WHERE id = ?1",
+                params![h.id, updated_json],
+            )?;
+            self.append_event(
+                "system",
+                "handoff.expired",
+                Some(&h.id),
+                &serde_json::json!({ "from": h.from, "to": h.to, "task_id": h.task_id }),
+            )?;
+        }
         Ok(())
     }
 
@@ -2417,6 +2476,92 @@ impl Store {
         Ok(count > 0)
     }
 
+    fn read_handoff_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawHandoffRow> {
+        Ok(RawHandoffRow {
+            payload: row.get(0)?,
+            status: row.get(1)?,
+            durable: row.get::<_, i64>(2)? != 0,
+            accepted_by: row.get(3)?,
+            dismissed_by: row.get(4)?,
+        })
+    }
+
+    fn decode_handoff_row(row: RawHandoffRow) -> Result<Handoff, AppError> {
+        let mut h: Handoff = serde_json::from_str(&row.payload)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        h.status = row.status;
+        h.durable = row.durable;
+        h.accepted_by = row.accepted_by;
+        if row.dismissed_by.is_some() {
+            h.dismissed_by = row.dismissed_by;
+        }
+        Ok(h)
+    }
+
+    fn normalize_recipient_key(to: Option<&str>) -> Option<String> {
+        to.map(|t| t.trim().trim_start_matches('@').to_string())
+            .filter(|t| !t.is_empty())
+    }
+
+    fn str_edit_distance(a: &str, b: &str) -> usize {
+        let a_chars: Vec<char> = a.chars().collect();
+        let b_chars: Vec<char> = b.chars().collect();
+        let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+        let mut curr = vec![0; b_chars.len() + 1];
+        for (i, ac) in a_chars.iter().enumerate() {
+            curr[0] = i + 1;
+            for (j, bc) in b_chars.iter().enumerate() {
+                let cost = usize::from(ac != bc);
+                curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        prev[b_chars.len()]
+    }
+
+    fn validate_handoff_task_id(&self, task_id: &str) -> Result<String, AppError> {
+        let trimmed = task_id.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "`--task` cannot be empty; omit `--task` or pass an existing task id".into(),
+            ));
+        }
+        if self.get_task(trimmed)?.is_some() {
+            return Ok(trimmed.to_string());
+        }
+        let tasks = self.list_tasks(true)?;
+        if tasks.is_empty() {
+            return Err(AppError::InvalidInput(format!(
+                "unknown task `{trimmed}`; no tasks exist yet (create one with `parley task add --id ... --title ...`)"
+            )));
+        }
+        let needle = trimmed.to_ascii_lowercase();
+        let needle_tokens: Vec<&str> = needle
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let best = tasks.iter().min_by_key(|t| {
+            let id_low = t.id.to_ascii_lowercase();
+            let title_low = t.title.to_ascii_lowercase();
+            let exact_ci = id_low == needle;
+            let contains =
+                id_low.contains(&needle) || title_low.contains(&needle) || needle.contains(&id_low);
+            let token_hits = needle_tokens
+                .iter()
+                .filter(|tok| title_low.contains(*tok) || id_low.contains(*tok))
+                .count();
+            let dist = Self::str_edit_distance(&needle, &id_low)
+                .min(Self::str_edit_distance(&needle, &title_low));
+            (!exact_ci, !contains, std::cmp::Reverse(token_hits), dist)
+        });
+        let suggestion = best
+            .map(|t| format!("; closest match: `{}` ({})", t.id, t.title))
+            .unwrap_or_default();
+        Err(AppError::InvalidInput(format!(
+            "unknown task `{trimmed}`{suggestion}. Pass a valid task id from `parley task list`"
+        )))
+    }
+
     pub fn create_handoff(
         &self,
         req: HandoffCreateRequest,
@@ -2458,18 +2603,38 @@ impl Store {
         }
 
         let is_fresh = req.id.is_none();
+        let task_id = match req.task_id {
+            Some(tid) if is_fresh => Some(self.validate_handoff_task_id(&tid)?),
+            other => other,
+        };
+        let normalized_to = req
+            .to
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+
         let id = req.id.unwrap_or_else(new_ulid);
         let created_at = req.created_at.unwrap_or_else(|| fmt_ts(now_utc()));
 
         if is_fresh {
-            self.supersede_pending_handoffs(&req.from, req.task_id.as_deref())?;
+            self.supersede_pending_handoffs(
+                &req.from,
+                task_id.as_deref(),
+                normalized_to.as_deref(),
+            )?;
         }
 
-        let handoff = Handoff {
+        let mut warnings = Vec::new();
+        if is_fresh && normalized_to.is_none() {
+            warnings.push(
+                "handoff created without `--to` (broadcast to all peers); pass `--to @agent` or use `parley brief --summary \"...\"` / `parley msg` for a status note".to_string(),
+            );
+        }
+
+        let mut handoff = Handoff {
             id: id.clone(),
             from: req.from.clone(),
-            to: req.to.clone(),
-            task_id: req.task_id.clone(),
+            to: normalized_to,
+            task_id,
             branch: req.branch.clone(),
             summary: summary.clone(),
             changed_files: norm_changed,
@@ -2481,6 +2646,8 @@ impl Store {
             durable_path: None,
             created_at: created_at.clone(),
             accepted_by: None,
+            dismissed_by: None,
+            warnings: Vec::new(),
         };
 
         let payload_json =
@@ -2488,8 +2655,8 @@ impl Store {
 
         self.conn.execute(
             r#"
-            INSERT INTO handoffs (id, sender, recipient, task_id, branch, summary, payload_json, status, durable, created_at, accepted_by)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, NULL)
+            INSERT INTO handoffs (id, sender, recipient, task_id, branch, summary, payload_json, status, durable, created_at, accepted_by, dismissed_by)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, NULL, NULL)
             ON CONFLICT(id) DO UPDATE SET
               summary = excluded.summary,
               payload_json = excluded.payload_json,
@@ -2515,13 +2682,128 @@ impl Store {
             &serde_json::json!({ "to": handoff.to, "task_id": handoff.task_id, "durable": handoff.durable }),
         )?;
 
+        handoff.warnings = warnings;
         Ok(handoff)
     }
 
+    pub fn amend_handoff(
+        &self,
+        req: HandoffAmendRequest,
+        repo_root: Option<&Path>,
+    ) -> Result<Handoff, AppError> {
+        self.sweep_handoffs(now_utc())?;
+        let mut h = self.get_handoff(&req.handoff_id)?.ok_or_else(|| {
+            AppError::InvalidInput(format!("handoff `{}` not found", req.handoff_id))
+        })?;
+        if h.status != "pending" {
+            return Err(AppError::InvalidInput(format!(
+                "handoff `{}` is `{}` and cannot be amended (must be `pending`)",
+                req.handoff_id, h.status
+            )));
+        }
+        if h.from != req.agent_id {
+            return Err(AppError::InvalidInput(format!(
+                "only the sender `{}` may amend handoff `{}` (caller is `{}`)",
+                h.from, req.handoff_id, req.agent_id
+            )));
+        }
+
+        if let Some(new_to) = req.to {
+            h.to = new_to
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+        }
+        if let Some(new_task) = req.task_id {
+            h.task_id = match new_task {
+                Some(tid) => Some(self.validate_handoff_task_id(&tid)?),
+                None => None,
+            };
+        }
+        if let Some(new_summary) = req.summary {
+            let trimmed = guard_text(
+                "summary",
+                new_summary.trim(),
+                &self.config.security,
+                req.allow_secret_like,
+            )?;
+            if trimmed.is_empty() {
+                return Err(AppError::InvalidInput(
+                    "handoff `summary` cannot be empty".into(),
+                ));
+            }
+            h.summary = trimmed;
+        }
+        if let Some(files) = req.changed_files {
+            let mut norm = Vec::with_capacity(files.len());
+            for f in &files {
+                norm.push(normalize_repo_path(f, repo_root)?);
+            }
+            h.changed_files = norm;
+        }
+        if let Some(verified) = req.verified {
+            h.verified = verified;
+        }
+        if let Some(rem) = req.remaining {
+            let mut guarded = Vec::with_capacity(rem.len());
+            for r in &rem {
+                guarded.push(guard_text(
+                    "remaining",
+                    r,
+                    &self.config.security,
+                    req.allow_secret_like,
+                )?);
+            }
+            h.remaining = guarded;
+        }
+        if let Some(risks) = req.risks {
+            let mut guarded = Vec::with_capacity(risks.len());
+            for r in &risks {
+                guarded.push(guard_text(
+                    "risks",
+                    r,
+                    &self.config.security,
+                    req.allow_secret_like,
+                )?);
+            }
+            h.risks = guarded;
+        }
+        if let Some(durable) = req.durable {
+            h.durable = h.durable || durable;
+        }
+
+        let payload_json =
+            serde_json::to_string(&h).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        self.conn.execute(
+            "UPDATE handoffs SET recipient = ?2, task_id = ?3, summary = ?4, payload_json = ?5, durable = ?6 WHERE id = ?1",
+            params![
+                h.id,
+                h.to,
+                h.task_id,
+                h.summary,
+                payload_json,
+                if h.durable { 1 } else { 0 }
+            ],
+        )?;
+        self.append_event(
+            &req.agent_id,
+            "handoff.amended",
+            Some(&h.id),
+            &serde_json::json!({ "to": h.to, "task_id": h.task_id }),
+        )?;
+        Ok(h)
+    }
+
     pub fn accept_handoff(&self, handoff_id: &str, agent_id: &str) -> Result<Handoff, AppError> {
+        self.sweep_handoffs(now_utc())?;
         let mut h = self
             .get_handoff(handoff_id)?
             .ok_or_else(|| AppError::InvalidInput(format!("handoff `{handoff_id}` not found")))?;
+        if h.status != "pending" {
+            return Err(AppError::InvalidInput(format!(
+                "handoff `{handoff_id}` is `{}` and cannot be accepted (must be `pending`)",
+                h.status
+            )));
+        }
         h.status = "accepted".to_string();
         h.accepted_by = Some(agent_id.to_string());
         let payload_json =
@@ -2540,15 +2822,33 @@ impl Store {
     }
 
     pub fn dismiss_handoff(&self, handoff_id: &str, agent_id: &str) -> Result<Handoff, AppError> {
+        self.sweep_handoffs(now_utc())?;
         let mut h = self
             .get_handoff(handoff_id)?
             .ok_or_else(|| AppError::InvalidInput(format!("handoff `{handoff_id}` not found")))?;
+        if h.status != "pending" {
+            return Err(AppError::InvalidInput(format!(
+                "handoff `{handoff_id}` is `{}` and cannot be dismissed (must be `pending`)",
+                h.status
+            )));
+        }
+        let recipient_match = Self::normalize_recipient_key(h.to.as_deref()).map(|r| r == agent_id);
+        let authorized =
+            agent_id == "human" || h.from == agent_id || recipient_match.unwrap_or(true);
+        if !authorized {
+            return Err(AppError::InvalidInput(format!(
+                "agent `{agent_id}` is not authorized to dismiss handoff `{handoff_id}` (sender: `{}`, recipient: `{}`)",
+                h.from,
+                h.to.as_deref().unwrap_or("none")
+            )));
+        }
         h.status = "superseded".to_string();
+        h.dismissed_by = Some(agent_id.to_string());
         let payload_json =
             serde_json::to_string(&h).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
         self.conn.execute(
-            "UPDATE handoffs SET status = 'superseded', payload_json = ?2 WHERE id = ?1",
-            params![handoff_id, payload_json],
+            "UPDATE handoffs SET status = 'superseded', dismissed_by = ?3, payload_json = ?2 WHERE id = ?1",
+            params![handoff_id, payload_json, agent_id],
         )?;
         self.append_event(
             agent_id,
@@ -2563,91 +2863,62 @@ impl Store {
         &self,
         sender: &str,
         task_id: Option<&str>,
+        recipient: Option<&str>,
     ) -> Result<(), AppError> {
-        let ids: Vec<String> = match task_id {
-            Some(tid) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id FROM handoffs WHERE sender = ?1 AND status = 'pending' AND task_id = ?2",
-                )?;
-                let rows = stmt
-                    .query_map(params![sender, tid], |row| row.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
+        let want_recipient = Self::normalize_recipient_key(recipient);
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json, status, durable, accepted_by, dismissed_by FROM handoffs WHERE sender = ?1 AND status = 'pending'",
+        )?;
+        let rows = stmt
+            .query_map(params![sender], Self::read_handoff_tuple)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for row in rows {
+            let mut h = Self::decode_handoff_row(row)?;
+            if h.task_id.as_deref() != task_id {
+                continue;
             }
-            None => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id FROM handoffs WHERE sender = ?1 AND status = 'pending' AND task_id IS NULL",
-                )?;
-                let rows = stmt
-                    .query_map(params![sender], |row| row.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
+            if Self::normalize_recipient_key(h.to.as_deref()) != want_recipient {
+                continue;
             }
-        };
-        for hid in ids {
-            if let Some(mut h) = self.get_handoff(&hid)? {
-                h.status = "superseded".to_string();
-                let payload_json = serde_json::to_string(&h)
-                    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-                self.conn.execute(
-                    "UPDATE handoffs SET status = 'superseded', payload_json = ?2 WHERE id = ?1",
-                    params![hid, payload_json],
-                )?;
-            }
+            h.status = "superseded".to_string();
+            let payload_json =
+                serde_json::to_string(&h).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+            self.conn.execute(
+                "UPDATE handoffs SET status = 'superseded', payload_json = ?2 WHERE id = ?1",
+                params![h.id, payload_json],
+            )?;
         }
         Ok(())
     }
 
     pub fn get_handoff(&self, id: &str) -> Result<Option<Handoff>, AppError> {
-        self.conn
+        let row = self
+            .conn
             .query_row(
-                "SELECT payload_json, status, durable, accepted_by FROM handoffs WHERE id = ?1",
+                "SELECT payload_json, status, durable, accepted_by, dismissed_by FROM handoffs WHERE id = ?1",
                 params![id],
-                |row| {
-                    let payload: String = row.get(0)?;
-                    let status: String = row.get(1)?;
-                    let durable: i64 = row.get(2)?;
-                    let accepted_by: Option<String> = row.get(3)?;
-                    Ok((payload, status, durable != 0, accepted_by))
-                },
+                Self::read_handoff_tuple,
             )
-            .optional()?
-            .map(|(payload, status, durable, accepted_by)| {
-                let mut h: Handoff = serde_json::from_str(&payload)
-                    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-                h.status = status;
-                h.durable = durable;
-                h.accepted_by = accepted_by;
-                Ok(h)
-            })
-            .transpose()
+            .optional()?;
+        row.map(Self::decode_handoff_row).transpose()
     }
 
     pub fn list_handoffs(&self, pending_only: bool) -> Result<Vec<Handoff>, AppError> {
+        self.sweep_handoffs(now_utc())?;
         let sql = if pending_only {
-            "SELECT payload_json, status, durable, accepted_by FROM handoffs WHERE status = 'pending' ORDER BY created_at DESC"
+            "SELECT payload_json, status, durable, accepted_by, dismissed_by FROM handoffs WHERE status = 'pending' ORDER BY created_at DESC"
         } else {
-            "SELECT payload_json, status, durable, accepted_by FROM handoffs ORDER BY created_at DESC"
+            "SELECT payload_json, status, durable, accepted_by, dismissed_by FROM handoffs ORDER BY created_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
-            .query_map([], |row| {
-                let payload: String = row.get(0)?;
-                let status: String = row.get(1)?;
-                let durable: i64 = row.get(2)?;
-                let accepted_by: Option<String> = row.get(3)?;
-                Ok((payload, status, durable != 0, accepted_by))
-            })?
+            .query_map([], Self::read_handoff_tuple)?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut out = Vec::with_capacity(rows.len());
-        for (payload, status, durable, accepted_by) in rows {
-            let mut h: Handoff = serde_json::from_str(&payload)
-                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-            h.status = status;
-            h.durable = durable;
-            h.accepted_by = accepted_by;
-            out.push(h);
+        for row in rows {
+            out.push(Self::decode_handoff_row(row)?);
         }
         Ok(out)
     }
