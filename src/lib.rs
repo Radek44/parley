@@ -480,18 +480,7 @@ impl Engine {
     ) -> Result<ClaimAcquireResult, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         if !check_only {
-            self.store.upsert_session(
-                &agent_id,
-                &norm_h,
-                None,
-                &self.worktree_str(),
-                self.branch().as_deref(),
-                None,
-                None,
-                None,
-                None,
-                false,
-            )?;
+            self.touch_session(&agent_id, &norm_h)?;
         }
         let res = self.store.acquire_claim(
             ClaimAcquireRequest {
