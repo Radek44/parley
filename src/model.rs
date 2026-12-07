@@ -417,3 +417,24 @@ pub struct BriefResponse {
     pub relevant_docs: Vec<DocRef>,
     pub reality_warnings: Vec<RealityWarning>,
 }
+
+/// Per-item outcome entry inside a [`BatchWriteReport`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchItemResult {
+    pub index: usize,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Aggregate report returned by batch task and fact writes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchWriteReport {
+    pub results: Vec<BatchItemResult>,
+    pub succeeded: usize,
+    pub failed: usize,
+}

@@ -441,12 +441,20 @@ pub enum TaskSubcommand {
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
+    /// Batch-upsert tasks from a JSONL file (or `-` for stdin) in a single transaction
+    Upsert {
+        #[arg(long)]
+        file: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
 pub struct FactArgs {
-    pub key: String,
-    pub statement: String,
+    pub key: Option<String>,
+    pub statement: Option<String>,
+    /// Batch-record facts from a JSONL file (or `-` for stdin) in a single transaction
+    #[arg(long)]
+    pub file: Option<std::path::PathBuf>,
     #[arg(long)]
     pub scope: Vec<String>,
     #[arg(long)]
@@ -1263,8 +1271,64 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     format_output(cli.format, &res.tasks, render_md)
                 }
             }
+            TaskSubcommand::Upsert { file } => {
+                let items = read_jsonl_items(&file)?;
+                let report = engine.batch_upsert_tasks(agent, harness, items)?;
+                let rendered = format_output(cli.format, &report, || {
+                    format!(
+                        "Batch task upsert: {} succeeded, {} failed\n",
+                        report.succeeded, report.failed
+                    )
+                })?;
+                record_cli_simple(
+                    &engine,
+                    agent,
+                    harness,
+                    "cli.task.batch",
+                    &rendered,
+                    if report.failed == 0 { "ok" } else { "partial" },
+                    &[],
+                );
+                Ok(rendered)
+            }
         },
         Commands::Fact(args) => {
+            if let Some(file) = args.file {
+                if let Some(ref k) = args.key {
+                    if k != "upsert" || args.statement.is_some() {
+                        return Err(AppError::InvalidInput(
+                            "cannot combine `--file` with positional `key`/`statement` (except `parley fact upsert --file <path>`)"
+                                .into(),
+                        ));
+                    }
+                }
+                let items = read_jsonl_items(&file)?;
+                let report = engine.batch_record_facts(agent, harness, items)?;
+                let rendered = format_output(cli.format, &report, || {
+                    format!(
+                        "Batch fact upsert: {} succeeded, {} failed\n",
+                        report.succeeded, report.failed
+                    )
+                })?;
+                record_cli_simple(
+                    &engine,
+                    agent,
+                    harness,
+                    "cli.fact.batch",
+                    &rendered,
+                    if report.failed == 0 { "ok" } else { "partial" },
+                    &[],
+                );
+                return Ok(rendered);
+            }
+            let key = args.key.ok_or_else(|| {
+                AppError::InvalidInput(
+                    "`key` and `statement` are required (or pass `--file`)".into(),
+                )
+            })?;
+            let statement = args.statement.ok_or_else(|| {
+                AppError::InvalidInput("`statement` is required (or pass `--file`)".into())
+            })?;
             let evidence = if args.evidence_kind.is_some()
                 || args.evidence_cmd.is_some()
                 || args.commit.is_some()
@@ -1290,8 +1354,8 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             let fact = engine.record_fact(
                 agent,
                 harness,
-                args.key,
-                args.statement,
+                key,
+                statement,
                 args.scope,
                 evidence,
                 args.doc_refs,
@@ -1787,6 +1851,34 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
 
 fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn read_jsonl_items(path: &std::path::Path) -> Result<Vec<serde_json::Value>, AppError> {
+    let raw = if path == std::path::Path::new("-") {
+        use std::io::Read;
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        s
+    } else {
+        std::fs::read_to_string(path)?
+    };
+    let mut items = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            AppError::InvalidInput(format!("invalid JSON on line {}: {e}", idx + 1))
+        })?;
+        items.push(val);
+    }
+    if items.is_empty() {
+        return Err(AppError::InvalidInput(
+            "batch input contains no JSON objects".into(),
+        ));
+    }
+    Ok(items)
 }
 
 fn record_cli_simple(
