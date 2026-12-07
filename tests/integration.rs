@@ -6183,3 +6183,231 @@ fn test_readonly_log_and_observer_session() {
     assert_eq!(c, 0, "claim after clearing observer failed: {claim_ok_err}");
     assert!(claim_ok_out.contains("src/lib.rs"));
 }
+
+#[test]
+fn test_blocked_session_notification_hook_preserves_claims_and_clears_on_progress() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_plain_repo(&dir);
+
+    // Enable Parley with short 1s leases so we can verify blocked sessions survive TTL sweeps.
+    let (c, _, err) = run_parley(
+        &repo,
+        &["init", "--agent", "peer-claude", "--harness", "claude-code"],
+    );
+    assert_eq!(c, 0, "init failed: {err}");
+    let parley_dir = repo.join(".parley");
+    std::fs::create_dir_all(&parley_dir).unwrap();
+    let cfg_path = parley_dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "[leases]\nsession_ttl_seconds = 1\nclaim_ttl_seconds = 1\nstale_grace_seconds = 1\n",
+    )
+    .unwrap();
+
+    // peer-claude joins and claims a lane; coordinator joins too.
+    let (c, _, err) = run_parley(
+        &repo,
+        &["--agent", "peer-claude", "--harness", "claude-code", "join"],
+    );
+    assert_eq!(c, 0, "join failed: {err}");
+    let (c, _, err) = run_parley(
+        &repo,
+        &["--agent", "peer-claude", "claim", "src/browser.rs"],
+    );
+    assert_eq!(c, 0, "claim failed: {err}");
+    let (c, _, err) = run_parley(&repo, &["--agent", "coord", "--harness", "codex", "brief"]);
+    assert_eq!(c, 0, "coord initial brief failed: {err}");
+
+    // Simulate Claude Code Notification hook with permission_prompt payload on stdin.
+    let mut child = Command::new(bin())
+        .current_dir(&repo)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .args([
+            "--agent",
+            "peer-claude",
+            "--harness",
+            "claude-code",
+            "hook",
+            "notification",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "notification_type": "permission_prompt",
+                "message": "browser navigate needs site approval"
+            })
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "hook notification failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+
+    // Wait past session_ttl_seconds + stale_grace_seconds; blocked session and claim stay alive.
+    std::thread::sleep(std::time::Duration::from_millis(2300));
+
+    let (c, watch_md, err) = run_parley(&repo, &["watch", "--once"]);
+    assert_eq!(c, 0, "watch failed: {err}");
+    assert!(
+        watch_md.contains("### Blocked on Human"),
+        "expected Blocked on Human section in watch:\n{watch_md}"
+    );
+    assert!(
+        watch_md.contains("waiting for approval: browser navigate needs site approval"),
+        "expected blocked reason in watch:\n{watch_md}"
+    );
+
+    let (c, status_json_s, err) = run_parley(&repo, &["--format", "json", "status"]);
+    assert_eq!(c, 0, "status json failed: {err}");
+    let status_json: Value = serde_json::from_str(&status_json_s).unwrap();
+    let claude_sess = status_json["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent_id"] == "peer-claude")
+        .unwrap();
+    assert_eq!(claude_sess["status"], "blocked");
+    let claude_claim = status_json["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cl| cl["agent_id"] == "peer-claude")
+        .unwrap();
+    assert_eq!(claude_claim["status"], "active");
+
+    // Even in delta brief mode with no new messages, coordinator still sees the blocked peer.
+    let (c, coord_brief_md, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "coord",
+            "--harness",
+            "codex",
+            "brief",
+            "--mode",
+            "delta",
+        ],
+    );
+    assert_eq!(c, 0, "coord delta brief failed: {err}");
+    assert!(
+        coord_brief_md.contains("### Blocked on Human") && coord_brief_md.contains("peer-claude"),
+        "expected blocked peer in coordinator delta brief:\n{coord_brief_md}"
+    );
+
+    // Stop hook proves progress and clears blocked state back to active.
+    let (c, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "peer-claude",
+            "--harness",
+            "claude-code",
+            "hook",
+            "stop",
+        ],
+    );
+    assert_eq!(c, 0, "hook stop failed: {err}");
+    let (c, status_after_s, err) = run_parley(&repo, &["--format", "json", "status"]);
+    assert_eq!(c, 0, "status after stop failed: {err}");
+    let status_after: Value = serde_json::from_str(&status_after_s).unwrap();
+    let claude_after = status_after["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent_id"] == "peer-claude")
+        .unwrap();
+    assert_eq!(claude_after["status"], "active");
+    assert!(claude_after.get("blocked_reason").is_none());
+
+    // CLI status --blocked / --unblocked works for non-Claude harnesses too.
+    let (c, blocked_md, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "coord",
+            "--harness",
+            "codex",
+            "status",
+            "--blocked",
+            "waiting on manual deploy check",
+        ],
+    );
+    assert_eq!(c, 0, "status --blocked failed: {err}");
+    assert!(blocked_md.contains("waiting on manual deploy check"));
+
+    let (c, unblocked_s, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "coord",
+            "status",
+            "--unblocked",
+        ],
+    );
+    assert_eq!(c, 0, "status --unblocked failed: {err}");
+    let unblocked: Value = serde_json::from_str(&unblocked_s).unwrap();
+    let coord_sess = unblocked["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent_id"] == "coord")
+        .unwrap();
+    assert_eq!(coord_sess["status"], "active");
+
+    // Global setup installs the Notification hook in Claude settings and uninstall cleans it.
+    let fake_home = dir.path().join("fake-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+    let (c, _, err) = run_parley(
+        &repo,
+        &["setup", "--claude", "--home", &home_str, "--no-install-bin"],
+    );
+    assert_eq!(c, 0, "setup --claude failed: {err}");
+    let settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    let notif = settings["hooks"]["Notification"].as_array().unwrap();
+    assert_eq!(notif.len(), 1);
+    assert_eq!(notif[0]["matcher"], "permission_prompt|idle_prompt");
+
+    let (c, _, err) = run_parley(
+        &repo,
+        &[
+            "setup",
+            "--claude",
+            "--uninstall",
+            "--home",
+            &home_str,
+            "--no-install-bin",
+        ],
+    );
+    assert_eq!(c, 0, "setup --uninstall failed: {err}");
+    let settings_after: Value = serde_json::from_str(
+        &std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        settings_after["hooks"]["Notification"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}

@@ -657,31 +657,37 @@ fn json_has_claude_parley_hooks(path: &Path) -> bool {
     let Some(hooks) = val.get("hooks").and_then(|v| v.as_object()) else {
         return false;
     };
-    ["SessionStart", "PreToolUse", "Stop", "SessionEnd"]
-        .iter()
-        .any(|event| {
-            hooks
-                .get(*event)
-                .and_then(|v| v.as_array())
-                .is_some_and(|arr| {
-                    arr.iter().any(|entry| {
-                        entry
-                            .get("hooks")
-                            .and_then(|h| h.as_array())
-                            .is_some_and(|hs| {
-                                hs.iter().any(|item| {
-                                    item.get("command")
-                                        .and_then(|c| c.as_str())
-                                        .is_some_and(|c| {
-                                            c.starts_with("parley ")
-                                                || c.contains("/parley hook ")
-                                                || c.contains("\\parley hook ")
-                                        })
-                                })
+    [
+        "SessionStart",
+        "PreToolUse",
+        "Stop",
+        "SessionEnd",
+        "Notification",
+    ]
+    .iter()
+    .any(|event| {
+        hooks
+            .get(*event)
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|entry| {
+                    entry
+                        .get("hooks")
+                        .and_then(|h| h.as_array())
+                        .is_some_and(|hs| {
+                            hs.iter().any(|item| {
+                                item.get("command")
+                                    .and_then(|c| c.as_str())
+                                    .is_some_and(|c| {
+                                        c.starts_with("parley ")
+                                            || c.contains("/parley hook ")
+                                            || c.contains("\\parley hook ")
+                                    })
                             })
-                    })
+                        })
                 })
-        })
+            })
+    })
 }
 
 fn upsert_cursor_rule(
@@ -747,6 +753,12 @@ fn upsert_global_claude_hooks(
         "SessionEnd",
         None,
         &format!("{bin_path} hook session-end --harness claude-code"),
+    );
+    changed |= crate::init::ensure_hook_entry(
+        hooks,
+        "Notification",
+        Some("permission_prompt|idle_prompt"),
+        &format!("{bin_path} hook notification --harness claude-code"),
     );
 
     if changed {

@@ -48,8 +48,12 @@ pub struct Session {
     pub build_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observer: bool,
-    /// `"active"` | `"stale"` | `"expired"` | `"left"`
+    /// `"active"` | `"stale"` | `"expired"` | `"left"` | `"blocked"`
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_since: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub joined_at: String,
@@ -292,6 +296,10 @@ pub struct PeerSummary {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observer: bool,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_since: Option<String>,
     pub claims: Vec<ClaimSummary>,
 }
 

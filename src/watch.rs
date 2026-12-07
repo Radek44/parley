@@ -156,6 +156,27 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
         ));
     }
 
+    let blocked_sessions: Vec<&crate::model::Session> = snap
+        .sessions
+        .iter()
+        .filter(|s| s.status == "blocked")
+        .collect();
+    if !blocked_sessions.is_empty() {
+        out.push_str("\n### Blocked on Human\n");
+        for s in blocked_sessions {
+            let reason = s
+                .blocked_reason
+                .as_deref()
+                .unwrap_or("waiting on human input");
+            let since = s
+                .blocked_since
+                .as_deref()
+                .map(|t| format!(" (since {t})"))
+                .unwrap_or_default();
+            out.push_str(&format!("- **{}**: {reason}{since}\n", s.agent_id));
+        }
+    }
+
     out.push_str("\n### Peers & Claims\n");
     if snap.sessions.is_empty() {
         out.push_str("- (none)\n");
@@ -192,14 +213,20 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
                 .map(|b| format!(", build: `{b}`"))
                 .unwrap_or_default();
             let obs_note = if s.observer { ", observer" } else { "" };
+            let blk_note = s
+                .blocked_reason
+                .as_deref()
+                .map(|r| format!(", blocked: `{r}`"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- **{}** ({}, status: `{}`, lag: `{}`, branch: `{}`{}{}{}): {}\n",
+                "- **{}** ({}, status: `{}`, lag: `{}`, branch: `{}`{}{}{}{}): {}\n",
                 s.agent_id,
                 s.harness,
                 s.status,
                 lag,
                 s.branch.as_deref().unwrap_or("-"),
                 obs_note,
+                blk_note,
                 parent_note,
                 build_note,
                 claim_str

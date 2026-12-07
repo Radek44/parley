@@ -514,6 +514,8 @@ impl Store {
               build_id         TEXT,
               observer         INTEGER NOT NULL DEFAULT 0,
               status           TEXT NOT NULL,
+              blocked_reason   TEXT,
+              blocked_since    TEXT,
               summary          TEXT,
               joined_at        TEXT NOT NULL,
               last_seen_at     TEXT NOT NULL,
@@ -664,6 +666,8 @@ impl Store {
         self.ensure_column("sessions", "parent_agent_id", "TEXT")?;
         self.ensure_column("sessions", "build_id", "TEXT")?;
         self.ensure_column("sessions", "observer", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("sessions", "blocked_reason", "TEXT")?;
+        self.ensure_column("sessions", "blocked_since", "TEXT")?;
         self.ensure_column("messages", "thread_id", "TEXT")?;
         self.ensure_column("messages", "reply_to", "TEXT")?;
         self.ensure_column("handoffs", "dismissed_by", "TEXT")?;
@@ -828,7 +832,9 @@ impl Store {
         }
 
         self.conn.execute(
-            "UPDATE claims SET status = 'expired' WHERE status IN ('active', 'stale') AND lease_expires_at < ?1",
+            "UPDATE claims SET status = 'expired' \
+             WHERE status IN ('active', 'stale') AND lease_expires_at < ?1 \
+             AND agent_id NOT IN (SELECT agent_id FROM sessions WHERE status = 'blocked')",
             params![cutoff],
         )?;
 
@@ -1042,8 +1048,8 @@ impl Store {
         let observer_int: i64 = i64::from(final_observer);
         self.conn.execute(
             r#"
-            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, parent_agent_id, build_id, observer, status, summary, joined_at, last_seen_at, lease_expires_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?12, ?13, 'active', ?8, ?9, ?10, ?11)
+            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, parent_agent_id, build_id, observer, status, blocked_reason, blocked_since, summary, joined_at, last_seen_at, lease_expires_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?12, ?13, 'active', NULL, NULL, ?8, ?9, ?10, ?11)
             ON CONFLICT(agent_id) DO UPDATE SET
               harness = excluded.harness,
               model = excluded.model,
@@ -1054,6 +1060,8 @@ impl Store {
               build_id = excluded.build_id,
               observer = excluded.observer,
               status = 'active',
+              blocked_reason = NULL,
+              blocked_since = NULL,
               summary = excluded.summary,
               joined_at = excluded.joined_at,
               last_seen_at = excluded.last_seen_at,
@@ -1118,6 +1126,8 @@ impl Store {
             build_id: Some(build_id),
             observer: final_observer,
             status: "active".to_string(),
+            blocked_reason: None,
+            blocked_since: None,
             summary: final_summary,
             joined_at,
             last_seen_at: now_str,
@@ -1149,7 +1159,7 @@ impl Store {
         let mut s: Option<Session> = self
             .conn
             .query_row(
-                "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer FROM sessions WHERE agent_id = ?1",
+                "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since FROM sessions WHERE agent_id = ?1",
                 params![agent_id],
                 |row| {
                     Ok(Session {
@@ -1160,6 +1170,8 @@ impl Store {
                         branch: row.get(4)?,
                         task_id: row.get(5)?,
                         status: row.get(6)?,
+                        blocked_reason: row.get(14)?,
+                        blocked_since: row.get(15)?,
                         summary: row.get(7)?,
                         joined_at: row.get(8)?,
                         last_seen_at: row.get(9)?,
@@ -1177,6 +1189,65 @@ impl Store {
         Ok(s)
     }
 
+    pub fn set_session_blocked(
+        &self,
+        agent_id: &str,
+        harness: &str,
+        worktree: &str,
+        branch: Option<&str>,
+        reason: &str,
+    ) -> Result<Session, AppError> {
+        let now = now_utc();
+        let now_str = fmt_ts(now);
+        let reason_trimmed = reason.trim();
+        let final_reason = if reason_trimmed.is_empty() {
+            "waiting on human input"
+        } else {
+            reason_trimmed
+        };
+        if self.get_session(agent_id)?.is_none() {
+            self.upsert_session(
+                agent_id, harness, None, worktree, branch, None, None, None, None, false, None,
+            )?;
+        }
+        self.conn.execute(
+            "UPDATE sessions SET status = 'blocked', blocked_reason = ?2, blocked_since = COALESCE(blocked_since, ?3), last_seen_at = ?3 WHERE agent_id = ?1",
+            params![agent_id, final_reason, now_str],
+        )?;
+        self.renew_agent_claims(agent_id, now)?;
+        self.append_event(
+            agent_id,
+            "session.blocked",
+            Some(agent_id),
+            &serde_json::json!({ "reason": final_reason }),
+        )?;
+        self.get_session(agent_id)?.ok_or_else(|| {
+            AppError::Internal(anyhow::anyhow!(
+                "session `{agent_id}` missing after block update"
+            ))
+        })
+    }
+
+    pub fn clear_session_blocked(&self, agent_id: &str) -> Result<bool, AppError> {
+        let now = now_utc();
+        let now_str = fmt_ts(now);
+        let exp = fmt_ts(now + Duration::seconds(self.config.leases.session_ttl_seconds.max(1)));
+        let n = self.conn.execute(
+            "UPDATE sessions SET status = 'active', blocked_reason = NULL, blocked_since = NULL, last_seen_at = ?2, lease_expires_at = ?3 WHERE agent_id = ?1 AND status = 'blocked'",
+            params![agent_id, now_str, exp],
+        )?;
+        if n > 0 {
+            self.renew_agent_claims(agent_id, now)?;
+            self.append_event(
+                agent_id,
+                "session.unblocked",
+                Some(agent_id),
+                &serde_json::json!({}),
+            )?;
+        }
+        Ok(n > 0)
+    }
+
     /// Extends the lease of an already-active session without emitting an event.
     /// Returns `false` (and does nothing) when the session is missing, not active, or
     /// its worktree/branch changed — callers then fall back to [`Store::upsert_session`].
@@ -1190,8 +1261,8 @@ impl Store {
         let exp = fmt_ts(now + Duration::seconds(self.config.leases.session_ttl_seconds.max(1)));
         let build_id = crate::build_version();
         let n = self.conn.execute(
-            "UPDATE sessions SET last_seen_at = ?1, lease_expires_at = ?2, build_id = ?3 \
-             WHERE agent_id = ?4 AND status = 'active' AND worktree = ?5 AND branch IS ?6",
+            "UPDATE sessions SET status = 'active', blocked_reason = NULL, blocked_since = NULL, last_seen_at = ?1, lease_expires_at = ?2, build_id = ?3 \
+             WHERE agent_id = ?4 AND status IN ('active', 'blocked') AND worktree = ?5 AND branch IS ?6",
             params![fmt_ts(now), exp, build_id, agent_id, worktree, branch],
         )?;
         if n > 0 {
@@ -1205,9 +1276,9 @@ impl Store {
         self.sweep_leases(now)?;
 
         let sql = if include_inactive {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer FROM sessions ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since FROM sessions ORDER BY last_seen_at DESC"
         } else {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer FROM sessions WHERE status IN ('active', 'stale') ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since FROM sessions WHERE status IN ('active', 'stale', 'blocked') ORDER BY last_seen_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
@@ -1220,6 +1291,8 @@ impl Store {
                     branch: row.get(4)?,
                     task_id: row.get(5)?,
                     status: row.get(6)?,
+                    blocked_reason: row.get(14)?,
+                    blocked_since: row.get(15)?,
                     summary: row.get(7)?,
                     joined_at: row.get(8)?,
                     last_seen_at: row.get(9)?,
@@ -1234,7 +1307,11 @@ impl Store {
         let mut out = Vec::new();
         for mut s in rows {
             s.status = self.effective_status(&s.status, &s.lease_expires_at, now);
-            if include_inactive || s.status == "active" || s.status == "stale" {
+            if include_inactive
+                || s.status == "active"
+                || s.status == "stale"
+                || s.status == "blocked"
+            {
                 out.push(s);
             }
         }
@@ -1270,9 +1347,23 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let mut stmt_blocked = self
+            .conn
+            .prepare("SELECT agent_id FROM sessions WHERE status = 'blocked'")?;
+        let blocked_agents: std::collections::HashSet<String> = stmt_blocked
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .collect();
+
         let mut out = Vec::new();
         for mut c in rows {
-            c.status = self.effective_status(&c.status, &c.lease_expires_at, now);
+            if blocked_agents.contains(&c.agent_id) && (c.status == "active" || c.status == "stale")
+            {
+                c.status = "active".to_string();
+            } else {
+                c.status = self.effective_status(&c.status, &c.lease_expires_at, now);
+            }
             if include_inactive || c.status == "active" || c.status == "stale" {
                 out.push(c);
             }

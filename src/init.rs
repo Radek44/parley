@@ -553,7 +553,13 @@ pub(crate) fn remove_claude_hooks(
         return Ok(());
     };
     let mut changed = false;
-    for event in ["SessionStart", "SessionEnd", "PreToolUse", "Stop"] {
+    for event in [
+        "SessionStart",
+        "SessionEnd",
+        "PreToolUse",
+        "Stop",
+        "Notification",
+    ] {
         if let Some(arr) = hooks.get_mut(event).and_then(|v| v.as_array_mut()) {
             let before = arr.len();
             arr.retain(|entry| {

@@ -248,36 +248,39 @@ pub fn build_brief_with_meta(
         }
     }
 
-    // Tier 3: Active & stale peers.
-    let all_peers: Vec<PeerSummary> = if mode == "delta" && cursor > 0 {
-        Vec::new()
-    } else {
-        sessions
-            .iter()
-            .map(|s| {
-                let peer_claims = claims
-                    .iter()
-                    .filter(|c| c.agent_id == s.agent_id)
-                    .map(|c| ClaimSummary {
-                        globs: c.globs.clone(),
-                        mode: c.mode.clone(),
-                        intent: c.intent.clone(),
-                    })
-                    .collect();
-                PeerSummary {
-                    agent_id: s.agent_id.clone(),
-                    harness: s.harness.clone(),
-                    model: s.model.clone(),
-                    branch: s.branch.clone(),
-                    task_id: s.task_id.clone(),
-                    parent_agent_id: s.parent_agent_id.clone(),
-                    observer: s.observer,
-                    status: s.status.clone(),
-                    claims: peer_claims,
-                }
-            })
-            .collect()
-    };
+    // Tier 3: Active, stale, and blocked peers. In delta mode, still surface blocked peers
+    // so coordinators immediately notice when a peer is waiting on human approval.
+    let all_peers: Vec<PeerSummary> = sessions
+        .iter()
+        .filter(|s| {
+            !(mode == "delta" && cursor > 0)
+                || (s.status == "blocked" && s.agent_id != req.agent_id)
+        })
+        .map(|s| {
+            let peer_claims = claims
+                .iter()
+                .filter(|c| c.agent_id == s.agent_id)
+                .map(|c| ClaimSummary {
+                    globs: c.globs.clone(),
+                    mode: c.mode.clone(),
+                    intent: c.intent.clone(),
+                })
+                .collect();
+            PeerSummary {
+                agent_id: s.agent_id.clone(),
+                harness: s.harness.clone(),
+                model: s.model.clone(),
+                branch: s.branch.clone(),
+                task_id: s.task_id.clone(),
+                parent_agent_id: s.parent_agent_id.clone(),
+                observer: s.observer,
+                status: s.status.clone(),
+                blocked_reason: s.blocked_reason.clone(),
+                blocked_since: s.blocked_since.clone(),
+                claims: peer_claims,
+            }
+        })
+        .collect();
 
     // Tier 2d, Tier 2e & Tier 4b: Partition incoming requests, caller's own tasks, other open tasks,
     // and collapse completed/cancelled tasks to a count.
@@ -615,7 +618,11 @@ pub fn build_brief_with_meta(
         && cursor > 0
         && resp.other_pending_handoffs == 0
         && resp.superseded_handoffs_for_me == 0
-        && resp.unread_remaining == 0;
+        && resp.unread_remaining == 0
+        && !resp
+            .peers
+            .iter()
+            .any(|p| p.status == "blocked" && p.agent_id != req.agent_id);
     if is_no_change {
         resp.no_change = true;
         resp.pinned_facts.clear();
@@ -975,6 +982,24 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         }
     }
 
+    let blocked_peers: Vec<&PeerSummary> =
+        b.peers.iter().filter(|p| p.status == "blocked").collect();
+    if !blocked_peers.is_empty() {
+        out.push_str("\n### Blocked on Human\n");
+        for p in blocked_peers {
+            let reason = p
+                .blocked_reason
+                .as_deref()
+                .unwrap_or("waiting on human input");
+            let since = p
+                .blocked_since
+                .as_deref()
+                .map(|t| format!(" (since {t})"))
+                .unwrap_or_default();
+            out.push_str(&format!("- **{}**: {reason}{since}\n", p.agent_id));
+        }
+    }
+
     let needs_human: Vec<&BriefProposal> = b
         .open_proposals
         .iter()
@@ -1089,8 +1114,13 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                     .join("; ")
             };
             let obs_note = if p.observer { " [observer]" } else { "" };
+            let blk_note = p
+                .blocked_reason
+                .as_deref()
+                .map(|r| format!(", blocked: `{r}`"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- **{}** ({}{obs_note}, status: `{}`, branch: `{}`, task: `{}`): {}\n",
+                "- **{}** ({}{obs_note}, status: `{}`, branch: `{}`, task: `{}`{blk_note}): {}\n",
                 p.agent_id, p.harness, p.status, branch, task, claims_str
             ));
         }
