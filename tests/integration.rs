@@ -3885,3 +3885,58 @@ fn test_rejoin_preserves_parent_and_task_id() {
         true
     );
 }
+
+#[test]
+fn test_harness_coalesced_when_omitted_on_later_calls() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    let (code, join_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-coord",
+            "--harness",
+            "codex",
+            "join",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&join_out).unwrap()["harness"],
+        "codex"
+    );
+
+    // Subsequent calls with --agent codex-coord and NO --harness keep `codex`.
+    assert_eq!(
+        run_parley(
+            &repo,
+            &["--agent", "codex-coord", "msg", "Checking harness"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &["--agent", "codex-coord", "brief", "--mode", "delta"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(run_parley(&repo, &["--agent", "codex-coord", "leave"]).0, 0);
+    assert_eq!(run_parley(&repo, &["--agent", "codex-coord", "join"]).0, 0);
+
+    let (code, st_out, err) = run_parley(&repo, &["--format", "json", "status"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let st: Value = serde_json::from_str(&st_out).unwrap();
+    let sess = st["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent_id"] == "codex-coord")
+        .unwrap();
+    assert_eq!(sess["harness"], "codex", "session={sess}");
+}
