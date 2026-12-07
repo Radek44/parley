@@ -4,8 +4,11 @@ use crate::model::{FactEvidence, VerifiedCommand};
 use crate::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -169,6 +172,337 @@ pub fn run_mcp_server(
 
     #[cfg(not(unix))]
     let _ = (&exe_path, auto_upgrade);
+
+    Ok(())
+}
+
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    session_id: Option<&str>,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(sid) = session_id {
+        header.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
+    }
+    header.push_str("\r\n");
+    stream.write_all(header.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+fn handle_http_connection(
+    mut stream: TcpStream,
+    sessions: &Arc<Mutex<HashMap<String, McpSessionState>>>,
+    default_cwd: &Path,
+    store_override: Option<&Path>,
+    default_agent: Option<&str>,
+    default_harness: Option<&str>,
+    auth_token: Option<&str>,
+) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+
+    let mut request_line = String::new();
+    match reader.read_line(&mut request_line) {
+        Ok(0) | Err(_) => return,
+        Ok(_) => {}
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain",
+            None,
+            b"bad request\n",
+        );
+        return;
+    }
+    let method = parts[0].to_ascii_uppercase();
+    let raw_path = parts[1].split('?').next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    let mut auth_header: Option<String> = None;
+    let mut mcp_session_id: Option<String> = None;
+    let mut header_bytes = 0usize;
+
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => header_bytes += n,
+        }
+        if header_bytes > 65_536 {
+            let _ = write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain",
+                None,
+                b"headers too large\n",
+            );
+            return;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            let lname = name.trim().to_ascii_lowercase();
+            let v = val.trim().to_string();
+            match lname.as_str() {
+                "content-length" => {
+                    if let Ok(len) = v.parse::<usize>() {
+                        content_length = len;
+                    }
+                }
+                "authorization" => auth_header = Some(v),
+                "mcp-session-id" if !v.is_empty() => {
+                    mcp_session_id = Some(v);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if method == "GET" && raw_path == "/health" {
+        let body = serde_json::to_vec(&json!({
+            "ok": true,
+            "version": crate::build_version(),
+            "transport": "http",
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+        let _ = write_http_response(&mut stream, "200 OK", "application/json", None, &body);
+        return;
+    }
+
+    if method != "POST" || (raw_path != "/mcp" && raw_path != "/") {
+        let _ = write_http_response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain",
+            None,
+            b"not found\n",
+        );
+        return;
+    }
+
+    if let Some(expected) = auth_token {
+        let supplied = auth_header
+            .as_deref()
+            .and_then(|h| {
+                h.strip_prefix("Bearer ")
+                    .or_else(|| h.strip_prefix("bearer "))
+            })
+            .unwrap_or("");
+        if !constant_time_eq(supplied, expected) {
+            let body = serde_json::to_vec(&json!({ "error": "unauthorized" })).unwrap_or_default();
+            let _ = write_http_response(
+                &mut stream,
+                "401 Unauthorized",
+                "application/json",
+                None,
+                &body,
+            );
+            return;
+        }
+    }
+
+    if content_length > MAX_HTTP_BODY_BYTES {
+        let _ = write_http_response(
+            &mut stream,
+            "413 Payload Too Large",
+            "text/plain",
+            None,
+            b"payload too large\n",
+        );
+        return;
+    }
+
+    let mut body_buf = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body_buf).is_err() {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain",
+            None,
+            b"incomplete body\n",
+        );
+        return;
+    }
+
+    let req: JsonRpcRequest = match serde_json::from_slice(&body_buf) {
+        Ok(r) => r,
+        Err(e) => {
+            let err_resp = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("parse error: {e}") }
+            }))
+            .unwrap_or_default();
+            let _ = write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                None,
+                &err_resp,
+            );
+            return;
+        }
+    };
+
+    let Some(id) = req.id else {
+        let _ = write_http_response(
+            &mut stream,
+            "202 Accepted",
+            "application/json",
+            mcp_session_id.as_deref(),
+            b"",
+        );
+        return;
+    };
+
+    let sid = mcp_session_id.unwrap_or_else(|| {
+        if req.method == "initialize" {
+            crate::util::new_ulid()
+        } else {
+            "default".to_string()
+        }
+    });
+
+    let mut state = {
+        let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(sid.clone())
+            .or_insert_with(|| McpSessionState {
+                session_cwd: default_cwd.to_path_buf(),
+                init_root_bound: false,
+                bound_workspace: None,
+                bound_agent: default_agent.map(str::to_string),
+                bound_harness: default_harness.map(str::to_string),
+            })
+            .clone()
+    };
+
+    let response = match handle_request(&mut state, store_override, &req.method, req.params) {
+        Ok(result) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result
+        }),
+        Err((code, msg)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": msg }
+        }),
+    };
+
+    {
+        let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(sid.clone(), state);
+    }
+
+    let resp_bytes = serde_json::to_vec(&response).unwrap_or_default();
+    let _ = write_http_response(
+        &mut stream,
+        "200 OK",
+        "application/json",
+        Some(&sid),
+        &resp_bytes,
+    );
+}
+
+/// Runs a local HTTP JSON-RPC 2.0 MCP server (`POST /mcp` and `GET /health`) for remote or
+/// sandboxed clients that cannot spawn a stdio child process.
+pub fn run_mcp_http_server(
+    bind_addr: &str,
+    default_cwd: &Path,
+    store_override: Option<&Path>,
+    default_agent: Option<&str>,
+    default_harness: Option<&str>,
+    auth_token: Option<&str>,
+) -> Result<(), AppError> {
+    let clean_token = auth_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let addrs: Vec<_> = bind_addr
+        .to_socket_addrs()
+        .map_err(|e| {
+            AppError::InvalidInput(format!("invalid `--http` bind address `{bind_addr}`: {e}"))
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "no socket address resolved for `{bind_addr}`"
+        )));
+    }
+    if addrs.iter().any(|a| !a.ip().is_loopback()) && clean_token.is_none() {
+        return Err(AppError::InvalidInput(
+            "binding `parley mcp --http` to a non-loopback address requires `--auth-token` or `PARLEY_MCP_TOKEN`".into(),
+        ));
+    }
+
+    let listener = TcpListener::bind(bind_addr)?;
+    let local_addr = listener.local_addr()?;
+    eprintln!("parley mcp http listening on http://{local_addr}/mcp");
+
+    let sessions = Arc::new(Mutex::new(HashMap::new()));
+    let default_cwd = default_cwd.to_path_buf();
+    let store_override = store_override.map(Path::to_path_buf);
+    let default_agent = default_agent.map(str::to_string);
+    let default_harness = default_harness.map(str::to_string);
+
+    for stream_res in listener.incoming() {
+        let Ok(stream) = stream_res else {
+            continue;
+        };
+        let sessions = Arc::clone(&sessions);
+        let cwd_c = default_cwd.clone();
+        let store_c = store_override.clone();
+        let agent_c = default_agent.clone();
+        let harness_c = default_harness.clone();
+        let token_c = clean_token.clone();
+        std::thread::spawn(move || {
+            handle_http_connection(
+                stream,
+                &sessions,
+                &cwd_c,
+                store_c.as_deref(),
+                agent_c.as_deref(),
+                harness_c.as_deref(),
+                token_c.as_deref(),
+            );
+        });
+    }
 
     Ok(())
 }
@@ -1681,4 +2015,42 @@ fn tool_definitions() -> Value {
             }
         }),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_http_mcp_routes_and_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        assert!(constant_time_eq("secret-1", "secret-1"));
+        assert!(!constant_time_eq("secret-1", "secret-2"));
+        assert!(!constant_time_eq("secret-1", "secret"));
+
+        let mut state = McpSessionState {
+            session_cwd: cwd.to_path_buf(),
+            init_root_bound: false,
+            bound_workspace: None,
+            bound_agent: Some("http-unit".to_string()),
+            bound_harness: Some("other".to_string()),
+        };
+        let init_res = handle_request(
+            &mut state,
+            None,
+            "initialize",
+            json!({ "protocolVersion": "2024-11-05" }),
+        )
+        .unwrap();
+        assert_eq!(init_res["serverInfo"]["name"], "parley");
+
+        let tools_res = handle_request(&mut state, None, "tools/list", json!({})).unwrap();
+        assert!(tools_res["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "parley_brief"));
+    }
 }

@@ -7735,3 +7735,230 @@ echo '{"state":"MERGED","headRefName":"feat/pr-42","baseRefName":"main","reviewD
     assert_eq!(synced_t["ci"], "success");
     assert_ne!(synced_t["observed_at"], "2020-01-01T00:00:00Z");
 }
+
+#[test]
+fn test_parley_ingest_dedup_attribution_and_http_mcp_endpoint() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn http_roundtrip(
+        addr: &str,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        session_id: Option<&str>,
+        body: &str,
+    ) -> (u16, Option<String>, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect to http mcp");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if let Some(tok) = auth {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        if let Some(sid) = session_id {
+            req.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let raw_s = String::from_utf8_lossy(&raw).into_owned();
+        let (hdr, resp_body) = raw_s.split_once("\r\n\r\n").unwrap();
+        let mut lines = hdr.lines();
+        let status_line = lines.next().unwrap();
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut resp_sid = None;
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("mcp-session-id") {
+                    resp_sid = Some(v.trim().to_string());
+                }
+            }
+        }
+        (status_code, resp_sid, resp_body.to_string())
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&dir);
+    let repo = repo.as_path();
+
+    let (c, _, err) = run_parley(repo, &["init", "--agent", "lead", "--harness", "codex"]);
+    assert_eq!(c, 0, "init failed: {err}");
+
+    // 1. `parley ingest <dir>`: frontmatter & filename attribution + SHA-256 idempotency.
+    let drop_dir = dir.path().join("agent-drop");
+    std::fs::create_dir_all(&drop_dir).unwrap();
+    std::fs::write(
+        drop_dir.join("note1.md"),
+        "---\nfrom: researcher-alpha\nto: \"@lead\"\nkind: question\nthread: th-ingest\n---\nPlease review schema findings.",
+    )
+    .unwrap();
+    std::fs::write(
+        drop_dir.join("gemini-summary.txt"),
+        "Finished benchmark sweep on shard 2.",
+    )
+    .unwrap();
+    std::fs::write(drop_dir.join(".hidden.md"), "should be ignored").unwrap();
+
+    let drop_str = drop_dir.to_string_lossy().into_owned();
+    let (c, ing1_s, err) = run_parley(repo, &["--format", "json", "ingest", &drop_str]);
+    assert_eq!(c, 0, "ingest pass 1 failed: {err}");
+    let ing1: Value = serde_json::from_str(&ing1_s).unwrap();
+    assert_eq!(ing1["scanned"], 2);
+    assert_eq!(ing1["ingested"], 2);
+    assert_eq!(ing1["skipped_unchanged"], 0);
+    let entries = ing1["entries"].as_array().unwrap();
+    let fm_entry = entries
+        .iter()
+        .find(|e| e["filename"] == "note1.md")
+        .unwrap();
+    assert_eq!(fm_entry["sender"], "researcher-alpha");
+    assert_eq!(fm_entry["to"][0], "@lead");
+    assert_eq!(fm_entry["kind"], "question");
+    let fn_entry = entries
+        .iter()
+        .find(|e| e["filename"] == "gemini-summary.txt")
+        .unwrap();
+    assert_eq!(fn_entry["sender"], "gemini");
+
+    // Re-run with unchanged files -> 0 ingested, 2 skipped.
+    let (c, ing2_s, err) = run_parley(repo, &["--format", "json", "ingest", &drop_str]);
+    assert_eq!(c, 0, "ingest pass 2 failed: {err}");
+    let ing2: Value = serde_json::from_str(&ing2_s).unwrap();
+    assert_eq!(ing2["ingested"], 0);
+    assert_eq!(ing2["skipped_unchanged"], 2);
+
+    // Edit note1.md -> re-ingested once.
+    std::fs::write(
+        drop_dir.join("note1.md"),
+        "---\nfrom: researcher-alpha\nto: \"@lead\"\nkind: info\n---\nUpdated findings.",
+    )
+    .unwrap();
+    let (c, ing3_s, err) = run_parley(repo, &["--format", "json", "ingest", &drop_str]);
+    assert_eq!(c, 0, "ingest pass 3 failed: {err}");
+    let ing3: Value = serde_json::from_str(&ing3_s).unwrap();
+    assert_eq!(ing3["ingested"], 1);
+    assert_eq!(ing3["skipped_unchanged"], 1);
+
+    // 2. Non-loopback bind without `--auth-token` must be rejected immediately.
+    let (c, _, err_nonloop) = run_parley(repo, &["mcp", "--http", "0.0.0.0:0"]);
+    assert_ne!(c, 0, "expected 0.0.0.0 without --auth-token to fail");
+    assert!(err_nonloop.contains("auth-token"), "err={err_nonloop}");
+
+    // 3. Spawn `parley mcp --http 127.0.0.1:0 --auth-token test-secret` and exercise endpoints.
+    let mut child = std::process::Command::new(bin())
+        .current_dir(repo)
+        .args([
+            "--agent",
+            "http-client",
+            "--harness",
+            "other",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--auth-token",
+            "test-secret",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn http mcp");
+
+    let stderr = child.stderr.take().unwrap();
+    let _guard = KillOnDrop(child);
+
+    let mut line = String::new();
+    let mut err_reader = BufReader::new(stderr);
+    err_reader.read_line(&mut line).unwrap();
+    let addr = line
+        .trim()
+        .strip_prefix("parley mcp http listening on http://")
+        .and_then(|s| s.strip_suffix("/mcp"))
+        .unwrap_or_else(|| panic!("unexpected listen line: {line:?}"))
+        .to_string();
+
+    // GET /health -> 200 OK
+    let (st, _, health_body) = http_roundtrip(&addr, "GET", "/health", None, None, "");
+    assert_eq!(st, 200, "health={health_body}");
+    let health: Value = serde_json::from_str(&health_body).unwrap();
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["transport"], "http");
+
+    // POST /mcp without token -> 401
+    let (st_unauth, _, _) = http_roundtrip(
+        &addr,
+        "POST",
+        "/mcp",
+        None,
+        None,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    );
+    assert_eq!(st_unauth, 401);
+
+    // POST /mcp initialize -> 200 + Mcp-Session-Id
+    let (st_init, sid, init_body) = http_roundtrip(
+        &addr,
+        "POST",
+        "/mcp",
+        Some("test-secret"),
+        None,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+    );
+    assert_eq!(st_init, 200, "init={init_body}");
+    let sid = sid.expect("expected Mcp-Session-Id header");
+    let init_v: Value = serde_json::from_str(&init_body).unwrap();
+    assert_eq!(init_v["result"]["serverInfo"]["name"], "parley");
+
+    // POST /mcp tools/call parley_brief -> 200 + unread ingested messages visible!
+    let brief_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "parley_brief",
+            "arguments": { "workspace": repo.to_string_lossy(), "mode": "full" }
+        }
+    });
+    let (st_call, _, call_body) = http_roundtrip(
+        &addr,
+        "POST",
+        "/mcp",
+        Some("test-secret"),
+        Some(&sid),
+        &brief_req.to_string(),
+    );
+    assert_eq!(st_call, 200, "call={call_body}");
+    let call_v: Value = serde_json::from_str(&call_body).unwrap();
+    let structured = &call_v["result"]["structuredContent"];
+    assert_eq!(structured["agent_id"], "http-client");
+    assert!(
+        structured["unread_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["from"] == "gemini"),
+        "expected ingested gemini message in HTTP MCP brief: {structured}"
+    );
+}
