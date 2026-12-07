@@ -707,6 +707,13 @@ impl Store {
             match existing {
                 Some(prev) => {
                     let rejoined = prev.status == "left" || prev.status == "expired";
+                    // Preserve `task_id` and `parent_agent_id` across leaves/expirations so subagents
+                    // keep their hierarchy and proposal quorum role; clear exit summary on explicit leave.
+                    let next_summary = if prev.status == "left" {
+                        summary.map(str::to_string)
+                    } else {
+                        summary.map(str::to_string).or(prev.summary)
+                    };
                     (
                         if rejoined {
                             now_str.clone()
@@ -715,21 +722,9 @@ impl Store {
                         },
                         rejoined,
                         model.map(str::to_string).or(prev.model),
-                        if rejoined {
-                            task_id.map(str::to_string)
-                        } else {
-                            task_id.map(str::to_string).or(prev.task_id)
-                        },
-                        if rejoined {
-                            summary.map(str::to_string)
-                        } else {
-                            summary.map(str::to_string).or(prev.summary)
-                        },
-                        if rejoined {
-                            parent_agent_id.map(str::to_string)
-                        } else {
-                            parent_agent_id.map(str::to_string).or(prev.parent_agent_id)
-                        },
+                        task_id.map(str::to_string).or(prev.task_id),
+                        next_summary,
+                        parent_agent_id.map(str::to_string).or(prev.parent_agent_id),
                     )
                 }
                 None => (

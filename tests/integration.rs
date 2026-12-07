@@ -3806,3 +3806,82 @@ fn test_reply_to_inherits_thread_and_validates_parent() {
     assert_ne!(code, 0);
     assert!(stderr.contains("reply_to"), "stderr={stderr}");
 }
+
+#[test]
+fn test_rejoin_preserves_parent_and_task_id() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    assert_eq!(run_parley(&repo, &["--agent", "lead-1", "brief"]).0, 0);
+    assert_eq!(run_parley(&repo, &["--agent", "lead-2", "brief"]).0, 0);
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "worker-a",
+                "join",
+                "--parent",
+                "lead-1",
+                "--task",
+                "T-42",
+                "--summary",
+                "Initial work",
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Leave, then rejoin without passing --parent-agent-id or --task.
+    assert_eq!(
+        run_parley(
+            &repo,
+            &["--agent", "worker-a", "leave", "--summary", "Exit"]
+        )
+        .0,
+        0
+    );
+    let (code, rejoin_out, err) =
+        run_parley(&repo, &["--format", "json", "--agent", "worker-a", "join"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let sess: Value = serde_json::from_str(&rejoin_out).unwrap();
+    assert_eq!(sess["parent_agent_id"], "lead-1");
+    assert_eq!(sess["task_id"], "T-42");
+    assert!(sess["summary"].is_null());
+
+    // Proposal created by lead-1 and agreed by lead-2 reaches quorum without worker-a (because worker-a still has parent_agent_id).
+    let (code, prop_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "lead-1",
+            "propose",
+            "create",
+            "--title",
+            "Lead decision",
+            "--body",
+            "Ship fix",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let prop_id = serde_json::from_str::<Value>(&prop_out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, vote_out, err) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "lead-2", "propose", "vote", &prop_id, "--stance",
+            "agree",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&vote_out).unwrap()["quorum_reached"],
+        true
+    );
+}
