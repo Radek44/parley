@@ -2158,7 +2158,7 @@ impl Store {
         let kind = req.kind.to_ascii_lowercase();
         if !matches!(
             kind.as_str(),
-            "info" | "question" | "warning" | "request" | "blocker"
+            "info" | "question" | "warning" | "request" | "blocker" | "intent"
         ) {
             return Err(AppError::InvalidInput(format!(
                 "invalid message kind `{kind}`"
@@ -3594,6 +3594,90 @@ impl Store {
                 parts.join(", ")
             )))
         }
+    }
+
+    /// Silent-when-empty check for shell/MCP PreToolUse hooks: surfaces unread direct messages,
+    /// `intent`/`request`/`blocker` messages, and newly acquired exclusive claims from other peers
+    /// without advancing the caller's read cursor.
+    pub fn compute_pre_tool_alert(&self, agent_id: &str) -> Result<Option<String>, AppError> {
+        let cursor = self.get_cursor(agent_id)?;
+        let latest = self.latest_seq()?;
+        if latest <= cursor {
+            return Ok(None);
+        }
+        let read_seqs = self.list_read_message_seqs(agent_id, cursor)?;
+        let msgs: Vec<Message> = self
+            .list_messages_since(cursor)?
+            .into_iter()
+            .filter(|m| !read_seqs.contains(&m.seq) && m.from != agent_id)
+            .filter(|m| {
+                let directed =
+                    m.to.iter()
+                        .any(|t| t == &format!("@{agent_id}") || t == agent_id);
+                directed || matches!(m.kind.as_str(), "intent" | "request" | "blocker")
+            })
+            .collect();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT entity_id FROM events WHERE seq > ?1 AND type = 'claim.acquired' AND actor != ?2 AND entity_id IS NOT NULL",
+        )?;
+        let new_claim_ids: std::collections::HashSet<String> = stmt
+            .query_map(params![cursor, agent_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .collect();
+        let new_claims: Vec<Claim> = if new_claim_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.list_claims(false)?
+                .into_iter()
+                .filter(|c| {
+                    c.agent_id != agent_id && c.mode == "exclusive" && new_claim_ids.contains(&c.id)
+                })
+                .collect()
+        };
+
+        if msgs.is_empty() && new_claims.is_empty() {
+            return Ok(None);
+        }
+
+        let mut parts = Vec::new();
+        if !msgs.is_empty() {
+            let formatted: Vec<String> = msgs
+                .iter()
+                .take(4)
+                .map(|m| {
+                    let trimmed = m.body.trim();
+                    let snip: String = trimmed.chars().take(80).collect();
+                    let dots = if trimmed.chars().count() > 80 {
+                        "..."
+                    } else {
+                        ""
+                    };
+                    format!("#{} {} [{}]: {}{}", m.seq, m.from, m.kind, snip, dots)
+                })
+                .collect();
+            let extra = if msgs.len() > 4 {
+                format!(" (+{} more)", msgs.len() - 4)
+            } else {
+                String::new()
+            };
+            parts.push(format!("unread: {}{extra}", formatted.join("; ")));
+        }
+        if !new_claims.is_empty() {
+            let formatted: Vec<String> = new_claims
+                .iter()
+                .take(4)
+                .map(|c| format!("{} claimed `{}`", c.agent_id, c.globs.join(", ")))
+                .collect();
+            let extra = if new_claims.len() > 4 {
+                format!(" (+{} more)", new_claims.len() - 4)
+            } else {
+                String::new()
+            };
+            parts.push(format!("new claims: {}{extra}", formatted.join("; ")));
+        }
+        Ok(Some(parts.join(" | ")))
     }
 
     pub fn list_recent_events(&self, limit: usize) -> Result<Vec<Event>, AppError> {

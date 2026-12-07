@@ -19,6 +19,7 @@ When working inside any multi-agent repository or git worktree:
    - **Pin CLI Identity Once Per Shell**: Run `eval "$(parley whoami --export)"` (or set `PARLEY_AGENT_ID` / `PARLEY_HARNESS`) so later CLI commands do not split across `other-*` and `<harness>-*` identities.
 2. **Before Editing or Exclusive Gates**: Acquire a claim via `parley_claim` (supports paths/globs, `lane:<slug>`, and `resource:<slug>`). Respect active exclusive conflicts and `lane_warnings`.
    - **Own Namespace Needs No Claim**: Do not claim files solely inside your own namespace (e.g., `.parley/handoffs/<agent>-*` or private scratch files).
+   - **Action Claims Before One-Shot Side Effects**: Before external one-shot actions (merge-queue submit, deploy, release), check conflicts with `parley claim --check action:<key>`, take a short-lease exclusive claim on `action:<key>`, or announce with `kind="intent"`.
    - **Scoped Command Locks**: Prefer `parley with-lock resource:<gate> -- <cmd...>` for serialized test/commit gates so locks always release on exit.
    - **Shared Worktree Commits**: When sharing one working tree with peers, acquire `parley_claim` on `resource:git-commit` (or use `parley with-lock`) before staging/committing, stage only your lane's files (`git add <your-lane-files>`), and include any durable `.parley/` files you promoted.
 3. **Share Truths, Requests & Consensus**:
@@ -741,6 +742,12 @@ fn upsert_global_claude_hooks(
         "PreToolUse",
         Some("Edit|Write|MultiEdit"),
         &format!("{bin_path} hook pre-edit --harness claude-code"),
+    );
+    changed |= crate::init::ensure_hook_entry(
+        hooks,
+        "PreToolUse",
+        Some("Bash|mcp__.*"),
+        &format!("{bin_path} hook pre-tool --harness claude-code"),
     );
     changed |= crate::init::ensure_hook_entry(
         hooks,

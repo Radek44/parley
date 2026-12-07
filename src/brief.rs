@@ -205,7 +205,7 @@ pub fn build_brief_with_meta(
             thread_id: m.thread_id,
             reply_to: m.reply_to,
         };
-        if directed_to_me && m.kind == "blocker" {
+        if (directed_to_me && m.kind == "blocker") || m.kind == "intent" {
             tier1_blockers.push(bm);
         } else if directed_to_me {
             tier2_direct.push(bm);

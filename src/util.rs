@@ -47,9 +47,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Returns true when `target` is a virtual claim (`resource:<slug>` or `lane:<slug>`).
+/// Returns true when `target` is a virtual claim (`resource:<slug>`, `lane:<slug>`, or `action:<key>`).
 pub fn is_virtual_target(target: &str) -> bool {
-    target.starts_with("resource:") || target.starts_with("lane:")
+    target.starts_with("resource:") || target.starts_with("lane:") || target.starts_with("action:")
 }
 
 /// Detects an RFC 3986 URL scheme (`^[a-zA-Z][a-zA-Z0-9+.-]*://`) so URLs passed in
@@ -83,6 +83,24 @@ pub fn normalize_scope_target(input: &str, repo_root: Option<&Path>) -> Result<S
 /// Normalizes a claim target (`resource:<slug>`, `lane:<slug>`, or a repo-relative POSIX path/glob).
 pub fn normalize_claim_target(input: &str, repo_root: Option<&Path>) -> Result<String, AppError> {
     let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix("action:") {
+        let key = rest.trim().replace('\\', "/").to_ascii_lowercase();
+        let valid_segments = !key.is_empty()
+            && key.split('/').all(|seg| {
+                !seg.is_empty()
+                    && seg != "."
+                    && seg != ".."
+                    && seg.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.')
+                    })
+            });
+        if !valid_segments {
+            return Err(AppError::InvalidInput(format!(
+                "invalid action target `{trimmed}`; key segments must match [a-z0-9._-]"
+            )));
+        }
+        return Ok(format!("action:{key}"));
+    }
     if let Some((prefix, rest)) = trimmed
         .strip_prefix("resource:")
         .map(|r| ("resource", r))
@@ -360,8 +378,20 @@ mod tests {
         );
         assert!(normalize_claim_target("resource:", None).is_err());
         assert!(normalize_claim_target("resource:bad/slash", None).is_err());
+        assert_eq!(
+            normalize_claim_target("action:Merge-Queue/PR-42", None).unwrap(),
+            "action:merge-queue/pr-42"
+        );
+        assert!(normalize_claim_target("action:", None).is_err());
+        assert!(normalize_claim_target("action:a//b", None).is_err());
+        assert!(normalize_claim_target("action:a/../b", None).is_err());
 
         assert!(globs_overlap("resource:full-gate", "resource:full-gate"));
+        assert!(globs_overlap(
+            "action:merge-queue/pr-42",
+            "action:merge-queue/pr-42"
+        ));
+        assert!(!globs_overlap("action:merge-queue/pr-42", "**"));
         assert!(!globs_overlap("resource:full-gate", "resource:godot-gpu"));
         assert!(!globs_overlap("resource:full-gate", "**"));
         assert!(!globs_overlap("lane:quest-data", "src/**"));
