@@ -155,6 +155,8 @@ pub struct WatchSnapshot {
     pub proposals: Vec<Proposal>,
     pub handoffs: Vec<Handoff>,
     pub messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_questions: Vec<Message>,
     pub recent_events: Vec<Event>,
     pub cursors: BTreeMap<String, i64>,
     #[serde(default)]
@@ -891,6 +893,19 @@ impl Engine {
         durable::promote_record(&self.store, root, id, &agent_id, &self.config)
     }
 
+    pub fn ack_messages(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        seqs: Vec<i64>,
+    ) -> Result<(String, Vec<i64>), AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let acked = self.store.ack_messages(&agent_id, &seqs)?;
+        self.touch_registry();
+        Ok((agent_id, acked))
+    }
+
     pub fn leave(
         &self,
         agent_override: Option<&str>,
@@ -1047,6 +1062,7 @@ impl Engine {
             proposals: self.store.list_proposals(false)?,
             handoffs: self.store.list_handoffs(false)?,
             messages,
+            open_questions: self.store.list_open_questions(None)?,
             recent_events: self.store.list_recent_events(event_limit)?,
             cursors: self.store.list_cursors()?,
             unread_counts,

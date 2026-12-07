@@ -652,6 +652,13 @@ impl Store {
               seq      INTEGER NOT NULL,
               PRIMARY KEY (agent_id, seq)
             );
+
+            CREATE TABLE IF NOT EXISTS message_acks (
+              seq      INTEGER NOT NULL,
+              agent_id TEXT NOT NULL,
+              acked_at TEXT NOT NULL,
+              PRIMARY KEY (seq, agent_id)
+            );
             "#,
         )?;
 
@@ -3678,6 +3685,130 @@ impl Store {
             parts.push(format!("new claims: {}{extra}", formatted.join("; ")));
         }
         Ok(Some(parts.join(" | ")))
+    }
+
+    pub fn ack_messages(&self, agent_id: &str, seqs: &[i64]) -> Result<Vec<i64>, AppError> {
+        if seqs.is_empty() {
+            return Err(AppError::InvalidInput(
+                "at least one message seq is required".into(),
+            ));
+        }
+        let mut deduped = Vec::new();
+        for &seq in seqs {
+            if !deduped.contains(&seq) {
+                deduped.push(seq);
+            }
+        }
+        for &seq in &deduped {
+            let exists: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT seq FROM messages WHERE seq = ?1 LIMIT 1",
+                    params![seq],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(AppError::InvalidInput(format!(
+                    "message seq `{seq}` does not exist"
+                )));
+            }
+        }
+        let now_str = fmt_ts(now_utc());
+        for &seq in &deduped {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO message_acks (seq, agent_id, acked_at) VALUES (?1, ?2, ?3)",
+                params![seq, agent_id, now_str],
+            )?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO message_reads (agent_id, seq) VALUES (?1, ?2)",
+                params![agent_id, seq],
+            )?;
+        }
+        self.append_event(
+            agent_id,
+            "message.acked",
+            None,
+            &serde_json::json!({ "seqs": deduped }),
+        )?;
+        Ok(deduped)
+    }
+
+    /// Returns unanswered `question` and `request` messages that have not yet been replied to
+    /// or structured-acked. When `reader_agent_id` is `Some`, filters to relevant messages for
+    /// that agent (from peers, addressed to `@reader` or `#all`, and not acked by `reader`).
+    pub fn list_open_questions(
+        &self,
+        reader_agent_id: Option<&str>,
+    ) -> Result<Vec<Message>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, id, sender, to_json, kind, body, refs_json, thread_id, reply_to, created_at \
+             FROM messages WHERE kind IN ('question', 'request') ORDER BY seq ASC",
+        )?;
+        let candidates = stmt
+            .query_map([], row_to_message)?
+            .collect::<Result<Vec<_>, _>>()?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut reply_stmt = self
+            .conn
+            .prepare("SELECT reply_to FROM messages WHERE reply_to IS NOT NULL")?;
+        let reply_targets: std::collections::HashSet<String> = reply_stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flat_map(|r| {
+                let t = r.trim().to_string();
+                let stripped = t.trim_start_matches('#').to_string();
+                [t, stripped]
+            })
+            .collect();
+
+        let mut ack_stmt = self
+            .conn
+            .prepare("SELECT seq, agent_id FROM message_acks")?;
+        let mut acks_by_seq: std::collections::HashMap<i64, Vec<String>> =
+            std::collections::HashMap::new();
+        let ack_rows = ack_stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (seq, who) in ack_rows {
+            acks_by_seq.entry(seq).or_default().push(who);
+        }
+
+        let out = candidates
+            .into_iter()
+            .filter(|m| {
+                if reply_targets.contains(&m.id) || reply_targets.contains(&m.seq.to_string()) {
+                    return false;
+                }
+                match reader_agent_id {
+                    Some(reader) => {
+                        if m.from == reader {
+                            return false;
+                        }
+                        let relevant = m.to.iter().any(|t| {
+                            let tr = t.trim();
+                            tr == "#all" || tr.trim_start_matches('@') == reader
+                        });
+                        if !relevant {
+                            return false;
+                        }
+                        !acks_by_seq
+                            .get(&m.seq)
+                            .is_some_and(|ackers| ackers.iter().any(|who| who == reader))
+                    }
+                    None => !acks_by_seq
+                        .get(&m.seq)
+                        .is_some_and(|ackers| ackers.iter().any(|who| who != &m.from)),
+                }
+            })
+            .collect();
+        Ok(out)
     }
 
     pub fn list_recent_events(&self, limit: usize) -> Result<Vec<Event>, AppError> {

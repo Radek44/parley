@@ -281,6 +281,26 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
         }
     }
 
+    if !snap.open_questions.is_empty() {
+        out.push_str("\n### Open Questions & Requests\n");
+        for q in &snap.open_questions {
+            let thread = q
+                .thread_id
+                .as_deref()
+                .map(|t| format!(" thread={t}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- [#{} {}{}] **{}** -> `{}`: {}\n",
+                q.seq,
+                q.kind,
+                thread,
+                q.from,
+                q.to.join(", "),
+                q.body
+            ));
+        }
+    }
+
     out.push_str("\n### Recent Conversations\n");
     if snap.messages.is_empty() {
         out.push_str("- (none)\n");

@@ -6541,3 +6541,126 @@ fn test_pre_tool_hook_action_claims_check_alias_and_intent_messages() {
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0]["kind"], "intent");
 }
+
+#[test]
+fn test_open_questions_tracked_until_answered_or_acked() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_plain_repo(&dir);
+
+    let (c, _, err) = run_parley(&repo, &["--agent", "coord", "--harness", "codex", "join"]);
+    assert_eq!(c, 0, "coord join failed: {err}");
+    let (c, _, err) = run_parley(&repo, &["--agent", "worker", "--harness", "claude", "join"]);
+    assert_eq!(c, 0, "worker join failed: {err}");
+
+    // Coordinator sends a question and a request message.
+    let (c, q1_s, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "coord",
+            "msg",
+            "--to",
+            "worker",
+            "--kind",
+            "question",
+            "--thread",
+            "q-thread",
+            "Should we enable strict TLS?",
+        ],
+    );
+    assert_eq!(c, 0, "q1 msg failed: {err}");
+    let q1_seq = serde_json::from_str::<Value>(&q1_s).unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    let (c, q2_s, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "coord",
+            "msg",
+            "--to",
+            "worker",
+            "--kind",
+            "request",
+            "Please rerun migrations check",
+        ],
+    );
+    assert_eq!(c, 0, "q2 msg failed: {err}");
+    let q2_seq = serde_json::from_str::<Value>(&q2_s).unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    // Even after worker reads & advances cursor via `brief`, both remain tracked in open_questions!
+    let (c, brief1_s, err) = run_parley(&repo, &["--format", "json", "--agent", "worker", "brief"]);
+    assert_eq!(c, 0, "worker brief 1 failed: {err}");
+    let brief1: Value = serde_json::from_str(&brief1_s).unwrap();
+    assert_eq!(brief1["open_questions"].as_array().unwrap().len(), 2);
+
+    // Subsequent full brief STILL shows both open_questions (no longer unread_messages).
+    let (c, brief2_md, err) = run_parley(&repo, &["--agent", "worker", "brief"]);
+    assert_eq!(c, 0, "worker brief 2 failed: {err}");
+    assert!(
+        brief2_md.contains("### Open Questions & Requests")
+            && brief2_md.contains("Should we enable strict TLS?")
+            && brief2_md.contains("Please rerun migrations check"),
+        "expected both open questions in brief2:\n{brief2_md}"
+    );
+
+    let (c, watch1_md, err) = run_parley(&repo, &["watch", "--once"]);
+    assert_eq!(c, 0, "watch failed: {err}");
+    assert!(watch1_md.contains("### Open Questions & Requests"));
+
+    // Worker answers question 1 with `--answers` (inherits thread and closes q1).
+    let q1_arg = q1_seq.to_string();
+    let (c, ans_s, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "worker",
+            "msg",
+            "--to",
+            "coord",
+            "--answers",
+            &q1_arg,
+            "Yes, strict TLS is enabled.",
+        ],
+    );
+    assert_eq!(c, 0, "msg --answers failed: {err}");
+    let ans: Value = serde_json::from_str(&ans_s).unwrap();
+    assert_eq!(ans["thread_id"], "q-thread");
+
+    // Only q2 remains open now.
+    let (c, brief3_s, err) = run_parley(&repo, &["--format", "json", "--agent", "worker", "brief"]);
+    assert_eq!(c, 0, "worker brief 3 failed: {err}");
+    let brief3: Value = serde_json::from_str(&brief3_s).unwrap();
+    let open3 = brief3["open_questions"].as_array().unwrap();
+    assert_eq!(open3.len(), 1);
+    assert_eq!(open3[0]["seq"], q2_seq);
+
+    // Worker structured-acks q2 via `parley ack <seq>`.
+    let q2_arg = q2_seq.to_string();
+    let (c, ack_s, err) = run_parley(
+        &repo,
+        &["--format", "json", "--agent", "worker", "ack", &q2_arg],
+    );
+    assert_eq!(c, 0, "ack failed: {err}");
+    let ack: Value = serde_json::from_str(&ack_s).unwrap();
+    assert_eq!(ack["acked"][0], q2_seq);
+
+    // Both brief and watch --once now have zero open_questions.
+    let (c, brief4_s, err) = run_parley(&repo, &["--format", "json", "--agent", "worker", "brief"]);
+    assert_eq!(c, 0, "worker brief 4 failed: {err}");
+    let brief4: Value = serde_json::from_str(&brief4_s).unwrap();
+    assert!(brief4.get("open_questions").is_none());
+
+    let (c, watch2_md, err) = run_parley(&repo, &["watch", "--once"]);
+    assert_eq!(c, 0, "watch 2 failed: {err}");
+    assert!(!watch2_md.contains("### Open Questions & Requests"));
+}
