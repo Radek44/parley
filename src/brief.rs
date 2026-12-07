@@ -313,6 +313,12 @@ pub fn build_brief_with_meta(
             owner: t.owner,
             scope: t.scope,
             repro_cmd: t.repro_cmd,
+            url: t.url,
+            ci: t.ci,
+            review: t.review,
+            writer: t.writer,
+            observed_at: t.observed_at,
+            owner_only: t.owner_only,
         };
         if is_incoming {
             all_incoming_requests.push(bt);
@@ -1296,13 +1302,23 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         for t in &b.tasks {
             let owner = t.owner.as_deref().unwrap_or("unassigned");
             let tag = if t.kind == "request" { "[REQ] " } else { "" };
+            let lock = if t.owner_only { " [owner-only]" } else { "" };
+            let ci_note =
+                t.ci.as_deref()
+                    .map(|c| format!(" ci={c}"))
+                    .unwrap_or_default();
+            let rev_note = t
+                .review
+                .as_deref()
+                .map(|r| format!(" review={r}"))
+                .unwrap_or_default();
             let repro = t
                 .repro_cmd
                 .as_deref()
                 .map(|c| format!(" | repro: `{c}`"))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "- `{}` {tag}[{}] **{}** (owner: {}){}\n",
+                "- `{}` {tag}[{}] **{}** (owner: {}{ci_note}{rev_note}){lock}{}\n",
                 t.id, t.status, t.title, owner, repro
             ));
         }

@@ -293,6 +293,7 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
     if snap.tasks.is_empty() {
         out.push_str("- (none)\n");
     } else {
+        let now = chrono::Utc::now();
         for t in sorted_tasks(&snap.tasks) {
             let tag = if t.kind == "request" { "[REQ] " } else { "" };
             let owner = t.owner.as_deref().unwrap_or("unassigned");
@@ -301,10 +302,16 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
             } else {
                 format!(" scope=[{}]", t.scope.join(", "))
             };
+            let meta = format_task_ext_meta(t, now);
             out.push_str(&format!(
-                "- `{}` {tag}[{}] **{}** (owner: {}){}\n",
-                t.id, t.status, t.title, owner, scope
+                "- `{}` {tag}[{}] **{}** (owner: {}){scope}{meta}\n",
+                t.id, t.status, t.title, owner
             ));
+        }
+        let dep_graph = render_task_dependency_graph(&snap.tasks);
+        if !dep_graph.is_empty() {
+            out.push_str("\n### Task Dependency Graph\n");
+            out.push_str(&dep_graph);
         }
     }
 
@@ -1530,12 +1537,16 @@ fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Wat
     let tasks = visible_tasks(snap, state.show_inactive);
     let hidden_cnt = snap.tasks.len().saturating_sub(tasks.len());
     let selected = state.selected[3];
+    let now_utc = chrono::Utc::now();
     let items: Vec<ListItem<'_>> = tasks
         .iter()
         .enumerate()
         .map(|(i, t)| {
+            let stale_obs = is_observation_stale(t.observed_at.as_deref(), now_utc);
             let kind_color = if i == selected {
                 Color::White
+            } else if stale_obs {
+                Color::DarkGray
             } else if t.kind == "request" {
                 Color::Magenta
             } else {
@@ -1548,21 +1559,35 @@ fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Wat
             };
             let st_style = if i == selected {
                 Style::default().fg(Color::White)
+            } else if stale_obs {
+                Style::default().fg(Color::DarkGray)
             } else {
                 status_style(&t.status)
+            };
+            let text_style = if stale_obs && i != selected {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default()
             };
             let owner = t
                 .owner
                 .as_deref()
                 .map(|o| short_agent_name(o, &snap.project_id))
                 .unwrap_or_else(|| "unassigned".to_string());
+            let ci_tag =
+                t.ci.as_deref()
+                    .map(|c| format!(" ci={c}"))
+                    .unwrap_or_default();
             ListItem::new(Line::from(vec![
                 Span::styled(
                     kind_label,
                     Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(format!("[{}] ", t.status), st_style),
-                Span::raw(format!("{} ({owner})", truncate_line(&t.title, 40))),
+                Span::styled(
+                    format!("{} ({owner}{ci_tag})", truncate_line(&t.title, 40)),
+                    text_style,
+                ),
             ]))
         })
         .collect();
@@ -1625,6 +1650,44 @@ fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Wat
                 "Depends on: {}",
                 t.depends_on.join(", ")
             )));
+        }
+        if let Some(ref url) = t.url {
+            lines.push(Line::from(format!("URL: {url}")));
+        }
+        if t.head.is_some() || t.base.is_some() {
+            lines.push(Line::from(format!(
+                "Branch: {} -> {}",
+                t.head.as_deref().unwrap_or("-"),
+                t.base.as_deref().unwrap_or("-"),
+            )));
+        }
+        if t.ci.is_some() || t.review.is_some() || !t.reviewers.is_empty() {
+            lines.push(Line::from(format!(
+                "CI: {}   Review: {}   Reviewers: {}",
+                t.ci.as_deref().unwrap_or("-"),
+                t.review.as_deref().unwrap_or("-"),
+                if t.reviewers.is_empty() {
+                    "-".to_string()
+                } else {
+                    t.reviewers.join(", ")
+                }
+            )));
+        }
+        if t.writer.is_some() || t.owner_only || t.observed_at.is_some() {
+            let obs_str = t.observed_at.as_deref().unwrap_or("-");
+            let obs_style = if is_observation_stale(t.observed_at.as_deref(), now_utc) {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(vec![
+                Span::raw(format!(
+                    "Writer: {}   Owner-only: {}   Observed: ",
+                    t.writer.as_deref().unwrap_or("-"),
+                    t.owner_only
+                )),
+                Span::styled(obs_str.to_string(), obs_style),
+            ]));
         }
         if !t.doc_refs.is_empty() {
             lines.push(Line::from(format!("Docs: {}", t.doc_refs.join(", "))));
@@ -2011,6 +2074,114 @@ fn peer_lag_text(snap: &WatchSnapshot, agent_id: &str) -> String {
     } else {
         "new".to_string()
     }
+}
+
+fn is_observation_stale(observed_at: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let Some(raw) = observed_at else {
+        return false;
+    };
+    let Ok(ts) = crate::util::parse_ts(raw) else {
+        return false;
+    };
+    (now - ts).num_seconds() > 1800
+}
+
+fn format_task_ext_meta(t: &Task, now: chrono::DateTime<chrono::Utc>) -> String {
+    let mut parts = Vec::new();
+    if let (Some(h), Some(b)) = (t.head.as_deref(), t.base.as_deref()) {
+        parts.push(format!("{h}->{b}"));
+    } else if let Some(h) = t.head.as_deref() {
+        parts.push(format!("head={h}"));
+    }
+    if let Some(ci) = t.ci.as_deref() {
+        parts.push(format!("ci={ci}"));
+    }
+    if let Some(rev) = t.review.as_deref() {
+        parts.push(format!("review={rev}"));
+    }
+    if let Some(w) = t.writer.as_deref() {
+        parts.push(format!("writer={w}"));
+    }
+    if let Some(url) = t.url.as_deref() {
+        parts.push(url.to_string());
+    }
+    if t.owner_only {
+        parts.push("[owner-only]".to_string());
+    }
+    if let Some(obs) = t.observed_at.as_deref() {
+        if is_observation_stale(Some(obs), now) {
+            parts.push(format!("[stale obs: {obs}]"));
+        } else {
+            parts.push(format!("obs={obs}"));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join(" | "))
+    }
+}
+
+fn render_task_dependency_graph(tasks: &[Task]) -> String {
+    if !tasks.iter().any(|t| !t.depends_on.is_empty()) {
+        return String::new();
+    }
+    let by_id: BTreeMap<&str, &Task> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let depended_on: std::collections::BTreeSet<&str> = tasks
+        .iter()
+        .flat_map(|t| t.depends_on.iter().map(String::as_str))
+        .collect();
+    let mut roots: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| !t.depends_on.is_empty() && !depended_on.contains(t.id.as_str()))
+        .collect();
+    if roots.is_empty() {
+        roots = tasks.iter().filter(|t| !t.depends_on.is_empty()).collect();
+    }
+    roots.sort_by(|a, b| a.id.cmp(&b.id));
+
+    fn walk(
+        id: &str,
+        prefix: &str,
+        by_id: &BTreeMap<&str, &Task>,
+        visiting: &mut std::collections::BTreeSet<String>,
+        out: &mut String,
+    ) {
+        let Some(t) = by_id.get(id).copied() else {
+            return;
+        };
+        let len = t.depends_on.len();
+        for (idx, dep) in t.depends_on.iter().enumerate() {
+            let is_last = idx + 1 == len;
+            let branch = if is_last { "└─" } else { "├─" };
+            let child_prefix = format!("{prefix}{}", if is_last { "   " } else { "│  " });
+            let dep_status = by_id
+                .get(dep.as_str())
+                .map(|d| d.status.as_str())
+                .unwrap_or("missing");
+            if visiting.contains(dep) {
+                out.push_str(&format!(
+                    "{prefix}{branch} depends on `{dep}` [{dep_status}] (cycle)\n"
+                ));
+                continue;
+            }
+            out.push_str(&format!(
+                "{prefix}{branch} depends on `{dep}` [{dep_status}]\n"
+            ));
+            visiting.insert(dep.clone());
+            walk(dep, &child_prefix, by_id, visiting, out);
+            visiting.remove(dep);
+        }
+    }
+
+    let mut out = String::new();
+    for root in roots {
+        out.push_str(&format!("- `{}` [{}]\n", root.id, root.status));
+        let mut visiting = std::collections::BTreeSet::new();
+        visiting.insert(root.id.clone());
+        walk(&root.id, "  ", &by_id, &mut visiting, &mut out);
+    }
+    out
 }
 
 fn unclaimed_dirty_files(snap: &WatchSnapshot) -> Vec<String> {

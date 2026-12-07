@@ -43,6 +43,24 @@ struct TaskFrontmatter {
     depends_on: Vec<String>,
     #[serde(default)]
     doc_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ci: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reviewers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    writer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    owner_only: bool,
     updated_at: String,
     updated_by: String,
 }
@@ -238,6 +256,15 @@ pub fn ingest_durable(store: &Store, repo_root: &Path) -> Result<usize, AppError
                                 acceptance,
                                 doc_refs: Some(fm.doc_refs),
                                 durable: Some(true),
+                                url: fm.url,
+                                head: fm.head,
+                                base: fm.base,
+                                ci: fm.ci,
+                                review: fm.review,
+                                reviewers: (!fm.reviewers.is_empty()).then_some(fm.reviewers),
+                                writer: fm.writer,
+                                observed_at: fm.observed_at,
+                                owner_only: fm.owner_only.then_some(true),
                                 updated_by: fm.updated_by,
                                 allow_secret_like: true,
                             },
@@ -418,6 +445,15 @@ pub fn write_durable_task(
         repro_cmd: task.repro_cmd.clone(),
         depends_on: task.depends_on.clone(),
         doc_refs: task.doc_refs.clone(),
+        url: task.url.clone(),
+        head: task.head.clone(),
+        base: task.base.clone(),
+        ci: task.ci.clone(),
+        review: task.review.clone(),
+        reviewers: task.reviewers.clone(),
+        writer: task.writer.clone(),
+        observed_at: task.observed_at.clone(),
+        owner_only: task.owner_only,
         updated_at: task.updated_at.clone(),
         updated_by: task.updated_by.clone(),
     };

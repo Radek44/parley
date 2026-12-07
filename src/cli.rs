@@ -426,6 +426,24 @@ pub enum TaskSubcommand {
         #[arg(long)]
         durable: bool,
         #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        head: Option<String>,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        ci: Option<String>,
+        #[arg(long)]
+        review: Option<String>,
+        #[arg(long = "reviewer")]
+        reviewers: Vec<String>,
+        #[arg(long)]
+        writer: Option<String>,
+        #[arg(long)]
+        observed_at: Option<String>,
+        #[arg(long)]
+        owner_only: bool,
+        #[arg(long)]
         allow_secret_like: bool,
     },
     Update {
@@ -451,6 +469,24 @@ pub enum TaskSubcommand {
         #[arg(long)]
         durable: bool,
         #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        head: Option<String>,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        ci: Option<String>,
+        #[arg(long)]
+        review: Option<String>,
+        #[arg(long = "reviewer")]
+        reviewers: Vec<String>,
+        #[arg(long)]
+        writer: Option<String>,
+        #[arg(long)]
+        observed_at: Option<String>,
+        #[arg(long)]
+        owner_only: Option<bool>,
+        #[arg(long)]
         allow_secret_like: bool,
     },
     List {
@@ -471,6 +507,18 @@ pub enum TaskSubcommand {
     Upsert {
         #[arg(long)]
         file: std::path::PathBuf,
+    },
+    /// Sync external PR/CI/review metadata onto tasks from supported trackers (opt-in)
+    Sync {
+        /// Sync PR state, branches, CI status, and reviews via GitHub CLI (`gh`)
+        #[arg(long)]
+        github: bool,
+        /// Restrict sync to a single task ID
+        #[arg(long)]
+        id: Option<String>,
+        /// Preview sync updates without writing to the store
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -1260,31 +1308,44 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 acceptance,
                 doc_ref,
                 durable,
+                url,
+                head,
+                base,
+                ci,
+                review,
+                reviewers,
+                writer,
+                observed_at,
+                owner_only,
                 allow_secret_like,
             } => {
-                let task = engine.upsert_task(
+                let task = engine.upsert_task_req(
                     agent,
                     harness,
-                    id,
-                    Some(kind),
-                    Some(title),
-                    Some(status),
-                    owner,
-                    if scope.is_empty() { None } else { Some(scope) },
-                    repro_cmd,
-                    if depends_on.is_empty() {
-                        None
-                    } else {
-                        Some(depends_on)
+                    crate::store::TaskUpsertRequest {
+                        id,
+                        kind: Some(kind),
+                        title: Some(title),
+                        status: Some(status),
+                        owner,
+                        scope: (!scope.is_empty()).then_some(scope),
+                        repro_cmd,
+                        depends_on: (!depends_on.is_empty()).then_some(depends_on),
+                        acceptance,
+                        doc_refs: (!doc_ref.is_empty()).then_some(doc_ref),
+                        durable: Some(durable),
+                        url,
+                        head,
+                        base,
+                        ci,
+                        review,
+                        reviewers: (!reviewers.is_empty()).then_some(reviewers),
+                        writer,
+                        observed_at,
+                        owner_only: owner_only.then_some(true),
+                        allow_secret_like,
+                        ..Default::default()
                     },
-                    acceptance,
-                    if doc_ref.is_empty() {
-                        None
-                    } else {
-                        Some(doc_ref)
-                    },
-                    Some(durable),
-                    allow_secret_like,
                 )?;
                 let rendered = format_output(cli.format, &task, || {
                     format!(
@@ -1314,31 +1375,44 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 acceptance,
                 doc_ref,
                 durable,
+                url,
+                head,
+                base,
+                ci,
+                review,
+                reviewers,
+                writer,
+                observed_at,
+                owner_only,
                 allow_secret_like,
             } => {
-                let task = engine.upsert_task(
+                let task = engine.upsert_task_req(
                     agent,
                     harness,
-                    Some(id),
-                    kind,
-                    title,
-                    status,
-                    owner,
-                    if scope.is_empty() { None } else { Some(scope) },
-                    repro_cmd,
-                    if depends_on.is_empty() {
-                        None
-                    } else {
-                        Some(depends_on)
+                    crate::store::TaskUpsertRequest {
+                        id: Some(id),
+                        kind,
+                        title,
+                        status,
+                        owner,
+                        scope: (!scope.is_empty()).then_some(scope),
+                        repro_cmd,
+                        depends_on: (!depends_on.is_empty()).then_some(depends_on),
+                        acceptance,
+                        doc_refs: (!doc_ref.is_empty()).then_some(doc_ref),
+                        durable: durable.then_some(true),
+                        url,
+                        head,
+                        base,
+                        ci,
+                        review,
+                        reviewers: (!reviewers.is_empty()).then_some(reviewers),
+                        writer,
+                        observed_at,
+                        owner_only,
+                        allow_secret_like,
+                        ..Default::default()
                     },
-                    acceptance,
-                    if doc_ref.is_empty() {
-                        None
-                    } else {
-                        Some(doc_ref)
-                    },
-                    if durable { Some(true) } else { None },
-                    allow_secret_like,
                 )?;
                 let rendered = format_output(cli.format, &task, || {
                     format!(
@@ -1392,8 +1466,18 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                                 )),
                             }
                         } else {
+                            let ci_s =
+                                t.ci.as_deref()
+                                    .map(|c| format!(" ci={c}"))
+                                    .unwrap_or_default();
+                            let rev_s = t
+                                .review
+                                .as_deref()
+                                .map(|r| format!(" review={r}"))
+                                .unwrap_or_default();
+                            let lock_s = if t.owner_only { " [owner-only]" } else { "" };
                             out.push_str(&format!(
-                                "- `{}` {tag}[{}] {} (owner: {})\n",
+                                "- `{}` {tag}[{}] {} (owner: {}{ci_s}{rev_s}){lock_s}\n",
                                 t.id,
                                 t.status,
                                 t.title,
@@ -1445,6 +1529,45 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     "cli.task.batch",
                     &rendered,
                     if report.failed == 0 { "ok" } else { "partial" },
+                    &[],
+                );
+                Ok(rendered)
+            }
+            TaskSubcommand::Sync {
+                github,
+                id,
+                dry_run,
+            } => {
+                if !github {
+                    return Err(AppError::InvalidInput(
+                        "pass `--github` to sync task PR metadata via `gh`".into(),
+                    ));
+                }
+                let report = engine.sync_tasks_github(agent, harness, id.as_deref(), dry_run)?;
+                let rendered = format_output(cli.format, &report, || {
+                    let mut out = format!(
+                        "GitHub task sync (dry_run={}): {} task(s) updated\n",
+                        report.dry_run, report.synced
+                    );
+                    for it in &report.items {
+                        out.push_str(&format!(
+                            "- `{}` [{}] ci={} review={} ({})\n",
+                            it.id,
+                            it.status,
+                            it.ci.as_deref().unwrap_or("-"),
+                            it.review.as_deref().unwrap_or("-"),
+                            it.url
+                        ));
+                    }
+                    out
+                })?;
+                record_cli_simple(
+                    &engine,
+                    agent,
+                    harness,
+                    "cli.task.sync_github",
+                    &rendered,
+                    "ok",
                     &[],
                 );
                 Ok(rendered)

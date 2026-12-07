@@ -651,21 +651,34 @@ fn call_tool(
                         let depends_on = opt_str_array(&args, "depends_on");
                         let scope = opt_str_array(&args, "scope");
                         let doc_refs = opt_str_array(&args, "doc_refs");
-                        let task = engine.upsert_task(
+                        let reviewers = opt_str_array(&args, "reviewers");
+                        let task = engine.upsert_task_req(
                             agent_override,
                             harness_override,
-                            opt_str(&args, "id"),
-                            opt_str(&args, "kind"),
-                            opt_str(&args, "title"),
-                            opt_str(&args, "status"),
-                            opt_str(&args, "owner"),
-                            scope,
-                            opt_str(&args, "repro_cmd"),
-                            depends_on,
-                            opt_str(&args, "acceptance"),
-                            doc_refs,
-                            args.get("durable").and_then(|v| v.as_bool()),
-                            false,
+                            crate::store::TaskUpsertRequest {
+                                id: opt_str(&args, "id"),
+                                kind: opt_str(&args, "kind"),
+                                title: opt_str(&args, "title"),
+                                status: opt_str(&args, "status"),
+                                owner: opt_str(&args, "owner"),
+                                scope,
+                                repro_cmd: opt_str(&args, "repro_cmd"),
+                                depends_on,
+                                acceptance: opt_str(&args, "acceptance"),
+                                doc_refs,
+                                durable: args.get("durable").and_then(|v| v.as_bool()),
+                                url: opt_str(&args, "url"),
+                                head: opt_str(&args, "head"),
+                                base: opt_str(&args, "base"),
+                                ci: opt_str(&args, "ci"),
+                                review: opt_str(&args, "review"),
+                                reviewers,
+                                writer: opt_str(&args, "writer"),
+                                observed_at: opt_str(&args, "observed_at"),
+                                owner_only: args.get("owner_only").and_then(|v| v.as_bool()),
+                                allow_secret_like: false,
+                                ..Default::default()
+                            },
                         )?;
                         Ok(json!({ "task": task }))
                     }
@@ -739,8 +752,22 @@ fn call_tool(
                             engine.batch_upsert_tasks(agent_override, harness_override, items)?;
                         Ok(json!(report))
                     }
+                    "sync_github" => {
+                        let dry_run = args
+                            .get("dry_run")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let id = opt_str(&args, "id");
+                        let report = engine.sync_tasks_github(
+                            agent_override,
+                            harness_override,
+                            id.as_deref(),
+                            dry_run,
+                        )?;
+                        Ok(json!(report))
+                    }
                     other => Err(AppError::InvalidInput(format!(
-                        "invalid parley_task action `{other}`; expected upsert|list|batch"
+                        "invalid parley_task action `{other}`; expected upsert|list|batch|sync_github"
                     ))),
                 }
             }
@@ -1413,8 +1440,8 @@ fn tool_definitions() -> Value {
         "type": "string",
         "description": "Optional path to the target project or git worktree (defaults to MCP session root or cwd)."
     });
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "parley_brief",
             "description": "Join or renew an agent session and retrieve a token-budgeted situational brief (pinned invariants, conflicts, proposals, peers, messages, facts, relevant reference doc pointers, and git reality warnings).",
             "inputSchema": {
@@ -1434,8 +1461,8 @@ fn tool_definitions() -> Value {
                     "ack": { "type": "boolean" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "parley_claim",
             "description": "Acquire, renew, release, partially carve out, or request release of claims over repo globs, named lanes (`lane:<slug>`), or virtual resources (`resource:<slug>`).",
             "inputSchema": {
@@ -1460,8 +1487,8 @@ fn tool_definitions() -> Value {
                     "timeout_seconds": { "type": "integer", "description": "Escalation timeout in seconds for request_release" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "parley_task",
             "description": "Create, update, batch-upsert, or list shared tasks and cross-lane change requests.",
             "inputSchema": {
@@ -1469,7 +1496,7 @@ fn tool_definitions() -> Value {
                 "required": ["action"],
                 "properties": {
                     "workspace": ws_prop,
-                    "action": { "type": "string", "enum": ["upsert", "list", "batch"] },
+                    "action": { "type": "string", "enum": ["upsert", "list", "batch", "sync_github"] },
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
                     "id": { "type": "string" },
@@ -1483,6 +1510,16 @@ fn tool_definitions() -> Value {
                     "acceptance": { "type": "string" },
                     "doc_refs": { "type": "array", "items": { "type": "string" } },
                     "durable": { "type": "boolean" },
+                    "url": { "type": "string" },
+                    "head": { "type": "string" },
+                    "base": { "type": "string" },
+                    "ci": { "type": "string" },
+                    "review": { "type": "string" },
+                    "reviewers": { "type": "array", "items": { "type": "string" } },
+                    "writer": { "type": "string" },
+                    "observed_at": { "type": "string", "description": "RFC3339 timestamp of last external observation" },
+                    "owner_only": { "type": "boolean", "description": "Restrict edits to task owner (and system sync)" },
+                    "dry_run": { "type": "boolean" },
                     "include_done": { "type": "boolean" },
                     "updated_since": { "type": "string", "description": "Filter tasks updated since window (e.g. 24h, 7d) or RFC3339 timestamp" },
                     "compact": { "type": "boolean", "description": "Return compact task summaries (id, kind, status, owner, title, updated_at)" },
@@ -1490,8 +1527,8 @@ fn tool_definitions() -> Value {
                     "items": { "type": "array", "items": { "type": "object" }, "description": "Task objects for action=batch" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "parley_fact",
             "description": "Record a keyed fact (or batch of facts with action='batch'), automatically superseding prior facts with the same key.",
             "inputSchema": {
@@ -1519,8 +1556,8 @@ fn tool_definitions() -> Value {
                     "items": { "type": "array", "items": { "type": "object" }, "description": "Fact objects for action=batch" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "parley_message",
             "description": "Send a targeted or threaded asynchronous message to @agent, #topic, or #all, or structured-ack seqs.",
             "inputSchema": {
@@ -1539,8 +1576,8 @@ fn tool_definitions() -> Value {
                     "ack_seqs": { "type": "array", "items": { "type": "integer" }, "description": "Message seq numbers to structured-ack" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "parley_propose",
             "description": "Create or vote on a structured consensus proposal; auto-escalates to `needs_human` at `max_rounds` or ratifies into a keyed Fact.",
             "inputSchema": {
@@ -1566,8 +1603,8 @@ fn tool_definitions() -> Value {
                     "include_closed": { "type": "boolean" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "parley_wait",
             "description": "Block up to timeout_seconds waiting for a peer reply, proposal update, matching claim release (`watch_globs`), or incoming handoff (`on_handoff`).",
             "inputSchema": {
@@ -1583,8 +1620,8 @@ fn tool_definitions() -> Value {
                     "on_handoff": { "type": "boolean" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "parley_handoff",
             "description": "Create a structured handoff baton, amend your own pending handoff, accept an existing pending handoff, or dismiss an obsolete one.",
             "inputSchema": {
@@ -1617,8 +1654,8 @@ fn tool_definitions() -> Value {
                     "durable": { "type": "boolean" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "parley_leave",
             "description": "End the current agent session cleanly and release all active claims.",
             "inputSchema": {
@@ -1631,8 +1668,8 @@ fn tool_definitions() -> Value {
                     "keep_claims": { "type": "boolean", "description": "Keep active claims alive on leave" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "parley_discover",
             "description": "Discover Parley-coordinated repositories near `workspace` (or current working directory) and across the machine registry without initializing new stores.",
             "inputSchema": {
@@ -1642,6 +1679,6 @@ fn tool_definitions() -> Value {
                     "all": { "type": "boolean" }
                 }
             }
-        }
+        }),
     ])
 }
