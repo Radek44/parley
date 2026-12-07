@@ -3940,3 +3940,42 @@ fn test_harness_coalesced_when_omitted_on_later_calls() {
         .unwrap();
     assert_eq!(sess["harness"], "codex", "session={sess}");
 }
+
+#[test]
+fn test_shared_worktree_skipped_outside_git_and_respects_budget() {
+    let tmp = TempDir::new().unwrap();
+    let coord_dir = tmp.path().join("coord-only");
+    std::fs::create_dir_all(&coord_dir).unwrap();
+
+    assert_eq!(run_parley(&coord_dir, &["--agent", "peer-a", "brief"]).0, 0);
+    let (code, b_out, err) = run_parley(
+        &coord_dir,
+        &["--format", "json", "--agent", "peer-b", "brief"],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let brief_val: Value = serde_json::from_str(&b_out).unwrap();
+    let kinds = reality_kinds(&brief_val);
+    assert!(
+        !kinds.contains(&"shared_worktree".to_string()),
+        "non-git coord dir should not emit shared_worktree warning: {kinds:?}"
+    );
+
+    // Inside a git repo, tiny max_tokens counts shared_worktree against budget.
+    let git_repo = init_plain_repo(&tmp);
+    assert_eq!(run_parley(&git_repo, &["--agent", "git-a", "brief"]).0, 0);
+    let (code, tiny_out, err) = run_parley(
+        &git_repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "git-b",
+            "brief",
+            "--max-tokens",
+            "45",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let tiny_val: Value = serde_json::from_str(&tiny_out).unwrap();
+    assert_eq!(tiny_val["omitted"]["reality_warnings"], 1, "{tiny_val}");
+}

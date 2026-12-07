@@ -349,6 +349,15 @@ pub fn build_brief_with_meta(
         }
     });
 
+    let ws_warnings = workspace_warnings(
+        store,
+        &req.agent_id,
+        &req.worktree,
+        cursor,
+        &sessions,
+        git.is_some(),
+    )?;
+
     let mut resp = BriefResponse {
         project_id: req.project_id.clone(),
         agent_id: req.agent_id.clone(),
@@ -368,14 +377,7 @@ pub fn build_brief_with_meta(
         tasks: Vec::new(),
         facts: Vec::new(),
         relevant_docs: Vec::new(),
-        // Workspace warnings are cheap and safety-critical, so they bypass the budget.
-        reality_warnings: workspace_warnings(
-            store,
-            &req.agent_id,
-            &req.worktree,
-            cursor,
-            &sessions,
-        )?,
+        reality_warnings: Vec::new(),
     };
 
     let mut used_tokens = estimate_json_tokens(&resp).max(40);
@@ -385,6 +387,7 @@ pub fn build_brief_with_meta(
         config.docs.iter().map(estimate_json_tokens).sum()
     };
     let unbounded_tokens = estimate_json_tokens(&resp)
+        + ws_warnings.iter().map(estimate_json_tokens).sum::<usize>()
         + tier2_direct.iter().map(estimate_json_tokens).sum::<usize>()
         + tier2_proposals
             .iter()
@@ -404,6 +407,20 @@ pub fn build_brief_with_meta(
         + all_facts.iter().map(estimate_json_tokens).sum::<usize>()
         + docs_unbounded_tokens
         + all_reality.iter().map(estimate_json_tokens).sum::<usize>();
+
+    // Budgeted workspace warnings right after Tier 1.
+    for rw in ws_warnings {
+        let cost = estimate_json_tokens(&rw);
+        if used_tokens + cost <= max_tokens {
+            resp.reality_warnings.push(rw);
+            used_tokens += cost;
+        } else {
+            *resp
+                .omitted
+                .entry("reality_warnings".to_string())
+                .or_insert(0) += 1;
+        }
+    }
 
     // Tier 2a: Direct unread messages.
     for msg in tier2_direct {
@@ -653,6 +670,7 @@ fn workspace_warnings(
     my_worktree: &str,
     cursor: i64,
     sessions: &[Session],
+    has_git_worktree: bool,
 ) -> Result<Vec<RealityWarning>, AppError> {
     let mut warnings = Vec::new();
 
@@ -672,26 +690,28 @@ fn workspace_warnings(
         });
     }
 
-    let my_canon = canonical_str(my_worktree);
-    let sharers: Vec<String> = sessions
-        .iter()
-        .filter(|s| s.agent_id != my_agent_id)
-        .filter(|s| s.status == "active" || s.status == "stale")
-        .filter(|s| canonical_str(&s.worktree) == my_canon)
-        .map(|s| s.agent_id.clone())
-        .collect();
-    if !sharers.is_empty() {
-        let n = sharers.len();
-        warnings.push(RealityWarning {
-            kind: "shared_worktree".to_string(),
-            worktree: Some(my_worktree.to_string()),
-            paths: Vec::new(),
-            total_count: 0,
-            detail: Some(format!(
-                "{n} other active session(s) share this worktree: {}; a checkout or commit by one affects all. Prefer separate `git worktree`s",
-                sharers.join(", ")
-            )),
-        });
+    if has_git_worktree {
+        let my_canon = canonical_str(my_worktree);
+        let sharers: Vec<String> = sessions
+            .iter()
+            .filter(|s| s.agent_id != my_agent_id)
+            .filter(|s| s.status == "active" || s.status == "stale")
+            .filter(|s| canonical_str(&s.worktree) == my_canon)
+            .map(|s| s.agent_id.clone())
+            .collect();
+        if !sharers.is_empty() {
+            let n = sharers.len();
+            warnings.push(RealityWarning {
+                kind: "shared_worktree".to_string(),
+                worktree: Some(my_worktree.to_string()),
+                paths: Vec::new(),
+                total_count: 0,
+                detail: Some(format!(
+                    "{n} other active session(s) share this worktree: {}; a checkout or commit by one affects all. Prefer separate `git worktree`s",
+                    sharers.join(", ")
+                )),
+            });
+        }
     }
 
     Ok(warnings)
