@@ -7,8 +7,8 @@ use crate::model::{
 };
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
-    atomic_write, fmt_ts, globs_overlap, is_virtual_target, new_ulid, normalize_claim_target,
-    normalize_repo_path, now_utc, parse_ts,
+    atomic_write, fmt_ts, globs_overlap, is_url, is_virtual_target, new_ulid,
+    normalize_claim_target, normalize_repo_path, normalize_scope_target, now_utc, parse_ts,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -1349,7 +1349,7 @@ impl Store {
             Some(list) => {
                 let mut norm = Vec::with_capacity(list.len());
                 for s in list {
-                    norm.push(normalize_claim_target(&s, repo_root)?);
+                    norm.push(normalize_scope_target(&s, repo_root)?);
                 }
                 norm
             }
@@ -1505,7 +1505,7 @@ impl Store {
 
         let mut norm_scope = Vec::with_capacity(req.scope.len());
         for s in &req.scope {
-            norm_scope.push(normalize_claim_target(s, repo_root)?);
+            norm_scope.push(normalize_scope_target(s, repo_root)?);
         }
         let doc_refs = normalize_doc_refs(&req.doc_refs, repo_root)?;
 
@@ -1747,7 +1747,7 @@ impl Store {
 
         let mut norm_scope = Vec::with_capacity(req.scope.len());
         for s in &req.scope {
-            norm_scope.push(normalize_claim_target(s, repo_root)?);
+            norm_scope.push(normalize_scope_target(s, repo_root)?);
         }
         let doc_refs = normalize_doc_refs(&req.doc_refs, repo_root)?;
         let thread_id = req.thread_id.unwrap_or_else(|| {
@@ -2728,11 +2728,14 @@ impl Store {
 fn normalize_doc_refs(list: &[String], repo_root: Option<&Path>) -> Result<Vec<String>, AppError> {
     let mut out = Vec::with_capacity(list.len());
     for item in list {
-        if let Some((path_part, anchor)) = item.split_once('#') {
+        let trimmed = item.trim();
+        if is_url(trimmed) {
+            out.push(trimmed.to_string());
+        } else if let Some((path_part, anchor)) = trimmed.split_once('#') {
             let norm = normalize_repo_path(path_part, repo_root)?;
             out.push(format!("{norm}#{anchor}"));
         } else {
-            out.push(normalize_repo_path(item, repo_root)?);
+            out.push(normalize_repo_path(trimmed, repo_root)?);
         }
     }
     Ok(out)
