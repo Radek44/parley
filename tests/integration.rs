@@ -3668,3 +3668,54 @@ fn test_urls_preserved_in_doc_refs_and_scope() {
     assert_eq!(prop_val["scope"][0], url_scope);
     assert_eq!(prop_val["doc_refs"][0], url_ref);
 }
+
+#[test]
+fn test_msg_comma_recipients_split_and_warn_unknown() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    assert_eq!(run_parley(&repo, &["--agent", "alice", "brief"]).0, 0);
+    assert_eq!(run_parley(&repo, &["--agent", "bob", "brief"]).0, 0);
+
+    let (code, msg_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "msg",
+            "--to",
+            "@bob,@alice,@bob,@ghost",
+            "Multi-target ping",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let msg_val: Value = serde_json::from_str(&msg_out).unwrap();
+    assert_eq!(msg_val["to"], json!(["@bob", "@alice", "@ghost"]));
+    let warnings = msg_val["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("@ghost")),
+        "expected warning for unknown recipient: {msg_val}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("@bob")),
+        "did not expect warning for known @bob: {msg_val}"
+    );
+
+    let (code, bob_out, err) = run_parley(&repo, &["--format", "json", "--agent", "bob", "brief"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let bob_brief: Value = serde_json::from_str(&bob_out).unwrap();
+    assert!(
+        bob_brief["unread_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["body"] == "Multi-target ping"),
+        "expected bob to receive direct message: {bob_brief}"
+    );
+}
