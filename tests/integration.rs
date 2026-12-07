@@ -4805,7 +4805,7 @@ fn test_handoff_lifecycle_expiry_validation_amend_and_brief_filtering() {
         "[leases]\nhandoff_ttl_seconds = 1\n",
     )
     .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1200));
+    std::thread::sleep(std::time::Duration::from_millis(2100));
 
     let (code, pending_after_ttl, err) =
         run_parley(&repo, &["--format", "json", "handoff", "list"]);

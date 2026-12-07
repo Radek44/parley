@@ -659,7 +659,7 @@ impl Store {
         }
         let cutoff = fmt_ts(now - Duration::seconds(ttl));
         let mut stmt = self.conn.prepare(
-            "SELECT payload_json, status, durable, accepted_by, dismissed_by FROM handoffs WHERE status = 'pending' AND created_at < ?1",
+            "SELECT payload_json, status, durable, accepted_by, dismissed_by FROM handoffs WHERE status = 'pending' AND created_at <= ?1",
         )?;
         let rows = stmt
             .query_map(params![cutoff], Self::read_handoff_tuple)?
