@@ -94,6 +94,9 @@ pub enum Commands {
     /// End session cleanly and release active claims
     Leave(LeaveArgs),
 
+    /// Mark session away between turns or while waiting on a human, preserving claims across TTL
+    Pause(PauseArgs),
+
     /// Full diagnostic view of sessions, claims, tasks, facts, proposals, and messages
     Status(StatusArgs),
 
@@ -359,6 +362,9 @@ pub struct ClaimArgs {
     pub strict: bool,
     #[arg(long, alias = "check")]
     pub check_only: bool,
+    /// Record an external runner/writer holding this claim (preserved across normal `parley leave`)
+    #[arg(long = "held-by")]
+    pub held_by: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -648,6 +654,16 @@ pub struct PromoteArgs {
 pub struct LeaveArgs {
     #[arg(long)]
     pub summary: Option<String>,
+    /// Keep active claims alive when leaving (for remote writers or multi-turn continuations)
+    #[arg(long)]
+    pub keep_claims: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PauseArgs {
+    /// Optional reason recorded on the `away` session
+    #[arg(long)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -977,7 +993,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             }
         }
         Commands::Claim(args) => {
-            let res = match engine.claim(
+            let res = match engine.claim_with_held_by(
                 agent,
                 harness,
                 args.globs,
@@ -987,6 +1003,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.force,
                 args.strict,
                 args.check_only,
+                args.held_by,
             ) {
                 Ok(r) => r,
                 Err(err @ AppError::StrictConflict { .. }) => {
@@ -1746,16 +1763,35 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             })
         }
         Commands::Leave(args) => {
-            let (agent_id, released) = engine.leave(agent, harness, args.summary.as_deref())?;
+            let (agent_id, released) = engine.leave_with_options(
+                agent,
+                harness,
+                args.summary.as_deref(),
+                args.keep_claims,
+            )?;
             let payload = serde_json::json!({
                 "agent_id": agent_id,
                 "released_claims": released,
+                "keep_claims": args.keep_claims,
                 "status": "left"
             });
             let rendered = format_output(cli.format, &payload, || {
                 format!("Session `{agent_id}` left ({released} claim(s) released).\n")
             })?;
             record_cli_simple(&engine, agent, harness, "cli.leave", &rendered, "ok", &[]);
+            Ok(rendered)
+        }
+        Commands::Pause(args) => {
+            let sess = engine.pause(agent, harness, args.reason.as_deref())?;
+            let rendered = format_output(cli.format, &sess, || {
+                let reason = sess
+                    .blocked_reason
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                format!("Session `{}` marked away{reason}.\n", sess.agent_id)
+            })?;
+            record_cli_simple(&engine, agent, harness, "cli.pause", &rendered, "ok", &[]);
             Ok(rendered)
         }
         Commands::Status(args) => {
@@ -1975,8 +2011,13 @@ fn format_status_md(s: &StatusReport) -> String {
     }
     out.push_str(&format!("\n### Claims ({})\n", s.claims.len()));
     for c in &s.claims {
+        let hb = c
+            .held_by
+            .as_deref()
+            .map(|h| format!(" held_by={h}"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "- `{}` [{} {}] by `{}`: `{}`\n",
+            "- `{}` [{} {}{hb}] by `{}`: `{}`\n",
             c.id,
             c.status,
             c.mode,

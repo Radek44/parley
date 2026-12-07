@@ -471,7 +471,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn claim(
+    pub fn claim_with_held_by(
         &self,
         agent_override: Option<&str>,
         harness: Option<&str>,
@@ -482,6 +482,7 @@ impl Engine {
         force: bool,
         strict: bool,
         check_only: bool,
+        held_by: Option<String>,
     ) -> Result<ClaimAcquireResult, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         if !check_only {
@@ -498,6 +499,7 @@ impl Engine {
                 force,
                 strict,
                 check_only,
+                held_by,
             },
             self.repo_root(),
         )?;
@@ -505,6 +507,33 @@ impl Engine {
             self.touch_registry();
         }
         Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        globs: Vec<String>,
+        mode: String,
+        intent: Option<String>,
+        ttl_seconds: Option<i64>,
+        force: bool,
+        strict: bool,
+        check_only: bool,
+    ) -> Result<ClaimAcquireResult, AppError> {
+        self.claim_with_held_by(
+            agent_override,
+            harness,
+            globs,
+            mode,
+            intent,
+            ttl_seconds,
+            force,
+            strict,
+            check_only,
+            None,
+        )
     }
 
     pub fn release(
@@ -958,10 +987,40 @@ impl Engine {
         harness: Option<&str>,
         summary: Option<&str>,
     ) -> Result<(String, usize), AppError> {
+        self.leave_with_options(agent_override, harness, summary, false)
+    }
+
+    pub fn leave_with_options(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        summary: Option<&str>,
+        keep_claims: bool,
+    ) -> Result<(String, usize), AppError> {
         let (agent_id, _) = self.identity(agent_override, harness)?;
-        let released = self.store.leave_session(&agent_id, summary)?;
+        let released = self
+            .store
+            .leave_session_with_options(&agent_id, summary, keep_claims)?;
         self.touch_registry();
         Ok((agent_id, released))
+    }
+
+    pub fn pause(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Session, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        let sess = self.store.set_session_away(
+            &agent_id,
+            &norm_h,
+            &self.worktree_str(),
+            self.branch().as_deref(),
+            reason,
+        )?;
+        self.touch_registry();
+        Ok(sess)
     }
 
     pub fn set_blocked(

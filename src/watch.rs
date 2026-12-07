@@ -189,10 +189,15 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
                     c.agent_id == s.agent_id && (c.status == "active" || c.status == "stale")
                 })
                 .map(|c| {
+                    let hb = c
+                        .held_by
+                        .as_deref()
+                        .map(|h| format!(" held_by={h}"))
+                        .unwrap_or_default();
                     if c.status == "stale" {
-                        format!("{} [{} lapsed]", c.globs.join(","), c.mode)
+                        format!("{} [{} lapsed{hb}]", c.globs.join(","), c.mode)
                     } else {
-                        format!("{} [{}]", c.globs.join(","), c.mode)
+                        format!("{} [{}{hb}]", c.globs.join(","), c.mode)
                     }
                 })
                 .collect();
@@ -216,7 +221,13 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
             let blk_note = s
                 .blocked_reason
                 .as_deref()
-                .map(|r| format!(", blocked: `{r}`"))
+                .map(|r| {
+                    if s.status == "away" {
+                        format!(", away: `{r}`")
+                    } else {
+                        format!(", blocked: `{r}`")
+                    }
+                })
                 .unwrap_or_default();
             out.push_str(&format!(
                 "- **{}** ({}, status: `{}`, lag: `{}`, branch: `{}`{}{}{}{}): {}\n",
