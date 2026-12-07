@@ -88,6 +88,8 @@ pub struct Task {
     #[serde(default)]
     pub doc_refs: Vec<String>,
     pub durable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_path: Option<String>,
     pub updated_at: String,
     pub updated_by: String,
 }
@@ -122,6 +124,8 @@ pub struct Fact {
     pub supersedes_id: Option<String>,
     pub superseded_by: Option<String>,
     pub durable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_path: Option<String>,
     pub created_at: String,
 }
 
@@ -178,6 +182,8 @@ pub struct Proposal {
     /// `"open"` | `"ratified"` | `"needs_human"` | `"withdrawn"`
     pub status: String,
     pub durable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_path: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -214,6 +220,8 @@ pub struct Handoff {
     /// `"pending"` | `"accepted"` | `"superseded"`
     pub status: String,
     pub durable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_path: Option<String>,
     pub created_at: String,
     pub accepted_by: Option<String>,
 }

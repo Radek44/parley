@@ -3979,3 +3979,90 @@ fn test_shared_worktree_skipped_outside_git_and_respects_budget() {
     let tiny_val: Value = serde_json::from_str(&tiny_out).unwrap();
     assert_eq!(tiny_val["omitted"]["reality_warnings"], 1, "{tiny_val}");
 }
+
+#[test]
+fn test_durable_writes_and_ingest_without_git_root() {
+    let tmp = TempDir::new().unwrap();
+    let coord_dir = tmp.path().join("coord-non-git");
+    let store_dir = tmp.path().join("store");
+    std::fs::create_dir_all(&coord_dir).unwrap();
+    let store_str = store_dir.to_string_lossy().into_owned();
+
+    let (code, task_out, err) = run_parley_env(
+        &coord_dir,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "coord-agent",
+            "task",
+            "add",
+            "--id",
+            "T-NONGIT",
+            "--title",
+            "Track non-git task",
+            "--durable",
+        ],
+        &[("PARLEY_DIR", &store_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let task_val: Value = serde_json::from_str(&task_out).unwrap();
+    assert_eq!(task_val["durable"], true);
+    let task_dp = task_val["durable_path"].as_str().unwrap();
+    assert!(
+        std::path::Path::new(task_dp).is_file(),
+        "expected durable task file at {task_dp}"
+    );
+    assert!(coord_dir.join(".parley/tasks/t-nongit.md").is_file());
+
+    let (code, fact_out, err) = run_parley_env(
+        &coord_dir,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "coord-agent",
+            "fact",
+            "non-git.rule",
+            "Durable facts work outside git",
+            "--durable",
+        ],
+        &[("PARLEY_DIR", &store_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let fact_val: Value = serde_json::from_str(&fact_out).unwrap();
+    let fact_dp = fact_val["durable_path"].as_str().unwrap();
+    assert!(std::path::Path::new(fact_dp).is_file());
+    assert!(coord_dir
+        .join(".parley/decisions/non-git-rule.md")
+        .is_file());
+
+    // Delete the live SQLite DB and verify brief re-ingests from `.parley/` without git.
+    let db_path = store_dir.join("state.db");
+    assert!(db_path.is_file());
+    std::fs::remove_file(&db_path).unwrap();
+
+    let (code, brief_out, err) = run_parley_env(
+        &coord_dir,
+        &["--format", "json", "--agent", "reader", "brief"],
+        &[("PARLEY_DIR", &store_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let brief_val: Value = serde_json::from_str(&brief_out).unwrap();
+    assert!(
+        brief_val["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "T-NONGIT"),
+        "expected re-ingested task: {brief_val}"
+    );
+    assert!(
+        brief_val["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["key"] == "non-git.rule"),
+        "expected re-ingested fact: {brief_val}"
+    );
+}

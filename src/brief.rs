@@ -63,7 +63,7 @@ pub fn build_brief_with_meta(
     store: &Store,
     config: &Config,
     git: Option<&GitContext>,
-    _cwd: &Path,
+    cwd: &Path,
     req: BriefRequest,
 ) -> Result<(BriefResponse, BriefTelemetryMeta), AppError> {
     let mode = req.mode.to_ascii_lowercase();
@@ -74,9 +74,8 @@ pub fn build_brief_with_meta(
     }
 
     let repo_root = git.map(|g| g.repo_root.as_path());
-    if let Some(root) = repo_root {
-        let _ = durable::ingest_durable(store, root);
-    }
+    let durable_root = repo_root.unwrap_or(cwd);
+    let _ = durable::ingest_durable(store, durable_root);
 
     store.upsert_session(
         &req.agent_id,

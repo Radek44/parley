@@ -901,8 +901,15 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 )?;
                 let rendered = format_output(cli.format, &task, || {
                     format!(
-                        "Task `{}` ({}) [{}]: {}\n",
-                        task.id, task.kind, task.status, task.title
+                        "Task `{}` ({}) [{}]: {}{}\n",
+                        task.id,
+                        task.kind,
+                        task.status,
+                        task.title,
+                        task.durable_path
+                            .as_deref()
+                            .map(|p| format!(" (durable: {p})"))
+                            .unwrap_or_default()
                     )
                 })?;
                 record_cli_simple(&engine, agent, harness, "cli.task", &rendered, "ok", &[]);
@@ -948,8 +955,15 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 )?;
                 let rendered = format_output(cli.format, &task, || {
                     format!(
-                        "Task `{}` ({}) [{}]: {}\n",
-                        task.id, task.kind, task.status, task.title
+                        "Task `{}` ({}) [{}]: {}{}\n",
+                        task.id,
+                        task.kind,
+                        task.status,
+                        task.title,
+                        task.durable_path
+                            .as_deref()
+                            .map(|p| format!(" (durable: {p})"))
+                            .unwrap_or_default()
                     )
                 })?;
                 record_cli_simple(&engine, agent, harness, "cli.task", &rendered, "ok", &[]);
@@ -1013,13 +1027,17 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             )?;
             let rendered = format_output(cli.format, &fact, || {
                 format!(
-                    "Recorded{} fact `{}` (`{}`){}\n",
+                    "Recorded{} fact `{}` (`{}`){}{}\n",
                     if fact.pinned { " pinned" } else { "" },
                     fact.key,
                     fact.id,
                     fact.supersedes_id
                         .as_deref()
                         .map(|s| format!(" superseding `{s}`"))
+                        .unwrap_or_default(),
+                    fact.durable_path
+                        .as_deref()
+                        .map(|p| format!(" (durable: {p})"))
                         .unwrap_or_default()
                 )
             })?;
@@ -1083,8 +1101,15 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 )?;
                 let rendered = format_output(cli.format, &p, || {
                     format!(
-                        "Proposal `{}` [{}] opened (thread `{}`): {}\n",
-                        p.id, p.status, p.thread_id, p.title
+                        "Proposal `{}` [{}] opened (thread `{}`): {}{}\n",
+                        p.id,
+                        p.status,
+                        p.thread_id,
+                        p.title,
+                        p.durable_path
+                            .as_deref()
+                            .map(|dp| format!(" (durable: {dp})"))
+                            .unwrap_or_default()
                     )
                 })?;
                 record_cli_simple(&engine, agent, harness, "cli.propose", &rendered, "ok", &[]);
@@ -1246,8 +1271,14 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 )?;
                 let rendered = format_output(cli.format, &h, || {
                     format!(
-                        "Created handoff `{}` (durable: {}): {}\n",
-                        h.id, h.durable, h.summary
+                        "Created handoff `{}` (durable: {}): {}{}\n",
+                        h.id,
+                        h.durable,
+                        h.summary,
+                        h.durable_path
+                            .as_deref()
+                            .map(|dp| format!(" (durable: {dp})"))
+                            .unwrap_or_default()
                     )
                 })?;
                 record_cli_simple(&engine, agent, harness, "cli.handoff", &rendered, "ok", &[]);

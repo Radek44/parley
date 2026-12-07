@@ -142,6 +142,10 @@ impl Engine {
         self.git.as_ref().map(|g| g.repo_root.as_path())
     }
 
+    pub fn durable_root(&self) -> &Path {
+        self.repo_root().unwrap_or(&self.cwd)
+    }
+
     pub fn worktree_str(&self) -> String {
         self.git
             .as_ref()
@@ -435,7 +439,7 @@ impl Engine {
     ) -> Result<Task, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let task = self.store.upsert_task(
+        let mut task = self.store.upsert_task(
             TaskUpsertRequest {
                 id,
                 kind,
@@ -454,9 +458,9 @@ impl Engine {
             self.repo_root(),
         )?;
         if task.durable {
-            if let Some(root) = self.repo_root() {
-                durable::write_durable_task(&self.store, root, &task, &self.config)?;
-            }
+            let root = self.durable_root();
+            let written = durable::write_durable_task(&self.store, root, &task, &self.config)?;
+            task.durable_path = Some(written.to_string_lossy().into_owned());
         }
         Ok(task)
     }
@@ -477,7 +481,7 @@ impl Engine {
     ) -> Result<Fact, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let fact = self.store.record_fact(
+        let mut fact = self.store.record_fact(
             FactRecordRequest {
                 id: None,
                 key,
@@ -494,9 +498,9 @@ impl Engine {
             self.repo_root(),
         )?;
         if durable {
-            if let Some(root) = self.repo_root() {
-                durable::write_durable_fact(&self.store, root, &fact, &self.config)?;
-            }
+            let root = self.durable_root();
+            let written = durable::write_durable_fact(&self.store, root, &fact, &self.config)?;
+            fact.durable_path = Some(written.to_string_lossy().into_owned());
         }
         Ok(fact)
     }
@@ -544,7 +548,7 @@ impl Engine {
     ) -> Result<Proposal, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let prop = self.store.create_proposal(
+        let mut prop = self.store.create_proposal(
             ProposalCreateRequest {
                 id: None,
                 key,
@@ -562,9 +566,9 @@ impl Engine {
             self.repo_root(),
         )?;
         if durable {
-            if let Some(root) = self.repo_root() {
-                durable::write_durable_proposal(&self.store, root, &prop, &self.config)?;
-            }
+            let root = self.durable_root();
+            let written = durable::write_durable_proposal(&self.store, root, &prop, &self.config)?;
+            prop.durable_path = Some(written.to_string_lossy().into_owned());
         }
         Ok(prop)
     }
@@ -583,7 +587,7 @@ impl Engine {
     ) -> Result<ProposalVoteOutcome, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let outcome = self.store.vote_proposal(
+        let mut outcome = self.store.vote_proposal(
             ProposalVoteRequest {
                 proposal_id,
                 agent_id,
@@ -596,16 +600,17 @@ impl Engine {
             self.repo_root(),
         )?;
         if outcome.proposal.durable {
-            if let Some(root) = self.repo_root() {
-                durable::write_durable_proposal(
-                    &self.store,
-                    root,
-                    &outcome.proposal,
-                    &self.config,
-                )?;
-                if let Some(ref f) = outcome.ratified_fact {
-                    durable::write_durable_fact(&self.store, root, f, &self.config)?;
-                }
+            let root = self.durable_root();
+            let prop_path = durable::write_durable_proposal(
+                &self.store,
+                root,
+                &outcome.proposal,
+                &self.config,
+            )?;
+            outcome.proposal.durable_path = Some(prop_path.to_string_lossy().into_owned());
+            if let Some(ref mut f) = outcome.ratified_fact {
+                let fact_path = durable::write_durable_fact(&self.store, root, f, &self.config)?;
+                f.durable_path = Some(fact_path.to_string_lossy().into_owned());
             }
         }
         Ok(outcome)
@@ -659,7 +664,7 @@ impl Engine {
     ) -> Result<Handoff, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let handoff = self.store.create_handoff(
+        let mut handoff = self.store.create_handoff(
             HandoffCreateRequest {
                 id: None,
                 from: agent_id,
@@ -678,9 +683,10 @@ impl Engine {
             self.repo_root(),
         )?;
         if durable {
-            if let Some(root) = self.repo_root() {
+            let root = self.durable_root();
+            let written =
                 durable::write_durable_handoff(&self.store, root, &handoff, &self.config)?;
-            }
+            handoff.durable_path = Some(written.to_string_lossy().into_owned());
         }
         Ok(handoff)
     }
@@ -693,11 +699,11 @@ impl Engine {
     ) -> Result<Handoff, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let h = self.store.accept_handoff(handoff_id, &agent_id)?;
+        let mut h = self.store.accept_handoff(handoff_id, &agent_id)?;
         if h.durable {
-            if let Some(root) = self.repo_root() {
-                durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
-            }
+            let root = self.durable_root();
+            let written = durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
+            h.durable_path = Some(written.to_string_lossy().into_owned());
         }
         Ok(h)
     }
@@ -710,11 +716,11 @@ impl Engine {
     ) -> Result<Handoff, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let h = self.store.dismiss_handoff(handoff_id, &agent_id)?;
+        let mut h = self.store.dismiss_handoff(handoff_id, &agent_id)?;
         if h.durable {
-            if let Some(root) = self.repo_root() {
-                durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
-            }
+            let root = self.durable_root();
+            let written = durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
+            h.durable_path = Some(written.to_string_lossy().into_owned());
         }
         Ok(h)
     }
@@ -802,9 +808,7 @@ impl Engine {
     }
 
     pub fn status(&self) -> Result<StatusReport, AppError> {
-        if let Some(root) = self.repo_root() {
-            let _ = durable::ingest_durable(&self.store, root);
-        }
+        let _ = durable::ingest_durable(&self.store, self.durable_root());
         let latest_seq = self.store.latest_seq()?;
         let since = (latest_seq - 20).max(0);
         Ok(StatusReport {
@@ -830,9 +834,7 @@ impl Engine {
         message_limit: usize,
         event_limit: usize,
     ) -> Result<WatchSnapshot, AppError> {
-        if let Some(root) = self.repo_root() {
-            let _ = durable::ingest_durable(&self.store, root);
-        }
+        let _ = durable::ingest_durable(&self.store, self.durable_root());
         let latest_seq = self.store.latest_seq()?;
         let mut messages = self.store.list_messages_since(0)?;
         if messages.len() > message_limit {

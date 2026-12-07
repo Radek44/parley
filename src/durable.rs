@@ -302,6 +302,7 @@ pub fn ingest_durable(store: &Store, repo_root: &Path) -> Result<usize, AppError
                             max_rounds: fm.max_rounds,
                             status: fm.status,
                             durable: true,
+                            durable_path: None,
                             created_at: fm.created_at,
                             updated_at: fm.updated_at,
                         };
