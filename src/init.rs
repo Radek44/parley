@@ -37,6 +37,7 @@ description: Coordinate work across independent agents (Claude Code, Codex, Anti
    - File cross-lane change requests via `parley_task` (`kind: "request"`, `scope`, `repro_cmd`).
    - Use `parley_message` (`thread_id`) + `parley_wait` (supports `timeout_seconds` up to 600s, `watch_globs` for claim releases, and `on_handoff: true`), or `parley_propose` when peers disagree. Poll using `parley_brief(mode: "delta")` + `parley wait --timeout 300` rather than repeated full briefs.
 4. **Wrap-Up / Handoff**: Emit a structured handoff (`parley_handoff`, using `durable: true` only when promoting long-lived cross-branch/cloud handoffs) and finish with `parley_leave`.
+5. **Read-Only Inspection**: Use `parley log --since <seq>` to tail events without creating/mutating store state, or `parley join --observer` for a read-only observer session (blocked from claiming files).
 "#;
 
 const PRE_COMMIT_SCRIPT: &str = r#"#!/usr/bin/env sh

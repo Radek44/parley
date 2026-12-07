@@ -773,6 +773,7 @@ fn test_lease_expiry_and_stale_transition() {
             None,
             Some(1),
             false,
+            None,
         )
         .unwrap();
 
@@ -6073,4 +6074,112 @@ fn test_task_list_filters_compact_mode_and_limit() {
 
     drop(stdin);
     let _ = child.wait();
+}
+
+#[test]
+fn test_readonly_log_and_observer_session() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_plain_repo(&dir);
+
+    // 1. Running `parley log` in an uninitialized repo succeeds and creates nothing.
+    let (c, out, err) = run_parley(&repo, &["log"]);
+    assert_eq!(c, 0, "log on uninitialized repo failed: {err}");
+    assert_eq!(out.trim(), "No events.");
+    assert!(!repo.join(".git").join("parley").exists());
+    assert!(!repo.join(".parley").exists());
+
+    let (c, out_json, err) = run_parley(&repo, &["--format", "json", "log"]);
+    assert_eq!(c, 0, "json log on uninitialized repo failed: {err}");
+    let parsed: Value = serde_json::from_str(&out_json).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), 0);
+    assert!(!repo.join(".git").join("parley").exists());
+
+    // 2. Initialize store via alice & bob and exchange a message.
+    let (c, _, err) = run_parley(&repo, &["--agent", "alice", "--harness", "codex", "join"]);
+    assert_eq!(c, 0, "alice join failed: {err}");
+    let (c, _, err) = run_parley(
+        &repo,
+        &["--agent", "alice", "msg", "--to", "bob", "hello from alice"],
+    );
+    assert_eq!(c, 0, "alice msg failed: {err}");
+
+    let (c, status_before_s, err) = run_parley(&repo, &["--format", "json", "status"]);
+    assert_eq!(c, 0, "status before failed: {err}");
+    let status_before: Value = serde_json::from_str(&status_before_s).unwrap();
+    let seq_before = status_before["latest_seq"].as_i64().unwrap();
+    let sessions_before = status_before["sessions"].as_array().unwrap().len();
+
+    // Wait-free read-only `parley log` by a third identity neither joins nor bumps seq/telemetry.
+    let (c, log_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "tailer",
+            "log",
+            "--since",
+            "0",
+            "--type",
+            "message.*",
+        ],
+    );
+    assert_eq!(c, 0, "filtered log failed: {err}");
+    let events: Value = serde_json::from_str(&log_out).unwrap();
+    let ev_arr = events.as_array().unwrap();
+    assert_eq!(ev_arr.len(), 1);
+    assert_eq!(ev_arr[0]["type"], "message.sent");
+    assert_eq!(ev_arr[0]["actor"], "alice");
+
+    let (c, status_after_s, err) = run_parley(&repo, &["--format", "json", "status"]);
+    assert_eq!(c, 0, "status after failed: {err}");
+    let status_after: Value = serde_json::from_str(&status_after_s).unwrap();
+    assert_eq!(status_after["latest_seq"].as_i64().unwrap(), seq_before);
+    assert_eq!(
+        status_after["sessions"].as_array().unwrap().len(),
+        sessions_before
+    );
+
+    // 3. Observer session marks observer=true, blocks claim, preserves on brief, clears on rejoin.
+    let (c, join_obs_md, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "obs",
+            "--harness",
+            "claude",
+            "join",
+            "--observer",
+        ],
+    );
+    assert_eq!(c, 0, "observer join failed: {err}");
+    assert!(join_obs_md.contains("[observer]"), "got: {join_obs_md}");
+
+    let (c, status_obs_md, err) = run_parley(&repo, &["status"]);
+    assert_eq!(c, 0, "status md failed: {err}");
+    assert!(status_obs_md.contains("[observer]"), "got: {status_obs_md}");
+
+    let (c, brief_obs_md, err) = run_parley(&repo, &["--agent", "obs", "brief"]);
+    assert_eq!(c, 0, "observer brief failed: {err}");
+    assert!(
+        brief_obs_md.contains("Observer session: read-only mode"),
+        "expected observer notice in brief:\n{brief_obs_md}"
+    );
+
+    let (c, _claim_out, claim_err) = run_parley(&repo, &["--agent", "obs", "claim", "src/lib.rs"]);
+    assert_ne!(c, 0, "observer claim must fail");
+    assert!(
+        claim_err.contains("observer mode"),
+        "expected observer rejection message, got: {claim_err}"
+    );
+
+    // Rejoining without --observer restores write/claim capability.
+    let (c, rejoin_md, err) = run_parley(&repo, &["--agent", "obs", "join"]);
+    assert_eq!(c, 0, "rejoin failed: {err}");
+    assert!(!rejoin_md.contains("[observer]"), "got: {rejoin_md}");
+
+    let (c, claim_ok_out, claim_ok_err) =
+        run_parley(&repo, &["--agent", "obs", "claim", "src/lib.rs"]);
+    assert_eq!(c, 0, "claim after clearing observer failed: {claim_ok_err}");
+    assert!(claim_ok_out.contains("src/lib.rs"));
 }

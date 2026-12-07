@@ -120,6 +120,22 @@ pub enum Commands {
 
     /// Start synchronous JSON-RPC 2.0 stdio MCP server
     Mcp(McpArgs),
+
+    /// Read coordination events without initializing, joining, or mutating store state
+    Log(LogArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LogArgs {
+    /// Return events with seq strictly greater than this value
+    #[arg(long, default_value_t = 0)]
+    pub since: i64,
+    /// Maximum number of events to return (0 for unlimited)
+    #[arg(long, default_value_t = 100)]
+    pub limit: usize,
+    /// Filter by event type (exact or trailing `*` prefix, e.g. `message.*`)
+    #[arg(long = "type")]
+    pub event_type: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -294,6 +310,9 @@ pub struct JoinArgs {
     pub parent_agent_id: Option<String>,
     #[arg(long)]
     pub ttl: Option<i64>,
+    /// Join as a read-only observer (cannot acquire claims)
+    #[arg(long)]
+    pub observer: bool,
 }
 
 #[derive(Debug, Args)]
@@ -763,6 +782,57 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             )?;
             return Ok(String::new());
         }
+        Commands::Log(args) => {
+            let cwd_abs = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let git = crate::git::detect_git_context(&cwd_abs);
+            let repo_root = git.as_ref().map(|g| g.repo_root.as_path());
+            let config = crate::config::Config::load(repo_root)?;
+            let project_id = crate::store::derive_project_id(
+                &config,
+                git.as_ref(),
+                repo_root.unwrap_or(&cwd_abs),
+            );
+            let store_dir = crate::store::resolve_existing_store_dir(
+                cli.store.as_deref(),
+                &cwd_abs,
+                git.as_ref(),
+                &config,
+                &project_id,
+                None,
+            );
+            let events = match store_dir {
+                Some(ref sd) => crate::store::Store::read_events_since_read_only(
+                    sd,
+                    args.since,
+                    args.limit,
+                    args.event_type.as_deref(),
+                )?,
+                None => Vec::new(),
+            };
+            return format_output(cli.format, &events, || {
+                if events.is_empty() {
+                    return "No events.\n".to_string();
+                }
+                let mut out = String::new();
+                for ev in &events {
+                    let ent = ev
+                        .entity_id
+                        .as_deref()
+                        .map(|id| format!(" ({id})"))
+                        .unwrap_or_default();
+                    let payload = if ev.payload.is_null() {
+                        String::new()
+                    } else {
+                        format!(": {}", ev.payload)
+                    };
+                    out.push_str(&format!(
+                        "- seq {} [{}] `{}` by `{}`{}{}\n",
+                        ev.seq, ev.ts, ev.event_type, ev.actor, ent, payload
+                    ));
+                }
+                out
+            });
+        }
         _ => {}
     }
 
@@ -810,10 +880,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.summary.as_deref(),
                 args.parent_agent_id.as_deref(),
                 args.ttl,
+                args.observer,
             )?;
             let rendered = format_output(cli.format, &sess, || {
+                let obs_note = if sess.observer { " [observer]" } else { "" };
                 format!(
-                    "Joined session `{}` (harness: {}, branch: {}, lease_expires_at: {})\n",
+                    "Joined session `{}`{obs_note} (harness: {}, branch: {}, lease_expires_at: {})\n",
                     sess.agent_id,
                     sess.harness,
                     sess.branch.as_deref().unwrap_or("-"),
@@ -1636,7 +1708,8 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         | Commands::Disable
         | Commands::Discover(_)
         | Commands::Hook(_)
-        | Commands::Mcp(_) => unreachable!(),
+        | Commands::Mcp(_)
+        | Commands::Log(_) => unreachable!(),
     }
 }
 
@@ -1719,10 +1792,12 @@ fn format_status_md(s: &StatusReport) -> String {
             .as_deref()
             .map(|b| format!(" build={b}"))
             .unwrap_or_default();
+        let obs_note = if sess.observer { " [observer]" } else { "" };
         out.push_str(&format!(
-            "- `{}` [{}] harness={} branch={}{}\n",
+            "- `{}` [{}]{} harness={} branch={}{}\n",
             sess.agent_id,
             sess.status,
+            obs_note,
             sess.harness,
             sess.branch.as_deref().unwrap_or("-"),
             build_note

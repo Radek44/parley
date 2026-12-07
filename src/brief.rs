@@ -77,7 +77,7 @@ pub fn build_brief_with_meta(
     let durable_root = repo_root.unwrap_or(cwd);
     let _ = durable::ingest_durable(store, durable_root);
 
-    store.upsert_session(
+    let caller_session = store.upsert_session(
         &req.agent_id,
         &req.harness,
         req.model.as_deref(),
@@ -88,6 +88,7 @@ pub fn build_brief_with_meta(
         req.parent_agent_id.as_deref(),
         None,
         true,
+        None,
     )?;
 
     let cursor = match req.since_seq {
@@ -270,6 +271,7 @@ pub fn build_brief_with_meta(
                     branch: s.branch.clone(),
                     task_id: s.task_id.clone(),
                     parent_agent_id: s.parent_agent_id.clone(),
+                    observer: s.observer,
                     status: s.status.clone(),
                     claims: peer_claims,
                 }
@@ -390,6 +392,7 @@ pub fn build_brief_with_meta(
         estimated_tokens: 0,
         truncated: false,
         no_change: false,
+        observer: caller_session.observer,
         omitted: BTreeMap::new(),
         conflicts,
         pinned_facts,
@@ -947,6 +950,9 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         "## parley brief (`{}` | project: `{}` | mode: `{}` | cursor: {} -> {} | ~{} tokens{})\n",
         b.agent_id, b.project_id, b.mode, b.cursor, b.next_cursor, b.estimated_tokens, rem_note
     ));
+    if b.observer {
+        out.push_str("> Observer session: read-only mode (cannot acquire claims; re-run `parley join` without `--observer` to claim/edit).\n");
+    }
 
     if !b.pinned_facts.is_empty() {
         out.push_str("\n### Pinned Invariants\n");
@@ -1082,8 +1088,9 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                     .collect::<Vec<_>>()
                     .join("; ")
             };
+            let obs_note = if p.observer { " [observer]" } else { "" };
             out.push_str(&format!(
-                "- **{}** ({}, status: `{}`, branch: `{}`, task: `{}`): {}\n",
+                "- **{}** ({}{obs_note}, status: `{}`, branch: `{}`, task: `{}`): {}\n",
                 p.agent_id, p.harness, p.status, branch, task, claims_str
             ));
         }

@@ -145,6 +145,54 @@ pub fn resolve_store_dir(
     cwd.join(".parley").join("local")
 }
 
+/// Read-only store resolution that checks candidate locations for an existing `state.db`
+/// without creating directories or probing the filesystem.
+pub fn resolve_existing_store_dir(
+    override_dir: Option<&Path>,
+    cwd: &Path,
+    git: Option<&GitContext>,
+    config: &Config,
+    project_id: &str,
+    home_override: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = override_dir {
+        return dir.join("state.db").is_file().then(|| dir.to_path_buf());
+    }
+    if let Ok(env_dir) = std::env::var("PARLEY_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return p.join("state.db").is_file().then_some(p);
+        }
+    }
+    if config.storage.is_shared() {
+        if let Some(home) = resolve_home_dir(home_override) {
+            let shared_candidate = home
+                .join(".local")
+                .join("share")
+                .join("parley")
+                .join("projects")
+                .join(project_id);
+            if shared_candidate.join("state.db").is_file() {
+                return Some(shared_candidate);
+            }
+        }
+    }
+    if let Some(g) = git {
+        let candidate = g.common_dir.join("parley");
+        if candidate.join("state.db").is_file() {
+            return Some(candidate);
+        }
+        let local = g.worktree_root.join(".parley").join("local");
+        if local.join("state.db").is_file() {
+            return Some(local);
+        }
+        return None;
+    }
+    let local = cwd.join(".parley").join("local");
+    local.join("state.db").is_file().then_some(local)
+}
+
 fn is_dir_writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
@@ -464,6 +512,7 @@ impl Store {
               task_id          TEXT,
               parent_agent_id  TEXT,
               build_id         TEXT,
+              observer         INTEGER NOT NULL DEFAULT 0,
               status           TEXT NOT NULL,
               summary          TEXT,
               joined_at        TEXT NOT NULL,
@@ -614,6 +663,7 @@ impl Store {
         self.ensure_column("facts", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("sessions", "parent_agent_id", "TEXT")?;
         self.ensure_column("sessions", "build_id", "TEXT")?;
+        self.ensure_column("sessions", "observer", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("messages", "thread_id", "TEXT")?;
         self.ensure_column("messages", "reply_to", "TEXT")?;
         self.ensure_column("handoffs", "dismissed_by", "TEXT")?;
@@ -881,6 +931,7 @@ impl Store {
         parent_agent_id: Option<&str>,
         ttl_seconds: Option<i64>,
         renew_claims: bool,
+        observer: Option<bool>,
     ) -> Result<Session, AppError> {
         let now = now_utc();
         self.sweep_leases(now)?;
@@ -897,13 +948,14 @@ impl Store {
             task_id: Option<String>,
             summary: Option<String>,
             parent_agent_id: Option<String>,
+            observer: bool,
             worktree: String,
             branch: Option<String>,
         }
         let existing: Option<ExistingSessionRow> = self
             .conn
             .query_row(
-                "SELECT harness, status, joined_at, model, task_id, summary, parent_agent_id, worktree, branch FROM sessions WHERE agent_id = ?1",
+                "SELECT harness, status, joined_at, model, task_id, summary, parent_agent_id, observer, worktree, branch FROM sessions WHERE agent_id = ?1",
                 params![agent_id],
                 |row| {
                     Ok(ExistingSessionRow {
@@ -914,8 +966,9 @@ impl Store {
                         task_id: row.get(4)?,
                         summary: row.get(5)?,
                         parent_agent_id: row.get(6)?,
-                        worktree: row.get(7)?,
-                        branch: row.get(8)?,
+                        observer: row.get::<_, i64>(7)? != 0,
+                        worktree: row.get(8)?,
+                        branch: row.get(9)?,
                     })
                 },
             )
@@ -937,6 +990,7 @@ impl Store {
             final_task,
             final_summary,
             final_parent,
+            final_observer,
         ) = match existing {
             Some(prev) => {
                 let rejoined = prev.status == "left" || prev.status == "expired";
@@ -952,6 +1006,11 @@ impl Store {
                 } else {
                     summary.map(str::to_string).or(prev.summary)
                 };
+                let next_observer = match observer {
+                    Some(v) => v,
+                    None if rejoined => false,
+                    None => prev.observer,
+                };
                 (
                     kept_harness,
                     if rejoined {
@@ -964,6 +1023,7 @@ impl Store {
                     task_id.map(str::to_string).or(prev.task_id),
                     next_summary,
                     parent_agent_id.map(str::to_string).or(prev.parent_agent_id),
+                    next_observer,
                 )
             }
             None => (
@@ -974,14 +1034,16 @@ impl Store {
                 task_id.map(str::to_string),
                 summary.map(str::to_string),
                 parent_agent_id.map(str::to_string),
+                observer.unwrap_or(false),
             ),
         };
 
         let build_id = crate::build_version();
+        let observer_int: i64 = i64::from(final_observer);
         self.conn.execute(
             r#"
-            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, parent_agent_id, build_id, status, summary, joined_at, last_seen_at, lease_expires_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?12, 'active', ?8, ?9, ?10, ?11)
+            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, parent_agent_id, build_id, observer, status, summary, joined_at, last_seen_at, lease_expires_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?12, ?13, 'active', ?8, ?9, ?10, ?11)
             ON CONFLICT(agent_id) DO UPDATE SET
               harness = excluded.harness,
               model = excluded.model,
@@ -990,6 +1052,7 @@ impl Store {
               task_id = excluded.task_id,
               parent_agent_id = excluded.parent_agent_id,
               build_id = excluded.build_id,
+              observer = excluded.observer,
               status = 'active',
               summary = excluded.summary,
               joined_at = excluded.joined_at,
@@ -1008,7 +1071,8 @@ impl Store {
                 joined_at,
                 now_str,
                 exp_str,
-                build_id
+                build_id,
+                observer_int
             ],
         )?;
 
@@ -1038,7 +1102,8 @@ impl Store {
                 "harness": final_harness,
                 "branch": branch,
                 "task_id": final_task,
-                "parent_agent_id": final_parent
+                "parent_agent_id": final_parent,
+                "observer": final_observer
             }),
         )?;
 
@@ -1051,6 +1116,7 @@ impl Store {
             task_id: final_task,
             parent_agent_id: final_parent,
             build_id: Some(build_id),
+            observer: final_observer,
             status: "active".to_string(),
             summary: final_summary,
             joined_at,
@@ -1083,7 +1149,7 @@ impl Store {
         let mut s: Option<Session> = self
             .conn
             .query_row(
-                "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id FROM sessions WHERE agent_id = ?1",
+                "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer FROM sessions WHERE agent_id = ?1",
                 params![agent_id],
                 |row| {
                     Ok(Session {
@@ -1100,6 +1166,7 @@ impl Store {
                         lease_expires_at: row.get(10)?,
                         parent_agent_id: row.get(11)?,
                         build_id: row.get(12)?,
+                        observer: row.get::<_, i64>(13)? != 0,
                     })
                 },
             )
@@ -1138,9 +1205,9 @@ impl Store {
         self.sweep_leases(now)?;
 
         let sql = if include_inactive {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id FROM sessions ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer FROM sessions ORDER BY last_seen_at DESC"
         } else {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id FROM sessions WHERE status IN ('active', 'stale') ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer FROM sessions WHERE status IN ('active', 'stale') ORDER BY last_seen_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
@@ -1159,6 +1226,7 @@ impl Store {
                     lease_expires_at: row.get(10)?,
                     parent_agent_id: row.get(11)?,
                     build_id: row.get(12)?,
+                    observer: row.get::<_, i64>(13)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1275,6 +1343,16 @@ impl Store {
             return Err(AppError::InvalidInput(format!(
                 "invalid claim mode `{mode}`; expected `exclusive` or `shared`"
             )));
+        }
+        if !req.check_only {
+            if let Some(sess) = self.get_session(&req.agent_id)? {
+                if sess.observer {
+                    return Err(AppError::InvalidInput(format!(
+                        "session `{}` is in observer mode and cannot acquire claims; re-run `parley join` without `--observer` to claim files",
+                        req.agent_id
+                    )));
+                }
+            }
         }
 
         // Normalize targets and expand configured `lane:<slug>` globs.
@@ -3448,6 +3526,78 @@ impl Store {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn read_events_since_read_only(
+        store_dir: &Path,
+        since_seq: i64,
+        limit: usize,
+        event_type: Option<&str>,
+    ) -> Result<Vec<Event>, AppError> {
+        let db_path = store_dir.join("state.db");
+        if !db_path.is_file() {
+            return Ok(Vec::new());
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&db_path, flags)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let cap = if limit == 0 {
+            i64::MAX
+        } else {
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        };
+        let row_mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Event> {
+            let payload_str: String = row.get(6)?;
+            let payload: serde_json::Value =
+                serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null);
+            Ok(Event {
+                seq: row.get(0)?,
+                id: row.get(1)?,
+                ts: row.get(2)?,
+                actor: row.get(3)?,
+                event_type: row.get(4)?,
+                entity_id: row.get(5)?,
+                payload,
+            })
+        };
+        let type_filter = event_type.map(str::trim).filter(|s| !s.is_empty());
+        let rows = match type_filter {
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT seq, id, ts, actor, type, entity_id, payload FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+                )?;
+                let collected = stmt
+                    .query_map(params![since_seq, cap], row_mapper)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                collected
+            }
+            Some(pat) if pat.ends_with('*') => {
+                let prefix = pat.trim_end_matches('*');
+                let escaped = prefix
+                    .replace('!', "!!")
+                    .replace('%', "!%")
+                    .replace('_', "!_");
+                let like = format!("{escaped}%");
+                let mut stmt = conn.prepare(
+                    "SELECT seq, id, ts, actor, type, entity_id, payload FROM events WHERE seq > ?1 AND type LIKE ?2 ESCAPE '!' ORDER BY seq ASC LIMIT ?3",
+                )?;
+                let collected = stmt
+                    .query_map(params![since_seq, like, cap], row_mapper)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                collected
+            }
+            Some(exact) => {
+                let mut stmt = conn.prepare(
+                    "SELECT seq, id, ts, actor, type, entity_id, payload FROM events WHERE seq > ?1 AND type = ?2 ORDER BY seq ASC LIMIT ?3",
+                )?;
+                let collected = stmt
+                    .query_map(params![since_seq, exact, cap], row_mapper)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                collected
+            }
+        };
         Ok(rows)
     }
 
