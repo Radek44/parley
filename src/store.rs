@@ -693,6 +693,16 @@ impl Store {
               ingested_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+              pid           INTEGER PRIMARY KEY,
+              transport     TEXT NOT NULL,
+              build_id      TEXT NOT NULL,
+              started_at    TEXT NOT NULL,
+              last_seen_at  TEXT NOT NULL,
+              last_agent_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_mcp_servers_seen ON mcp_servers(last_seen_at DESC);
+
             CREATE TABLE IF NOT EXISTS telemetry (
               id                 INTEGER PRIMARY KEY AUTOINCREMENT,
               ts                 TEXT NOT NULL,
@@ -5355,6 +5365,86 @@ impl Store {
             params![path, sha256, message_seq, now_str],
         )?;
         Ok(())
+    }
+
+    pub fn touch_mcp_server(
+        &self,
+        pid: u32,
+        transport: &str,
+        last_agent_id: Option<&str>,
+    ) -> Result<(), AppError> {
+        let now_str = fmt_ts(now_utc());
+        let build_id = crate::build_version();
+        let pid_i = i64::from(pid);
+        self.conn.execute(
+            r#"
+            INSERT INTO mcp_servers (pid, transport, build_id, started_at, last_seen_at, last_agent_id)
+            VALUES (?1, ?2, ?3, ?4, ?4, ?5)
+            ON CONFLICT(pid) DO UPDATE SET
+              transport = excluded.transport,
+              build_id = excluded.build_id,
+              last_seen_at = excluded.last_seen_at,
+              last_agent_id = COALESCE(excluded.last_agent_id, mcp_servers.last_agent_id)
+            "#,
+            params![pid_i, transport, build_id, now_str, last_agent_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_mcp_server(&self, pid: u32) -> Result<(), AppError> {
+        self.conn.execute(
+            "DELETE FROM mcp_servers WHERE pid = ?1",
+            params![i64::from(pid)],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mcp_servers(
+        &self,
+        since_iso: Option<&str>,
+    ) -> Result<Vec<crate::model::McpServerRecord>, AppError> {
+        let current_build = crate::build_version();
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<crate::model::McpServerRecord> {
+            let pid_i: i64 = row.get(0)?;
+            let build_id: String = row.get(2)?;
+            let up_to_date = build_id == current_build;
+            Ok(crate::model::McpServerRecord {
+                pid: u32::try_from(pid_i).unwrap_or(0),
+                transport: row.get(1)?,
+                build_id,
+                started_at: row.get(3)?,
+                last_seen_at: row.get(4)?,
+                last_agent_id: row.get(5)?,
+                up_to_date,
+            })
+        };
+        if let Some(since) = since_iso {
+            let mut stmt = self.conn.prepare(
+                "SELECT pid, transport, build_id, started_at, last_seen_at, last_agent_id \
+                 FROM mcp_servers WHERE last_seen_at >= ?1 ORDER BY last_seen_at DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![since], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT pid, transport, build_id, started_at, last_seen_at, last_agent_id \
+                 FROM mcp_servers ORDER BY last_seen_at DESC",
+            )?;
+            let rows = stmt
+                .query_map([], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn clear_session_build_id_for_test(&self, agent_id: &str) {
+        let _ = self.conn.execute(
+            "UPDATE sessions SET build_id = NULL, status = 'expired' WHERE agent_id = ?1",
+            params![agent_id],
+        );
     }
 
     pub fn get_cached_git_status(&self, worktree: &str, ttl_seconds: i64) -> Option<Vec<String>> {
