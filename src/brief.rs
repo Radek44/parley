@@ -277,12 +277,20 @@ pub fn build_brief_with_meta(
             .collect()
     };
 
-    // Tier 2d & Tier 4b: Partition open cross-lane incoming requests from general tasks.
-    let active_tasks_raw = store.list_tasks(false)?;
+    // Tier 2d, Tier 2e & Tier 4b: Partition incoming requests, caller's own tasks, other open tasks,
+    // and collapse completed/cancelled tasks to a count.
+    let all_tasks_raw = store.list_tasks(true)?;
     let mut all_incoming_requests: Vec<BriefTask> = Vec::new();
-    let mut remaining_tasks: Vec<BriefTask> = Vec::new();
-    for t in active_tasks_raw {
+    let mut my_tasks: Vec<BriefTask> = Vec::new();
+    let mut other_tasks: Vec<BriefTask> = Vec::new();
+    let mut done_tasks_count: usize = 0;
+    for t in all_tasks_raw {
+        if t.status == "done" || t.status == "cancelled" {
+            done_tasks_count += 1;
+            continue;
+        }
         let is_incoming = is_incoming_request_for(&t, &req.agent_id, &caller_globs);
+        let is_mine = t.owner.as_deref() == Some(req.agent_id.as_str());
         let bt = BriefTask {
             id: t.id,
             kind: t.kind,
@@ -295,10 +303,18 @@ pub fn build_brief_with_meta(
         if is_incoming {
             all_incoming_requests.push(bt);
         } else if mode == "full" || cursor == 0 {
-            remaining_tasks.push(bt);
+            if is_mine {
+                my_tasks.push(bt);
+            } else {
+                other_tasks.push(bt);
+            }
         }
     }
-    let all_tasks = remaining_tasks;
+    let exposed_done_tasks_count = if mode == "full" || cursor == 0 {
+        done_tasks_count
+    } else {
+        0
+    };
 
     // Tier 5: Unpinned facts + scoped reference doc pointers.
     let all_facts: Vec<BriefFact> = if mode == "delta" && cursor > 0 {
@@ -373,6 +389,7 @@ pub fn build_brief_with_meta(
         unread_remaining: 0,
         estimated_tokens: 0,
         truncated: false,
+        no_change: false,
         omitted: BTreeMap::new(),
         conflicts,
         pinned_facts,
@@ -384,6 +401,7 @@ pub fn build_brief_with_meta(
         superseded_handoffs_for_me,
         incoming_requests: Vec::new(),
         tasks: Vec::new(),
+        done_tasks_count: exposed_done_tasks_count,
         facts: Vec::new(),
         relevant_docs: Vec::new(),
         reality_warnings: Vec::new(),
@@ -407,12 +425,13 @@ pub fn build_brief_with_meta(
             .iter()
             .map(estimate_json_tokens)
             .sum::<usize>()
+        + my_tasks.iter().map(estimate_json_tokens).sum::<usize>()
         + all_peers.iter().map(estimate_json_tokens).sum::<usize>()
         + tier4_broadcast
             .iter()
             .map(estimate_json_tokens)
             .sum::<usize>()
-        + all_tasks.iter().map(estimate_json_tokens).sum::<usize>()
+        + other_tasks.iter().map(estimate_json_tokens).sum::<usize>()
         + all_facts.iter().map(estimate_json_tokens).sum::<usize>()
         + docs_unbounded_tokens
         + all_reality.iter().map(estimate_json_tokens).sum::<usize>();
@@ -480,6 +499,17 @@ pub fn build_brief_with_meta(
         }
     }
 
+    // Tier 2e: Caller's own open tasks (prioritized before peers and general tasks).
+    for t in my_tasks {
+        let cost = estimate_json_tokens(&t);
+        if used_tokens + cost <= max_tokens {
+            resp.tasks.push(t);
+            used_tokens += cost;
+        } else {
+            *resp.omitted.entry("tasks".to_string()).or_insert(0) += 1;
+        }
+    }
+
     // Tier 3: Peers.
     for p in all_peers {
         let cost = estimate_json_tokens(&p);
@@ -504,8 +534,8 @@ pub fn build_brief_with_meta(
         }
     }
 
-    // Tier 4b: Tasks & cross-lane requests.
-    for t in all_tasks {
+    // Tier 4b: Remaining open tasks.
+    for t in other_tasks {
         let cost = estimate_json_tokens(&t);
         if used_tokens + cost <= max_tokens {
             resp.tasks.push(t);
@@ -578,6 +608,16 @@ pub fn build_brief_with_meta(
         && resp.pending_handoffs.is_empty()
         && resp.incoming_requests.is_empty()
         && resp.reality_warnings.is_empty();
+    let is_no_change = empty_brief
+        && cursor > 0
+        && resp.other_pending_handoffs == 0
+        && resp.superseded_handoffs_for_me == 0
+        && resp.unread_remaining == 0;
+    if is_no_change {
+        resp.no_change = true;
+        resp.pinned_facts.clear();
+        resp.estimated_tokens = estimate_json_tokens(&resp);
+    }
 
     let meta = BriefTelemetryMeta {
         unbounded_tokens: unbounded_tokens.max(resp.estimated_tokens),
@@ -894,6 +934,9 @@ fn compute_reality_warnings(
 
 /// Renders `BriefResponse` as compact, high-signal Markdown.
 pub fn format_brief_markdown(b: &BriefResponse) -> String {
+    if b.no_change {
+        return format!("no change since seq {}\n", b.cursor);
+    }
     let mut out = String::new();
     let rem_note = if b.unread_remaining > 0 {
         format!(" | {} unread remaining", b.unread_remaining)
@@ -1046,7 +1089,7 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         }
     }
 
-    if !b.tasks.is_empty() {
+    if !b.tasks.is_empty() || b.done_tasks_count > 0 {
         out.push_str("\n### Open Tasks & Requests\n");
         for t in &b.tasks {
             let owner = t.owner.as_deref().unwrap_or("unassigned");
@@ -1059,6 +1102,12 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
             out.push_str(&format!(
                 "- `{}` {tag}[{}] **{}** (owner: {}){}\n",
                 t.id, t.status, t.title, owner, repro
+            ));
+        }
+        if b.done_tasks_count > 0 {
+            out.push_str(&format!(
+                "- ({} completed task(s) collapsed; inspect with `parley task list --all`)\n",
+                b.done_tasks_count
             ));
         }
     }

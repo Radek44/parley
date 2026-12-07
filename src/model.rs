@@ -376,6 +376,8 @@ pub struct BriefResponse {
     pub unread_remaining: usize,
     pub estimated_tokens: usize,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_change: bool,
     pub omitted: BTreeMap<String, usize>,
     pub conflicts: Vec<Conflict>,
     #[serde(default)]
@@ -392,6 +394,8 @@ pub struct BriefResponse {
     #[serde(default)]
     pub incoming_requests: Vec<BriefTask>,
     pub tasks: Vec<BriefTask>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub done_tasks_count: usize,
     pub facts: Vec<BriefFact>,
     #[serde(default)]
     pub relevant_docs: Vec<DocRef>,
