@@ -3719,3 +3719,90 @@ fn test_msg_comma_recipients_split_and_warn_unknown() {
         "expected bob to receive direct message: {bob_brief}"
     );
 }
+
+#[test]
+fn test_reply_to_inherits_thread_and_validates_parent() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    let (code, q_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "msg",
+            "--to",
+            "@bob",
+            "--kind",
+            "question",
+            "--thread",
+            "study",
+            "Which runner config?",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let q_val: Value = serde_json::from_str(&q_out).unwrap();
+    let q_seq = q_val["seq"].as_i64().unwrap().to_string();
+
+    // Replying with --reply-to and no --thread inherits parent's `study` thread.
+    let (code, r_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "bob",
+            "msg",
+            "--to",
+            "@alice",
+            "--reply-to",
+            &q_seq,
+            "Use guarded runner.",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let r_val: Value = serde_json::from_str(&r_out).unwrap();
+    assert_eq!(r_val["thread_id"], "study");
+    assert_eq!(r_val["reply_to"], q_seq);
+
+    // Explicit --thread overrides inheritance.
+    let (code, r2_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "bob",
+            "msg",
+            "--to",
+            "@alice",
+            "--reply-to",
+            &q_seq,
+            "--thread",
+            "alignment",
+            "Forking thread intentionally.",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&r2_out).unwrap()["thread_id"],
+        "alignment"
+    );
+
+    // Nonexistent reply_to is rejected cleanly.
+    let (code, _, stderr) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "bob",
+            "msg",
+            "--reply-to",
+            "999999",
+            "Orphan reply",
+        ],
+    );
+    assert_ne!(code, 0);
+    assert!(stderr.contains("reply_to"), "stderr={stderr}");
+}

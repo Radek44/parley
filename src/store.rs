@@ -1675,6 +1675,48 @@ impl Store {
             }
         }
 
+        let reply_to = req
+            .reply_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut thread_id = req
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref target) = reply_to {
+            let parsed_seq: Option<i64> = target.trim_start_matches('#').parse().ok();
+            let parent_thread: Option<Option<String>> = match parsed_seq {
+                Some(seq_num) => self
+                    .conn
+                    .query_row(
+                        "SELECT thread_id FROM messages WHERE id = ?1 OR seq = ?2 LIMIT 1",
+                        params![target, seq_num],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+                None => self
+                    .conn
+                    .query_row(
+                        "SELECT thread_id FROM messages WHERE id = ?1 LIMIT 1",
+                        params![target],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+            };
+            let parent_thread = parent_thread.ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "reply_to `{target}` does not match any existing message id or seq"
+                ))
+            })?;
+            if thread_id.is_none() {
+                thread_id = parent_thread;
+            }
+        }
+
         let id = new_ulid();
         let created_at = fmt_ts(now_utc());
         let to_json =
@@ -1686,7 +1728,7 @@ impl Store {
             &req.from,
             "message.sent",
             Some(&id),
-            &serde_json::json!({ "to": to, "kind": kind, "thread_id": req.thread_id }),
+            &serde_json::json!({ "to": to, "kind": kind, "thread_id": thread_id }),
         )?;
 
         self.conn.execute(
@@ -1699,8 +1741,8 @@ impl Store {
                 kind,
                 body,
                 refs_json,
-                req.thread_id,
-                req.reply_to,
+                thread_id,
+                reply_to,
                 created_at
             ],
         )?;
@@ -1713,8 +1755,8 @@ impl Store {
             kind,
             body,
             refs: req.refs,
-            thread_id: req.thread_id,
-            reply_to: req.reply_to,
+            thread_id,
+            reply_to,
             created_at,
             warnings,
         })
