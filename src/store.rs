@@ -686,6 +686,13 @@ impl Store {
               ingested_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS ingested_files (
+              path        TEXT PRIMARY KEY,
+              sha256      TEXT NOT NULL,
+              message_seq INTEGER NOT NULL,
+              ingested_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS telemetry (
               id                 INTEGER PRIMARY KEY AUTOINCREMENT,
               ts                 TEXT NOT NULL,
@@ -5314,6 +5321,38 @@ impl Store {
               ingested_at = excluded.ingested_at
             "#,
             params![rel_path, sha256, now_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_ingested_file_hash(&self, path: &str) -> Result<Option<String>, AppError> {
+        self.conn
+            .query_row(
+                "SELECT sha256 FROM ingested_files WHERE path = ?1",
+                params![path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(AppError::from)
+    }
+
+    pub fn record_ingested_file(
+        &self,
+        path: &str,
+        sha256: &str,
+        message_seq: i64,
+    ) -> Result<(), AppError> {
+        let now_str = fmt_ts(now_utc());
+        self.conn.execute(
+            r#"
+            INSERT INTO ingested_files (path, sha256, message_seq, ingested_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(path) DO UPDATE SET
+              sha256 = excluded.sha256,
+              message_seq = excluded.message_seq,
+              ingested_at = excluded.ingested_at
+            "#,
+            params![path, sha256, message_seq, now_str],
         )?;
         Ok(())
     }

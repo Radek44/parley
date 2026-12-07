@@ -6,6 +6,7 @@ pub mod error;
 pub mod git;
 pub mod hook;
 pub mod identity;
+pub mod ingest;
 pub mod init;
 pub mod mcp;
 pub mod model;

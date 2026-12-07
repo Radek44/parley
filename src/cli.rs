@@ -1,7 +1,7 @@
 use crate::brief::format_brief_markdown;
 use crate::error::AppError;
 use crate::init::{run_init, InitOptions};
-use crate::mcp::run_mcp_server;
+use crate::mcp::{run_mcp_http_server, run_mcp_server};
 use crate::model::{FactEvidence, VerifiedCommand};
 use crate::setup::{run_global_doctor, run_setup, GlobalDoctorReport, SetupOptions};
 use crate::{DoctorReport, Engine, StatusReport, UpgradeReport};
@@ -129,6 +129,39 @@ pub enum Commands {
 
     /// Structured acknowledgement of message seq numbers (closes tracked open questions/requests)
     Ack(AckArgs),
+
+    /// Ingest file-based updates from a directory (for file-only/sandboxed agents) into attributed Parley messages
+    Ingest(IngestArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct IngestArgs {
+    /// Directory containing `.md`, `.txt`, `.json`, or `.log` notes to ingest
+    pub dir: PathBuf,
+    /// Recipients (`@agent`, `#topic`, `#all`); defaults to frontmatter `to` or `#all`
+    #[arg(long)]
+    pub to: Vec<String>,
+    /// Message kind (`info`, `question`, `warning`, `request`, `blocker`, `intent`)
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Explicit sender attribution override (otherwise frontmatter `from`/`author`, filename prefix `<agent>-*`, or caller ID)
+    #[arg(long)]
+    pub sender: Option<String>,
+    /// Optional thread ID to post messages into
+    #[arg(long)]
+    pub thread: Option<String>,
+    /// Truncate ingested file bodies past this byte cap
+    #[arg(long, default_value_t = 8192)]
+    pub max_bytes: usize,
+    /// Poll continuously for new/updated files until interrupted
+    #[arg(long)]
+    pub watch: bool,
+    /// Polling interval in milliseconds when `--watch` is enabled
+    #[arg(long, default_value_t = 1000)]
+    pub interval_ms: u64,
+    /// Allow messages that match secret-like patterns
+    #[arg(long)]
+    pub allow_secret_like: bool,
 }
 
 #[derive(Debug, Args)]
@@ -163,6 +196,12 @@ pub struct McpArgs {
     /// Disable automatic in-place re-exec when the on-disk `parley` binary changes
     #[arg(long)]
     pub no_auto_upgrade: bool,
+    /// Serve JSON-RPC 2.0 MCP over HTTP instead of stdio (e.g. `127.0.0.1:8787` or `127.0.0.1:0`)
+    #[arg(long)]
+    pub http: Option<String>,
+    /// Optional Bearer auth token for `--http` (required for non-loopback binds)
+    #[arg(long, env = "PARLEY_MCP_TOKEN")]
+    pub auth_token: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -913,13 +952,24 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             return Ok(String::new());
         }
         Commands::Mcp(args) => {
-            run_mcp_server(
-                cwd,
-                cli.store.as_deref(),
-                cli.agent.as_deref(),
-                cli.harness.as_deref(),
-                !args.no_auto_upgrade,
-            )?;
+            if let Some(bind_addr) = args.http.as_deref() {
+                run_mcp_http_server(
+                    bind_addr,
+                    cwd,
+                    cli.store.as_deref(),
+                    cli.agent.as_deref(),
+                    cli.harness.as_deref(),
+                    args.auth_token.as_deref(),
+                )?;
+            } else {
+                run_mcp_server(
+                    cwd,
+                    cli.store.as_deref(),
+                    cli.agent.as_deref(),
+                    cli.harness.as_deref(),
+                    !args.no_auto_upgrade,
+                )?;
+            }
             return Ok(String::new());
         }
         Commands::Log(args) => {
@@ -2137,6 +2187,44 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         Commands::Upgrade(args) => {
             let report = engine.upgrade_report(args.notify)?;
             format_output(cli.format, &report, || format_upgrade_md(&report))
+        }
+        Commands::Ingest(args) => {
+            let opts = crate::ingest::IngestOptions {
+                dir: args.dir,
+                to: (!args.to.is_empty()).then_some(args.to),
+                kind: args.kind,
+                sender: args.sender,
+                thread_id: args.thread,
+                max_bytes: args.max_bytes,
+                watch: args.watch,
+                interval_ms: args.interval_ms,
+                allow_secret_like: args.allow_secret_like,
+            };
+            if opts.watch {
+                crate::ingest::run_ingest_watch(&engine, agent, harness, &opts)?;
+                Ok(String::new())
+            } else {
+                let report = crate::ingest::ingest_once(&engine, agent, harness, &opts)?;
+                let rendered = format_output(cli.format, &report, || {
+                    let mut out = format!(
+                        "Ingested {} new/updated file(s) from `{}` (scanned {}, skipped {} unchanged)\n",
+                        report.ingested, report.dir, report.scanned, report.skipped_unchanged
+                    );
+                    for entry in &report.entries {
+                        out.push_str(&format!(
+                            "- `{}` as `{}` -> {} [#{} {}]\n",
+                            entry.filename,
+                            entry.sender,
+                            entry.to.join(", "),
+                            entry.seq,
+                            entry.kind
+                        ));
+                    }
+                    out
+                })?;
+                record_cli_simple(&engine, agent, harness, "cli.ingest", &rendered, "ok", &[]);
+                Ok(rendered)
+            }
         }
         Commands::Setup(_)
         | Commands::Init(_)
