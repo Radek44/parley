@@ -541,3 +541,17 @@ pub struct BatchWriteReport {
     pub succeeded: usize,
     pub failed: usize,
 }
+
+/// Active or recently seen long-lived MCP server process (`mcp_servers` table).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerRecord {
+    pub pid: u32,
+    pub transport: String,
+    pub build_id: String,
+    pub started_at: String,
+    pub last_seen_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent_id: Option<String>,
+    #[serde(default)]
+    pub up_to_date: bool,
+}

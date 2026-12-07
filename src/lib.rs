@@ -24,8 +24,8 @@ use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
 use crate::identity::{detect_harness_from_env, normalize_harness, resolve_agent_id};
 use crate::model::{
-    BriefResponse, Claim, ClaimReleaseRequest, Event, Fact, Handoff, Message, Proposal,
-    ProposalVoteOutcome, ResourceQueueEntry, Session, Task, TaskSyncItem, TaskSyncReport,
+    BriefResponse, Claim, ClaimReleaseRequest, Event, Fact, Handoff, McpServerRecord, Message,
+    Proposal, ProposalVoteOutcome, ResourceQueueEntry, Session, Task, TaskSyncItem, TaskSyncReport,
 };
 use crate::store::{
     derive_project_id, resolve_store_dir, ClaimAcquireRequest, ClaimAcquireResult,
@@ -139,6 +139,8 @@ pub struct StatusReport {
     pub proposals: Vec<Proposal>,
     pub handoffs: Vec<Handoff>,
     pub recent_messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServerRecord>,
     pub telemetry: crate::telemetry::TelemetrySummary,
 }
 
@@ -199,9 +201,13 @@ pub struct DoctorReport {
 pub struct UpgradeSessionStatus {
     pub agent_id: String,
     pub harness: String,
+    pub state: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_id: Option<String>,
+    pub build_display: String,
     pub up_to_date: bool,
 }
 
@@ -213,9 +219,15 @@ pub struct UpgradeReport {
     pub schema_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
     pub up_to_date_sessions: Vec<UpgradeSessionStatus>,
     pub outdated_sessions: Vec<UpgradeSessionStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServerRecord>,
     pub notified: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notified_agents: Vec<String>,
 }
 
 impl Engine {
@@ -1415,6 +1427,9 @@ impl Engine {
         let current_build = build_version();
         let (_, mixed_builds_warning) = session_builds_and_mixed_warning(&current_build, &sessions);
         let schema_version = self.store.get_meta("schema_version")?;
+        let since_24h = crate::telemetry::parse_since_window(Some("24h"))
+            .ok()
+            .flatten();
         Ok(StatusReport {
             project_id: self.project_id.clone(),
             build_version: current_build,
@@ -1433,6 +1448,7 @@ impl Engine {
             proposals: self.store.list_proposals(false)?,
             handoffs: self.store.list_handoffs(false)?,
             recent_messages: self.store.list_messages_since(since)?,
+            mcp_servers: self.store.list_mcp_servers(since_24h.as_deref())?,
             telemetry: self.telemetry_summary(None),
         })
     }
@@ -1528,20 +1544,49 @@ impl Engine {
         }
     }
 
-    pub fn upgrade_report(&self, notify: bool) -> Result<UpgradeReport, AppError> {
+    pub fn upgrade_report(
+        &self,
+        notify: bool,
+        since: Option<&str>,
+    ) -> Result<UpgradeReport, AppError> {
         let current_build = build_version();
         let schema_version = self.store.get_meta("schema_version")?;
         let latest_build = self.store.get_meta("latest_build")?;
-        let sessions = self.store.list_sessions(false)?;
+        let since_window = since
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("24h");
+        let since_iso = crate::telemetry::parse_since_window(Some(since_window))?;
+
+        let sessions = self.store.list_sessions(true)?;
         let mut up_to_date_sessions = Vec::new();
         let mut outdated_sessions = Vec::new();
         for s in sessions {
+            let is_live = matches!(s.status.as_str(), "active" | "stale" | "blocked" | "away");
+            let within_window = since_iso
+                .as_deref()
+                .is_none_or(|cut| s.last_seen_at.as_str() >= cut);
+            if !is_live && !within_window {
+                continue;
+            }
+            let state = if is_live {
+                "live".to_string()
+            } else {
+                s.status.clone()
+            };
             let up_to_date = s.build_id.as_deref() == Some(current_build.as_str());
+            let build_display = s
+                .build_id
+                .clone()
+                .unwrap_or_else(|| "pre-0.5.2 (untracked)".to_string());
             let entry = UpgradeSessionStatus {
                 agent_id: s.agent_id,
                 harness: s.harness,
+                state,
                 status: s.status,
+                last_seen_at: Some(s.last_seen_at),
                 build_id: s.build_id,
+                build_display,
                 up_to_date,
             };
             if up_to_date {
@@ -1550,20 +1595,39 @@ impl Engine {
                 outdated_sessions.push(entry);
             }
         }
+
+        let mcp_servers = self.store.list_mcp_servers(since_iso.as_deref())?;
         let mut notified = false;
+        let mut notified_agents = Vec::new();
         if notify {
+            for s in &outdated_sessions {
+                self.store.send_message(store::MessageSendRequest {
+                    from: "system".to_string(),
+                    to: vec![format!("@{}", s.agent_id)],
+                    kind: "warning".to_string(),
+                    body: format!(
+                        "Parley was upgraded to `{current_build}`. Session `{}` (state `{}`, last seen {}) is running build `{}`. Restart/reconnect your MCP server or client so new builds take effect.",
+                        s.agent_id,
+                        s.state,
+                        s.last_seen_at.as_deref().unwrap_or("-"),
+                        s.build_display,
+                    ),
+                    refs: Vec::new(),
+                    thread_id: None,
+                    reply_to: None,
+                    allow_secret_like: true,
+                })?;
+                notified_agents.push(s.agent_id.clone());
+            }
+
             let summary = if outdated_sessions.is_empty() {
-                format!("Parley upgraded to `{current_build}`; all live sessions are current.")
+                format!(
+                    "Parley upgraded to `{current_build}`; all live/recent sessions (since {since_window}) are current."
+                )
             } else {
                 let names: Vec<String> = outdated_sessions
                     .iter()
-                    .map(|s| {
-                        format!(
-                            "{} ({})",
-                            s.agent_id,
-                            s.build_id.as_deref().unwrap_or("unknown")
-                        )
-                    })
+                    .map(|s| format!("{} [{}: {}]", s.agent_id, s.state, s.build_display))
                     .collect();
                 format!(
                     "Parley upgraded to `{current_build}`. Outdated sessions needing restart/reconnect: {}.",
@@ -1587,9 +1651,12 @@ impl Engine {
             current_build,
             schema_version,
             latest_build,
+            since: Some(since_window.to_string()),
             up_to_date_sessions,
             outdated_sessions,
+            mcp_servers,
             notified,
+            notified_agents,
         })
     }
 }
@@ -1740,4 +1807,37 @@ fn parse_batch_fact_item(
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_upgrade_report_marks_missing_build_untracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), None).unwrap();
+        engine
+            .join(
+                Some("legacy-agent"),
+                Some("codex"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        engine.store.clear_session_build_id_for_test("legacy-agent");
+
+        let report = engine.upgrade_report(true, Some("24h")).unwrap();
+        assert_eq!(report.outdated_sessions.len(), 1);
+        let entry = &report.outdated_sessions[0];
+        assert_eq!(entry.agent_id, "legacy-agent");
+        assert_eq!(entry.state, "expired");
+        assert_eq!(entry.build_id, None);
+        assert_eq!(entry.build_display, "pre-0.5.2 (untracked)");
+        assert!(report.notified_agents.contains(&"legacy-agent".to_string()));
+    }
 }

@@ -20,6 +20,10 @@ struct JsonRpcRequest {
     params: Value,
 }
 
+fn default_stdio_transport() -> String {
+    "stdio".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct McpSessionState {
     session_cwd: PathBuf,
@@ -27,9 +31,30 @@ struct McpSessionState {
     bound_workspace: Option<PathBuf>,
     bound_agent: Option<String>,
     bound_harness: Option<String>,
+    #[serde(default = "default_stdio_transport")]
+    transport: String,
+    #[serde(default)]
+    last_store_dir: Option<PathBuf>,
 }
 
 impl McpSessionState {
+    fn new(
+        default_cwd: &Path,
+        default_agent: Option<&str>,
+        default_harness: Option<&str>,
+        transport: &str,
+    ) -> Self {
+        Self {
+            session_cwd: default_cwd.to_path_buf(),
+            init_root_bound: false,
+            bound_workspace: None,
+            bound_agent: default_agent.map(str::to_string),
+            bound_harness: default_harness.map(str::to_string),
+            transport: transport.to_string(),
+            last_store_dir: None,
+        }
+    }
+
     fn default_cwd(&self) -> &Path {
         if self.init_root_bound {
             &self.session_cwd
@@ -93,13 +118,7 @@ pub fn run_mcp_server(
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
     // `--agent`/`--harness` win; otherwise `initialize` and the first resolved tool call bind them for the connection.
-    let mut state = McpSessionState {
-        session_cwd: default_cwd.to_path_buf(),
-        init_root_bound: false,
-        bound_workspace: None,
-        bound_agent: default_agent.map(str::to_string),
-        bound_harness: default_harness.map(str::to_string),
-    };
+    let mut state = McpSessionState::new(default_cwd, default_agent, default_harness, "stdio");
 
     if let Ok(raw_state) = std::env::var("PARLEY_MCP_RESUME_STATE") {
         std::env::remove_var("PARLEY_MCP_RESUME_STATE");
@@ -172,6 +191,12 @@ pub fn run_mcp_server(
 
     #[cfg(not(unix))]
     let _ = (&exe_path, auto_upgrade);
+
+    if let Some(ref store_dir) = state.last_store_dir {
+        if let Ok(store) = crate::store::Store::open(store_dir, crate::config::Config::default()) {
+            let _ = store.remove_mcp_server(std::process::id());
+        }
+    }
 
     Ok(())
 }
@@ -401,12 +426,8 @@ fn handle_http_connection(
         let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .entry(sid.clone())
-            .or_insert_with(|| McpSessionState {
-                session_cwd: default_cwd.to_path_buf(),
-                init_root_bound: false,
-                bound_workspace: None,
-                bound_agent: default_agent.map(str::to_string),
-                bound_harness: default_harness.map(str::to_string),
+            .or_insert_with(|| {
+                McpSessionState::new(default_cwd, default_agent, default_harness, "http")
             })
             .clone()
     };
@@ -605,6 +626,9 @@ fn auto_join_instructions(
     let me = engine
         .join(agent, harness, None, None, None, None, None, false)
         .ok()?;
+    let _ = engine
+        .store
+        .touch_mcp_server(std::process::id(), "stdio", Some(&me.agent_id));
     let peers: Vec<String> = engine
         .store
         .list_sessions(false)
@@ -757,6 +781,12 @@ fn handle_request(
                                     default_harness.map(str::to_string),
                                 )
                             });
+                        state.last_store_dir = Some(engine.store_dir.clone());
+                        let _ = engine.store.touch_mcp_server(
+                            std::process::id(),
+                            &state.transport,
+                            aid.as_deref(),
+                        );
                         let resp_tokens = serde_json::to_string(&payload)
                             .map(|s| crate::util::estimate_tokens(&s))
                             .unwrap_or(0);
@@ -1474,6 +1504,14 @@ fn call_tool(
                 state.bound_workspace = Some(PathBuf::from(eng.worktree_str()));
             }
         }
+        if let Some(ref eng) = opened_engine {
+            state.last_store_dir = Some(eng.store_dir.clone());
+            let _ = eng.store.touch_mcp_server(
+                std::process::id(),
+                &state.transport,
+                caller_identity.as_ref().map(|(a, _)| a.as_str()),
+            );
+        }
         if let Some((ref aid, ref hid)) = caller_identity {
             if state.bound_agent.is_none() {
                 state.bound_agent = Some(aid.clone());
@@ -2030,13 +2068,7 @@ mod tests {
         assert!(!constant_time_eq("secret-1", "secret-2"));
         assert!(!constant_time_eq("secret-1", "secret"));
 
-        let mut state = McpSessionState {
-            session_cwd: cwd.to_path_buf(),
-            init_root_bound: false,
-            bound_workspace: None,
-            bound_agent: Some("http-unit".to_string()),
-            bound_harness: Some("other".to_string()),
-        };
+        let mut state = McpSessionState::new(cwd, Some("http-unit"), Some("other"), "http");
         let init_res = handle_request(
             &mut state,
             None,

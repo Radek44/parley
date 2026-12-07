@@ -7962,3 +7962,195 @@ fn test_parley_ingest_dedup_attribution_and_http_mcp_endpoint() {
         "expected ingested gemini message in HTTP MCP brief: {structured}"
     );
 }
+
+#[test]
+fn test_upgrade_notify_reaches_left_and_expired_sessions_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&dir);
+    let repo = repo.as_path();
+
+    let (c, _, err) = run_parley_env(
+        repo,
+        &["init", "--agent", "coord-init", "--harness", "codex"],
+        &[
+            ("PARLEY_BUILD_ID", "0.5.1 (old11111)"),
+            ("PARLEY_BUILD_RANK", "0001"),
+        ],
+    );
+    assert_eq!(c, 0, "init failed: {err}");
+
+    // Short session TTL + zero stale grace so agent-b expires deterministically.
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    std::fs::write(
+        repo.join(".parley").join("config.toml"),
+        "[leases]\nsession_ttl_seconds = 1\nstale_grace_seconds = 0\nclaim_ttl_seconds = 1\n",
+    )
+    .unwrap();
+
+    // 1. Agent A joins on old build 0.5.1 and leaves (typical end-of-turn MCP coordinator).
+    let (c, _, err) = run_parley_env(
+        repo,
+        &["--agent", "agent-a", "--harness", "codex", "join"],
+        &[
+            ("PARLEY_BUILD_ID", "0.5.1 (old11111)"),
+            ("PARLEY_BUILD_RANK", "0001"),
+        ],
+    );
+    assert_eq!(c, 0, "agent-a join failed: {err}");
+    let (c, _, err) = run_parley_env(
+        repo,
+        &["--agent", "agent-a", "leave"],
+        &[
+            ("PARLEY_BUILD_ID", "0.5.1 (old11111)"),
+            ("PARLEY_BUILD_RANK", "0001"),
+        ],
+    );
+    assert_eq!(c, 0, "agent-a leave failed: {err}");
+
+    // 2. Agent B joins with 1s TTL on old build 0.5.1, then let lease expire.
+    let (c, _, err) = run_parley_env(
+        repo,
+        &[
+            "--agent",
+            "agent-b",
+            "--harness",
+            "claude-code",
+            "join",
+            "--ttl",
+            "1",
+        ],
+        &[
+            ("PARLEY_BUILD_ID", "0.5.1 (old11111)"),
+            ("PARLEY_BUILD_RANK", "0001"),
+        ],
+    );
+    assert_eq!(c, 0, "agent-b join failed: {err}");
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    // 3. Spawn a long-lived stdio MCP server on old build 0.5.1 and keep it alive during `upgrade`.
+    let mut mcp_child = Command::new(bin())
+        .current_dir(repo)
+        .args(["--agent", "mcp-old", "mcp", "--no-auto-upgrade"])
+        .env("PARLEY_BUILD_ID", "0.5.1 (old11111)")
+        .env("PARLEY_BUILD_RANK", "0001")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn old mcp server");
+    {
+        let stdin = mcp_child.stdin.as_mut().unwrap();
+        let stdout = mcp_child.stdout.as_mut().unwrap();
+        let mut reader = BufReader::new(stdout);
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05"}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut resp = String::new();
+        reader.read_line(&mut resp).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        resp.clear();
+        reader.read_line(&mut resp).unwrap();
+    }
+
+    // 4. On new build 0.5.2, run `parley upgrade --notify`.
+    let (c, upg_s, err) = run_parley_env(
+        repo,
+        &["--format", "json", "upgrade", "--notify"],
+        &[
+            ("PARLEY_BUILD_ID", "0.5.2 (new22222)"),
+            ("PARLEY_BUILD_RANK", "0002"),
+        ],
+    );
+    assert_eq!(c, 0, "upgrade --notify failed: {err}");
+    let upg: Value = serde_json::from_str(&upg_s).unwrap();
+    let outdated = upg["outdated_sessions"].as_array().unwrap();
+    assert!(
+        outdated
+            .iter()
+            .any(|s| s["agent_id"] == "agent-a" && s["state"] == "left"),
+        "expected left agent-a in outdated_sessions: {upg}"
+    );
+    assert!(
+        outdated
+            .iter()
+            .any(|s| s["agent_id"] == "agent-b" && s["state"] == "expired"),
+        "expected expired agent-b in outdated_sessions: {upg}"
+    );
+    let notified_agents = upg["notified_agents"].as_array().unwrap();
+    assert!(notified_agents.iter().any(|a| a == "agent-a"));
+    assert!(notified_agents.iter().any(|a| a == "agent-b"));
+    assert!(
+        upg["mcp_servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|srv| srv["build_id"] == "0.5.1 (old11111)" && srv["up_to_date"] == false),
+        "expected outdated MCP server PID in upgrade report: {upg}"
+    );
+
+    // Markdown output shows MCP Server Processes and never labels anything as `unknown`.
+    let (c, upg_md, _) = run_parley_env(
+        repo,
+        &["upgrade"],
+        &[
+            ("PARLEY_BUILD_ID", "0.5.2 (new22222)"),
+            ("PARLEY_BUILD_RANK", "0002"),
+        ],
+    );
+    assert_eq!(c, 0);
+    assert!(upg_md.contains("MCP Server Processes"), "md={upg_md}");
+    assert!(upg_md.contains("left"), "md={upg_md}");
+    assert!(upg_md.contains("expired"), "md={upg_md}");
+
+    // 5. Agent A comes back with a tightly budgeted delta brief and sees the direct warning!
+    let (c, brief_a_s, err) = run_parley_env(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-a",
+            "brief",
+            "--mode",
+            "delta",
+            "--max-tokens",
+            "400",
+        ],
+        &[
+            ("PARLEY_BUILD_ID", "0.5.1 (old11111)"),
+            ("PARLEY_BUILD_RANK", "0001"),
+        ],
+    );
+    assert_eq!(c, 0, "agent-a brief failed: {err}");
+    let brief_a: Value = serde_json::from_str(&brief_a_s).unwrap();
+    assert!(
+        brief_a["unread_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| {
+                m["kind"] == "warning"
+                    && m["to"].as_array().unwrap().iter().any(|t| t == "@agent-a")
+                    && m["body"].as_str().unwrap().contains("0.5.2 (new22222)")
+            }),
+        "expected direct @agent-a upgrade warning in bounded delta brief: {brief_a}"
+    );
+
+    // Closing stdio removes the MCP server PID row cleanly.
+    drop(mcp_child.stdin.take());
+    let _ = mcp_child.wait();
+    let (c, st_s, _) = run_parley(repo, &["--format", "json", "status"]);
+    assert_eq!(c, 0);
+    let st: Value = serde_json::from_str(&st_s).unwrap();
+    assert!(
+        st["mcp_servers"].as_array().is_none_or(|a| a.is_empty()),
+        "expected stdio mcp_servers row cleaned up on EOF: {st}"
+    );
+}

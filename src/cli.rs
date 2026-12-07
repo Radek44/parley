@@ -186,9 +186,12 @@ pub struct LogArgs {
 
 #[derive(Debug, Args)]
 pub struct UpgradeArgs {
-    /// Post a `#all` upgrade notice from `system` naming any outdated live sessions
+    /// Post direct `@agent` and `#all` upgrade warnings naming any outdated live/recent sessions
     #[arg(long)]
     pub notify: bool,
+    /// Include `left`/`expired` sessions and MCP servers seen within this window (`24h`, `7d`, `all`, or RFC3339)
+    #[arg(long, default_value = "24h")]
+    pub since: String,
 }
 
 #[derive(Debug, Args)]
@@ -2185,7 +2188,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             format_output(cli.format, &report, || format_doctor_md(&report))
         }
         Commands::Upgrade(args) => {
-            let report = engine.upgrade_report(args.notify)?;
+            let report = engine.upgrade_report(args.notify, Some(&args.since))?;
             format_output(cli.format, &report, || format_upgrade_md(&report))
         }
         Commands::Ingest(args) => {
@@ -2420,6 +2423,28 @@ fn format_status_md(s: &StatusReport) -> String {
             h.id, h.status, h.from, h.summary
         ));
     }
+    if !s.mcp_servers.is_empty() {
+        out.push_str(&format!(
+            "\n### MCP Server Processes ({})\n",
+            s.mcp_servers.len()
+        ));
+        for srv in &s.mcp_servers {
+            let cur_tag = if srv.up_to_date {
+                "current"
+            } else {
+                "outdated"
+            };
+            out.push_str(&format!(
+                "- pid `{}` ({}, {}, build `{}`): last_agent=`{}`, last_seen=`{}`\n",
+                srv.pid,
+                srv.transport,
+                cur_tag,
+                srv.build_id,
+                srv.last_agent_id.as_deref().unwrap_or("-"),
+                srv.last_seen_at
+            ));
+        }
+    }
     out
 }
 
@@ -2476,33 +2501,63 @@ fn format_upgrade_md(u: &UpgradeReport) -> String {
          - Current Build: `{}`\n\
          - Schema Version: `{}`\n\
          - Latest Build Recorded: `{}`\n\
-         - Notified: `{}`\n\
+         - Window: `{}`\n\
+         - Notified: `{}`{}\n\
          - Up-to-date Sessions: `{}`\n\
          - Outdated Sessions: `{}`\n",
         u.current_build,
         u.schema_version.as_deref().unwrap_or("-"),
         u.latest_build.as_deref().unwrap_or("-"),
+        u.since.as_deref().unwrap_or("24h"),
         u.notified,
+        if u.notified_agents.is_empty() {
+            String::new()
+        } else {
+            format!(" (direct: {})", u.notified_agents.join(", "))
+        },
         u.up_to_date_sessions.len(),
         u.outdated_sessions.len(),
     );
     for s in &u.outdated_sessions {
         out.push_str(&format!(
-            "- [OUTDATED] `{}` ({}, status `{}`): build `{}`\n",
+            "- [OUTDATED] `{}` ({}, {}, status `{}`): build `{}`{}\n",
             s.agent_id,
             s.harness,
+            s.state,
             s.status,
-            s.build_id.as_deref().unwrap_or("unknown"),
+            s.build_display,
+            s.last_seen_at
+                .as_deref()
+                .map(|t| format!(", last_seen `{t}`"))
+                .unwrap_or_default(),
         ));
     }
     for s in &u.up_to_date_sessions {
         out.push_str(&format!(
-            "- [CURRENT] `{}` ({}, status `{}`): build `{}`\n",
-            s.agent_id,
-            s.harness,
-            s.status,
-            s.build_id.as_deref().unwrap_or("unknown"),
+            "- [CURRENT] `{}` ({}, {}, status `{}`): build `{}`\n",
+            s.agent_id, s.harness, s.state, s.status, s.build_display,
         ));
+    }
+    if !u.mcp_servers.is_empty() {
+        out.push_str(&format!(
+            "\n### MCP Server Processes ({})\n",
+            u.mcp_servers.len()
+        ));
+        for srv in &u.mcp_servers {
+            let tag = if srv.up_to_date {
+                "CURRENT"
+            } else {
+                "OUTDATED"
+            };
+            out.push_str(&format!(
+                "- [{tag}] pid `{}` ({}, build `{}`): last_agent=`{}`, last_seen=`{}`\n",
+                srv.pid,
+                srv.transport,
+                srv.build_id,
+                srv.last_agent_id.as_deref().unwrap_or("-"),
+                srv.last_seen_at
+            ));
+        }
     }
     out
 }
