@@ -218,6 +218,7 @@ pub struct ClaimAcquireRequest {
     pub force: bool,
     pub strict: bool,
     pub check_only: bool,
+    pub held_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,7 +533,8 @@ impl Store {
               status           TEXT NOT NULL,
               ttl_seconds      INTEGER,
               created_at       TEXT NOT NULL,
-              lease_expires_at TEXT NOT NULL
+              lease_expires_at TEXT NOT NULL,
+              held_by          TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(status, lease_expires_at);
             CREATE INDEX IF NOT EXISTS idx_claims_agent ON claims(agent_id, status);
@@ -664,6 +666,7 @@ impl Store {
 
         // Idempotent column migrations for any older v0.1 DBs.
         self.ensure_column("claims", "ttl_seconds", "INTEGER")?;
+        self.ensure_column("claims", "held_by", "TEXT")?;
         self.ensure_column("tasks", "kind", "TEXT NOT NULL DEFAULT 'task'")?;
         self.ensure_column("tasks", "scope_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("tasks", "repro_cmd", "TEXT")?;
@@ -841,7 +844,7 @@ impl Store {
         self.conn.execute(
             "UPDATE claims SET status = 'expired' \
              WHERE status IN ('active', 'stale') AND lease_expires_at < ?1 \
-             AND agent_id NOT IN (SELECT agent_id FROM sessions WHERE status = 'blocked')",
+             AND agent_id NOT IN (SELECT agent_id FROM sessions WHERE status IN ('blocked', 'away'))",
             params![cutoff],
         )?;
 
@@ -1143,20 +1146,33 @@ impl Store {
     }
 
     pub fn leave_session(&self, agent_id: &str, summary: Option<&str>) -> Result<usize, AppError> {
+        self.leave_session_with_options(agent_id, summary, false)
+    }
+
+    pub fn leave_session_with_options(
+        &self,
+        agent_id: &str,
+        summary: Option<&str>,
+        keep_claims: bool,
+    ) -> Result<usize, AppError> {
         let now_str = fmt_ts(now_utc());
-        let released = self.conn.execute(
-            "UPDATE claims SET status = 'released' WHERE agent_id = ?1 AND status IN ('active', 'stale')",
-            params![agent_id],
-        )?;
+        let released = if keep_claims {
+            0
+        } else {
+            self.conn.execute(
+                "UPDATE claims SET status = 'released' WHERE agent_id = ?1 AND status IN ('active', 'stale') AND held_by IS NULL",
+                params![agent_id],
+            )?
+        };
         self.conn.execute(
-            "UPDATE sessions SET status = 'left', last_seen_at = ?2, summary = COALESCE(?3, summary) WHERE agent_id = ?1",
+            "UPDATE sessions SET status = 'left', blocked_reason = NULL, blocked_since = NULL, last_seen_at = ?2, summary = COALESCE(?3, summary) WHERE agent_id = ?1",
             params![agent_id, now_str, summary],
         )?;
         self.append_event(
             agent_id,
             "session.left",
             Some(agent_id),
-            &serde_json::json!({ "released_claims": released, "summary": summary }),
+            &serde_json::json!({ "released_claims": released, "keep_claims": keep_claims, "summary": summary }),
         )?;
         Ok(released)
     }
@@ -1196,6 +1212,41 @@ impl Store {
         Ok(s)
     }
 
+    fn set_session_hold_status(
+        &self,
+        agent_id: &str,
+        harness: &str,
+        worktree: &str,
+        branch: Option<&str>,
+        target_status: &str,
+        reason: &str,
+    ) -> Result<Session, AppError> {
+        let now = now_utc();
+        let now_str = fmt_ts(now);
+        if self.get_session(agent_id)?.is_none() {
+            self.upsert_session(
+                agent_id, harness, None, worktree, branch, None, None, None, None, false, None,
+            )?;
+        }
+        self.conn.execute(
+            "UPDATE sessions SET status = ?2, blocked_reason = ?3, blocked_since = COALESCE(blocked_since, ?4), last_seen_at = ?4 WHERE agent_id = ?1",
+            params![agent_id, target_status, reason, now_str],
+        )?;
+        self.renew_agent_claims(agent_id, now)?;
+        let event_type = format!("session.{target_status}");
+        self.append_event(
+            agent_id,
+            &event_type,
+            Some(agent_id),
+            &serde_json::json!({ "reason": reason }),
+        )?;
+        self.get_session(agent_id)?.ok_or_else(|| {
+            AppError::Internal(anyhow::anyhow!(
+                "session `{agent_id}` missing after {target_status} update"
+            ))
+        })
+    }
+
     pub fn set_session_blocked(
         &self,
         agent_id: &str,
@@ -1204,35 +1255,28 @@ impl Store {
         branch: Option<&str>,
         reason: &str,
     ) -> Result<Session, AppError> {
-        let now = now_utc();
-        let now_str = fmt_ts(now);
         let reason_trimmed = reason.trim();
         let final_reason = if reason_trimmed.is_empty() {
             "waiting on human input"
         } else {
             reason_trimmed
         };
-        if self.get_session(agent_id)?.is_none() {
-            self.upsert_session(
-                agent_id, harness, None, worktree, branch, None, None, None, None, false, None,
-            )?;
-        }
-        self.conn.execute(
-            "UPDATE sessions SET status = 'blocked', blocked_reason = ?2, blocked_since = COALESCE(blocked_since, ?3), last_seen_at = ?3 WHERE agent_id = ?1",
-            params![agent_id, final_reason, now_str],
-        )?;
-        self.renew_agent_claims(agent_id, now)?;
-        self.append_event(
-            agent_id,
-            "session.blocked",
-            Some(agent_id),
-            &serde_json::json!({ "reason": final_reason }),
-        )?;
-        self.get_session(agent_id)?.ok_or_else(|| {
-            AppError::Internal(anyhow::anyhow!(
-                "session `{agent_id}` missing after block update"
-            ))
-        })
+        self.set_session_hold_status(agent_id, harness, worktree, branch, "blocked", final_reason)
+    }
+
+    pub fn set_session_away(
+        &self,
+        agent_id: &str,
+        harness: &str,
+        worktree: &str,
+        branch: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Session, AppError> {
+        let final_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("away between turns");
+        self.set_session_hold_status(agent_id, harness, worktree, branch, "away", final_reason)
     }
 
     pub fn clear_session_blocked(&self, agent_id: &str) -> Result<bool, AppError> {
@@ -1269,7 +1313,7 @@ impl Store {
         let build_id = crate::build_version();
         let n = self.conn.execute(
             "UPDATE sessions SET status = 'active', blocked_reason = NULL, blocked_since = NULL, last_seen_at = ?1, lease_expires_at = ?2, build_id = ?3 \
-             WHERE agent_id = ?4 AND status IN ('active', 'blocked') AND worktree = ?5 AND branch IS ?6",
+             WHERE agent_id = ?4 AND status IN ('active', 'blocked', 'away') AND worktree = ?5 AND branch IS ?6",
             params![fmt_ts(now), exp, build_id, agent_id, worktree, branch],
         )?;
         if n > 0 {
@@ -1285,7 +1329,7 @@ impl Store {
         let sql = if include_inactive {
             "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since FROM sessions ORDER BY last_seen_at DESC"
         } else {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since FROM sessions WHERE status IN ('active', 'stale', 'blocked') ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since FROM sessions WHERE status IN ('active', 'stale', 'blocked', 'away') ORDER BY last_seen_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
@@ -1318,6 +1362,7 @@ impl Store {
                 || s.status == "active"
                 || s.status == "stale"
                 || s.status == "blocked"
+                || s.status == "away"
             {
                 out.push(s);
             }
@@ -1330,9 +1375,9 @@ impl Store {
         self.sweep_leases(now)?;
 
         let sql = if include_inactive {
-            "SELECT id, agent_id, worktree, globs_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at FROM claims ORDER BY created_at DESC"
+            "SELECT id, agent_id, worktree, globs_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at, held_by FROM claims ORDER BY created_at DESC"
         } else {
-            "SELECT id, agent_id, worktree, globs_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at FROM claims WHERE status IN ('active', 'stale') ORDER BY created_at DESC"
+            "SELECT id, agent_id, worktree, globs_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at, held_by FROM claims WHERE status IN ('active', 'stale') ORDER BY created_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
@@ -1346,6 +1391,7 @@ impl Store {
                     globs,
                     mode: row.get(4)?,
                     intent: row.get(5)?,
+                    held_by: row.get(10)?,
                     status: row.get(6)?,
                     ttl_seconds: row.get(7)?,
                     created_at: row.get(8)?,
@@ -1356,7 +1402,7 @@ impl Store {
 
         let mut stmt_blocked = self
             .conn
-            .prepare("SELECT agent_id FROM sessions WHERE status = 'blocked'")?;
+            .prepare("SELECT agent_id FROM sessions WHERE status IN ('blocked', 'away')")?;
         let blocked_agents: std::collections::HashSet<String> = stmt_blocked
             .query_map([], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()?
@@ -1590,40 +1636,55 @@ impl Store {
         let globs_json = serde_json::to_string(&norm_globs)
             .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
 
-        let existing_same: Option<(String, Option<i64>, String, String)> = self
+        struct ExistingClaimRow {
+            id: String,
+            ttl_seconds: Option<i64>,
+            lease_expires_at: String,
+            created_at: String,
+            held_by: Option<String>,
+        }
+        let existing_same: Option<ExistingClaimRow> = self
             .conn
             .query_row(
-                "SELECT id, ttl_seconds, lease_expires_at, created_at FROM claims WHERE agent_id = ?1 AND globs_json = ?2 AND mode = ?3 AND status IN ('active', 'stale') LIMIT 1",
+                "SELECT id, ttl_seconds, lease_expires_at, created_at, held_by FROM claims WHERE agent_id = ?1 AND globs_json = ?2 AND mode = ?3 AND status IN ('active', 'stale') LIMIT 1",
                 params![req.agent_id, globs_json, mode],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok(ExistingClaimRow {
+                        id: row.get(0)?,
+                        ttl_seconds: row.get(1)?,
+                        lease_expires_at: row.get(2)?,
+                        created_at: row.get(3)?,
+                        held_by: row.get(4)?,
+                    })
+                },
             )
             .optional()?;
 
-        let claim = if let Some((existing_id, existing_ttl, existing_exp_str, created_at)) =
-            existing_same
-        {
+        let claim = if let Some(prev) = existing_same {
             let ttl = req
                 .ttl_seconds
-                .or(existing_ttl)
+                .or(prev.ttl_seconds)
                 .unwrap_or(default_ttl)
                 .max(1);
             let candidate = now + Duration::seconds(ttl);
-            let existing_exp = parse_ts(&existing_exp_str).unwrap_or(now);
+            let existing_exp = parse_ts(&prev.lease_expires_at).unwrap_or(now);
             let exp_str = fmt_ts(existing_exp.max(candidate));
+            let next_held_by = req.held_by.clone().or(prev.held_by);
             self.conn.execute(
-                "UPDATE claims SET status = 'active', intent = COALESCE(?2, intent), lease_expires_at = ?3, worktree = ?4, ttl_seconds = ?5 WHERE id = ?1",
-                params![existing_id, req.intent, exp_str, req.worktree, ttl],
+                "UPDATE claims SET status = 'active', intent = COALESCE(?2, intent), lease_expires_at = ?3, worktree = ?4, ttl_seconds = ?5, held_by = ?6 WHERE id = ?1",
+                params![prev.id, req.intent, exp_str, req.worktree, ttl, next_held_by],
             )?;
             Claim {
-                id: existing_id,
+                id: prev.id,
                 agent_id: req.agent_id,
                 worktree: req.worktree,
                 globs: norm_globs,
                 mode,
                 intent: req.intent,
+                held_by: next_held_by,
                 status: "active".to_string(),
                 ttl_seconds: Some(ttl),
-                created_at,
+                created_at: prev.created_at,
                 lease_expires_at: exp_str,
             }
         } else {
@@ -1631,14 +1692,14 @@ impl Store {
             let exp_str = fmt_ts(now + Duration::seconds(ttl));
             let id = new_ulid();
             self.conn.execute(
-                "INSERT INTO claims (id, agent_id, worktree, globs_json, mode, intent, status, ttl_seconds, created_at, lease_expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9)",
-                params![id, req.agent_id, req.worktree, globs_json, mode, req.intent, ttl, now_str, exp_str],
+                "INSERT INTO claims (id, agent_id, worktree, globs_json, mode, intent, held_by, status, ttl_seconds, created_at, lease_expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10)",
+                params![id, req.agent_id, req.worktree, globs_json, mode, req.intent, req.held_by, ttl, now_str, exp_str],
             )?;
             self.append_event(
                 &req.agent_id,
                 "claim.acquired",
                 Some(&id),
-                &serde_json::json!({ "globs": norm_globs, "mode": mode, "intent": req.intent }),
+                &serde_json::json!({ "globs": norm_globs, "mode": mode, "intent": req.intent, "held_by": req.held_by }),
             )?;
             Claim {
                 id,
@@ -1647,6 +1708,7 @@ impl Store {
                 globs: norm_globs,
                 mode,
                 intent: req.intent,
+                held_by: req.held_by,
                 status: "active".to_string(),
                 ttl_seconds: Some(ttl),
                 created_at: now_str,
@@ -2332,18 +2394,30 @@ impl Store {
             if target_id.is_empty() {
                 continue;
             }
-            let known: Option<String> = self
+            let known: Option<(String, String, Option<String>)> = self
                 .conn
                 .query_row(
-                    "SELECT agent_id FROM sessions WHERE agent_id = ?1 LIMIT 1",
+                    "SELECT status, lease_expires_at, blocked_reason FROM sessions WHERE agent_id = ?1 LIMIT 1",
                     params![target_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            if known.is_none() {
-                warnings.push(format!(
+            match known {
+                None => warnings.push(format!(
                     "recipient `{recipient}` matches no known session in this store"
-                ));
+                )),
+                Some((raw_status, lease_exp, reason)) => {
+                    let eff = self.effective_status(&raw_status, &lease_exp, now_utc());
+                    if matches!(eff.as_str(), "away" | "blocked" | "expired" | "left") {
+                        let reason_note = reason
+                            .as_deref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default();
+                        warnings.push(format!(
+                            "recipient `{recipient}` is currently `{eff}`{reason_note}"
+                        ));
+                    }
+                }
             }
         }
 

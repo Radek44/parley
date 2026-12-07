@@ -6830,3 +6830,126 @@ fn test_batch_task_and_fact_upserts_cli_and_mcp() {
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+fn test_away_pause_leave_keep_claims_held_by_and_msg_warnings() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_plain_repo(&dir);
+
+    let parley_dir = repo.join(".parley");
+    std::fs::create_dir_all(&parley_dir).unwrap();
+    std::fs::write(
+        parley_dir.join("config.toml"),
+        "[leases]\nsession_ttl_seconds = 1\nclaim_ttl_seconds = 1\nstale_grace_seconds = 1\n",
+    )
+    .unwrap();
+
+    // 1. Acquire one normal claim and one `--held-by` claim, then leave normally.
+    let (c, _, err) = run_parley(&repo, &["--agent", "coord", "--harness", "codex", "join"]);
+    assert_eq!(c, 0, "coord join failed: {err}");
+    let (c, _, err) = run_parley(&repo, &["--agent", "coord", "claim", "src/local.rs"]);
+    assert_eq!(c, 0, "local claim failed: {err}");
+    let (c, held_s, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "coord",
+            "claim",
+            "src/remote.rs",
+            "--held-by",
+            "cloud-writer-1",
+        ],
+    );
+    assert_eq!(c, 0, "held-by claim failed: {err}");
+    let held_json: Value = serde_json::from_str(&held_s).unwrap();
+    assert_eq!(held_json["claim"]["held_by"], "cloud-writer-1");
+
+    let (c, leave_s, err) = run_parley(&repo, &["--format", "json", "--agent", "coord", "leave"]);
+    assert_eq!(c, 0, "normal leave failed: {err}");
+    let leave_json: Value = serde_json::from_str(&leave_s).unwrap();
+    // Only the non-held-by claim is released; remote claim stays active.
+    assert_eq!(leave_json["released_claims"], 1);
+
+    // 2. Rejoin, take a normal claim, and leave with `--keep-claims`.
+    let (c, _, err) = run_parley(&repo, &["--agent", "coord", "--harness", "codex", "join"]);
+    assert_eq!(c, 0, "rejoin failed: {err}");
+    let (c, _, err) = run_parley(&repo, &["--agent", "coord", "claim", "src/turn.rs"]);
+    assert_eq!(c, 0, "turn claim failed: {err}");
+    let (c, keep_s, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "coord",
+            "leave",
+            "--keep-claims",
+        ],
+    );
+    assert_eq!(c, 0, "leave --keep-claims failed: {err}");
+    let keep_json: Value = serde_json::from_str(&keep_s).unwrap();
+    assert_eq!(keep_json["released_claims"], 0);
+    assert_eq!(keep_json["keep_claims"], true);
+
+    // 3. `parley pause` marks session `away`, keeps session + claims alive across TTL, and warns `msg` senders.
+    let (c, pause_md, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "coord",
+            "--harness",
+            "codex",
+            "pause",
+            "--reason",
+            "waiting on human review",
+        ],
+    );
+    assert_eq!(c, 0, "pause failed: {err}");
+    assert!(pause_md.contains("marked away (waiting on human review)"));
+
+    std::thread::sleep(std::time::Duration::from_millis(2300));
+
+    let (c, status_s, err) = run_parley(&repo, &["--format", "json", "status"]);
+    assert_eq!(c, 0, "status failed: {err}");
+    let status: Value = serde_json::from_str(&status_s).unwrap();
+    let coord_sess = status["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent_id"] == "coord")
+        .unwrap();
+    assert_eq!(coord_sess["status"], "away");
+    let turn_claim = status["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cl| cl["globs"][0] == "src/turn.rs")
+        .unwrap();
+    assert_eq!(turn_claim["status"], "active");
+
+    let (c, msg_s, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "peer",
+            "msg",
+            "--to",
+            "@coord",
+            "checking status while you are away",
+        ],
+    );
+    assert_eq!(c, 0, "msg to away peer failed: {err}");
+    let msg_json: Value = serde_json::from_str(&msg_s).unwrap();
+    let warnings = msg_json["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("currently `away`")
+                && w.as_str().unwrap_or("").contains("waiting on human review")),
+        "expected away warning, got: {warnings:?}"
+    );
+}

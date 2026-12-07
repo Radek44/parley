@@ -72,6 +72,8 @@ pub struct Claim {
     pub mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
     /// `"active"` | `"stale"` | `"expired"` | `"released"` | `"stolen"`
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +281,8 @@ pub struct ClaimSummary {
     pub mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

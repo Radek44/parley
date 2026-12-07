@@ -547,7 +547,8 @@ fn call_tool(
                         let ttl = args.get("ttl_seconds").and_then(|v| v.as_i64());
                         let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
                         let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let r = engine.claim(
+                        let held_by = opt_str(&args, "held_by");
+                        let r = engine.claim_with_held_by(
                             agent_override,
                             harness_override,
                             globs,
@@ -557,6 +558,7 @@ fn call_tool(
                             force,
                             strict,
                             false,
+                            held_by,
                         )?;
                         if !r.conflicts.is_empty() {
                             op_signals.insert("conflicts_detected".into(), r.conflicts.len());
@@ -1012,11 +1014,20 @@ fn call_tool(
             }
             "parley_leave" => {
                 let summary = opt_str(&args, "summary");
-                let (agent_id, released) =
-                    engine.leave(agent_override, harness_override, summary.as_deref())?;
+                let keep_claims = args
+                    .get("keep_claims")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let (agent_id, released) = engine.leave_with_options(
+                    agent_override,
+                    harness_override,
+                    summary.as_deref(),
+                    keep_claims,
+                )?;
                 Ok(json!({
                     "agent_id": agent_id,
                     "released_claims": released,
+                    "keep_claims": keep_claims,
                     "status": "left"
                 }))
             }
@@ -1383,7 +1394,8 @@ fn tool_definitions() -> Value {
                     "intent": { "type": "string" },
                     "ttl_seconds": { "type": "integer" },
                     "force": { "type": "boolean" },
-                    "strict": { "type": "boolean" }
+                    "strict": { "type": "boolean" },
+                    "held_by": { "type": "string", "description": "External runner/writer id owning this claim across normal leave" }
                 }
             }
         },
@@ -1553,7 +1565,8 @@ fn tool_definitions() -> Value {
                     "workspace": ws_prop,
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
-                    "summary": { "type": "string" }
+                    "summary": { "type": "string" },
+                    "keep_claims": { "type": "boolean", "description": "Keep active claims alive on leave" }
                 }
             }
         },

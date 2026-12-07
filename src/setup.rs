@@ -26,7 +26,7 @@ When working inside any multi-agent repository or git worktree:
    - Record critical live safety rules with `parley_fact` (`pinned: true`).
    - File cross-lane change requests with `parley_task` (`kind: "request"`, `scope`, `repro_cmd`).
    - Use `parley_message` (`thread_id`) + `parley_wait` (supports `timeout_seconds` up to 600s, `watch_globs`, and `on_handoff: true`), or `parley_propose` when peers disagree. Check updates via `parley_brief(mode: "delta")` + `parley wait --timeout 300` instead of polling with repeated full briefs.
-4. **Wrap-Up / Handoff**: Emit a structured handoff (`parley_handoff`) and close cleanly with `parley_leave`.
+4. **Wrap-Up / Handoff**: Emit a structured handoff (`parley_handoff`) and close cleanly with `parley_leave`. If work continues across turns or a remote writer is running, pause with `parley pause`, use `parley leave --keep-claims`, or pass `parley claim --held-by <id>` so claims outlive the turn.
 5. **Read-Only Inspection**: Run `parley log --since <seq>` to inspect events without creating or mutating Parley state, or join with `parley join --observer` for a read-only session that cannot acquire claims.
 "#;
 

@@ -264,6 +264,7 @@ pub fn build_brief_with_meta(
                     globs: c.globs.clone(),
                     mode: c.mode.clone(),
                     intent: c.intent.clone(),
+                    held_by: c.held_by.clone(),
                 })
                 .collect();
             PeerSummary {
@@ -1166,7 +1167,14 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
             } else {
                 p.claims
                     .iter()
-                    .map(|c| format!("{} [{}]", c.globs.join(","), c.mode))
+                    .map(|c| {
+                        let hb = c
+                            .held_by
+                            .as_deref()
+                            .map(|h| format!(" held_by={h}"))
+                            .unwrap_or_default();
+                        format!("{} [{}{hb}]", c.globs.join(","), c.mode)
+                    })
                     .collect::<Vec<_>>()
                     .join("; ")
             };
@@ -1174,7 +1182,13 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
             let blk_note = p
                 .blocked_reason
                 .as_deref()
-                .map(|r| format!(", blocked: `{r}`"))
+                .map(|r| {
+                    if p.status == "away" {
+                        format!(", away: `{r}`")
+                    } else {
+                        format!(", blocked: `{r}`")
+                    }
+                })
                 .unwrap_or_default();
             out.push_str(&format!(
                 "- **{}** ({}{obs_note}, status: `{}`, branch: `{}`, task: `{}`{blk_note}): {}\n",
