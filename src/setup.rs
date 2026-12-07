@@ -24,7 +24,7 @@ When working inside any multi-agent repository or git worktree:
 3. **Share Truths, Requests & Consensus**:
    - Record critical live safety rules with `parley_fact` (`pinned: true`).
    - File cross-lane change requests with `parley_task` (`kind: "request"`, `scope`, `repro_cmd`).
-   - Use `parley_message` (`thread_id`) + `parley_wait` (also supports `watch_globs` and `on_handoff: true`), or `parley_propose` when peers disagree. Check any `inbox_hint` on tool responses via `parley_brief(mode: "delta")`.
+   - Use `parley_message` (`thread_id`) + `parley_wait` (supports `timeout_seconds` up to 600s, `watch_globs`, and `on_handoff: true`), or `parley_propose` when peers disagree. Check updates via `parley_brief(mode: "delta")` + `parley wait --timeout 300` instead of polling with repeated full briefs.
 4. **Wrap-Up / Handoff**: Emit a structured handoff (`parley_handoff`) and close cleanly with `parley_leave`.
 "#;
 

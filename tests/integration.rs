@@ -5663,3 +5663,211 @@ fn test_claim_renews_session_quietly_without_renewal_event_spam() {
         "claim should renew session quietly without emitting session.renewed: {events:?}"
     );
 }
+
+#[test]
+fn test_cheaper_polling_no_change_brief_done_count_and_own_tasks_first() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Cheaper Polling\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "commit parley init files"]);
+
+    // Seed 1 done task, several peer open tasks, and 1 task owned by `reader`.
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "alice",
+                "task",
+                "add",
+                "--id",
+                "T-DONE",
+                "--title",
+                "Completed task should collapse",
+                "--status",
+                "done",
+            ]
+        )
+        .0,
+        0
+    );
+    for idx in 1..=6 {
+        assert_eq!(
+            run_parley(
+                &repo,
+                &[
+                    "--agent",
+                    "alice",
+                    "task",
+                    "add",
+                    "--id",
+                    &format!("T-OTHER-{idx}"),
+                    "--title",
+                    &format!("Peer backlog task number {idx} with plenty of filler text"),
+                    "--owner",
+                    "alice",
+                ]
+            )
+            .0,
+            0
+        );
+    }
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "alice",
+                "task",
+                "add",
+                "--id",
+                "T-MINE",
+                "--title",
+                "Reader own priority card",
+                "--owner",
+                "reader",
+            ]
+        )
+        .0,
+        0
+    );
+
+    // 1. First join with tight budget prioritizes `reader`'s own task and collapses done cards.
+    let (code, full_json, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "reader",
+            "brief",
+            "--max-tokens",
+            "250",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let full_val: Value = serde_json::from_str(&full_json).unwrap();
+    assert_eq!(full_val["done_tasks_count"], 1);
+    let task_ids: Vec<&str> = full_val["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        task_ids.first() == Some(&"T-MINE"),
+        "expected caller's own task prioritized first under tight budget, got: {task_ids:?}"
+    );
+    assert!(
+        full_val["omitted"]["tasks"].as_u64().unwrap_or(0) >= 1,
+        "expected peer backlog tasks to be omitted under tight budget: {full_val}"
+    );
+    assert!(
+        !task_ids.contains(&"T-DONE"),
+        "done task should be collapsed, not listed in open tasks: {task_ids:?}"
+    );
+
+    // Clear shared-worktree condition so delta poll has no new warnings.
+    assert_eq!(run_parley(&repo, &["--agent", "alice", "leave"]).0, 0);
+    assert_eq!(
+        run_parley(&repo, &["--agent", "reader", "brief", "--mode", "delta"]).0,
+        0
+    );
+
+    // 2. Unchanged delta brief returns one-line `no change since seq N` and `no_change: true`.
+    let (code, nc_md, err) = run_parley(&repo, &["--agent", "reader", "brief", "--mode", "delta"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(
+        nc_md.starts_with("no change since seq ") && nc_md.lines().count() == 1,
+        "expected single-line `no change since seq N`, got:\n{nc_md}"
+    );
+
+    let (code, nc_json, err) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "reader", "brief", "--mode", "delta",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let nc_val: Value = serde_json::from_str(&nc_json).unwrap();
+    assert_eq!(nc_val["no_change"], true);
+
+    // 3. MCP `parley_wait` accepts timeout_seconds > 120 (e.g. 300s) and wakes on reply.
+    let mut child = Command::new(bin())
+        .current_dir(&repo)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .args(["--agent", "reader", "--harness", "claude-code", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+
+    let repo_clone = repo.clone();
+    let replier = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(
+            run_parley(
+                &repo_clone,
+                &[
+                    "--agent",
+                    "alice",
+                    "msg",
+                    "--to",
+                    "@reader",
+                    "Long-wait wakeup!"
+                ]
+            )
+            .0,
+            0
+        );
+    });
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_wait",
+                "arguments": { "timeout_seconds": 300 }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut wait_line = String::new();
+    reader.read_line(&mut wait_line).unwrap();
+    replier.join().unwrap();
+
+    let wait_resp: Value = serde_json::from_str(&wait_line).unwrap();
+    assert_eq!(wait_resp["result"]["isError"], false);
+    assert_eq!(wait_resp["result"]["structuredContent"]["woke_up"], true);
+
+    drop(stdin);
+    let _ = child.wait();
+}

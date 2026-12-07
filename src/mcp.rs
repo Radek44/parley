@@ -784,7 +784,7 @@ fn call_tool(
                     .get("timeout_seconds")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(30)
-                    .min(120);
+                    .min(600);
                 let res = engine.wait(
                     agent_override,
                     harness_override,
