@@ -95,7 +95,7 @@ pub enum Commands {
     Leave(LeaveArgs),
 
     /// Full diagnostic view of sessions, claims, tasks, facts, proposals, and messages
-    Status,
+    Status(StatusArgs),
 
     /// Live terminal UI (or one-shot snapshot) to monitor peers, decisions, conversations, and tasks
     Watch(WatchArgs),
@@ -207,6 +207,15 @@ pub enum HookSubcommand {
     Stop,
     /// Silent-when-solo SessionEnd hook leaving the session and releasing claims
     SessionEnd,
+    /// Silent-when-solo Notification hook marking the session blocked on a human prompt
+    Notification {
+        /// Notification type (e.g. `permission_prompt`, `idle_prompt`)
+        #[arg(long = "type")]
+        notification_type: Option<String>,
+        /// Explicit blocked reason (otherwise extracted from stdin JSON payload)
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -619,6 +628,16 @@ pub struct LeaveArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct StatusArgs {
+    /// Mark the caller's session as `blocked` with a reason (keeps claims alive)
+    #[arg(long)]
+    pub blocked: Option<String>,
+    /// Clear the caller's `blocked` status back to `active`
+    #[arg(long)]
+    pub unblocked: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct WatchArgs {
     /// Refresh interval in milliseconds for live TUI mode
     #[arg(long, default_value_t = 500)]
@@ -759,6 +778,17 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 HookSubcommand::SessionEnd => {
                     crate::hook::run_hook_session_end(cwd, store, agent, harness)?
                 }
+                HookSubcommand::Notification {
+                    notification_type,
+                    reason,
+                } => crate::hook::run_hook_notification(
+                    cwd,
+                    store,
+                    agent,
+                    harness,
+                    notification_type.as_deref(),
+                    reason.as_deref(),
+                )?,
             };
             return Ok(out);
         }
@@ -1627,7 +1657,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             record_cli_simple(&engine, agent, harness, "cli.leave", &rendered, "ok", &[]);
             Ok(rendered)
         }
-        Commands::Status => {
+        Commands::Status(args) => {
+            if let Some(reason) = args.blocked.as_deref() {
+                engine.set_blocked(agent, harness, reason)?;
+            } else if args.unblocked {
+                engine.clear_blocked(agent, harness)?;
+            }
             let report = engine.status()?;
             format_output(cli.format, &report, || format_status_md(&report))
         }
@@ -1793,14 +1828,20 @@ fn format_status_md(s: &StatusReport) -> String {
             .map(|b| format!(" build={b}"))
             .unwrap_or_default();
         let obs_note = if sess.observer { " [observer]" } else { "" };
+        let blk_note = sess
+            .blocked_reason
+            .as_deref()
+            .map(|r| format!(" (blocked: {r})"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "- `{}` [{}]{} harness={} branch={}{}\n",
+            "- `{}` [{}]{} harness={} branch={}{}{}\n",
             sess.agent_id,
             sess.status,
             obs_note,
             sess.harness,
             sess.branch.as_deref().unwrap_or("-"),
-            build_note
+            build_note,
+            blk_note
         ));
     }
     out.push_str(&format!("\n### Claims ({})\n", s.claims.len()));

@@ -903,6 +903,35 @@ impl Engine {
         Ok((agent_id, released))
     }
 
+    pub fn set_blocked(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        reason: &str,
+    ) -> Result<Session, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        let sess = self.store.set_session_blocked(
+            &agent_id,
+            &norm_h,
+            &self.worktree_str(),
+            self.branch().as_deref(),
+            reason,
+        )?;
+        self.touch_registry();
+        Ok(sess)
+    }
+
+    pub fn clear_blocked(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+    ) -> Result<(String, bool), AppError> {
+        let (agent_id, _) = self.identity(agent_override, harness)?;
+        let cleared = self.store.clear_session_blocked(&agent_id)?;
+        self.touch_registry();
+        Ok((agent_id, cleared))
+    }
+
     pub fn touch_registry(&self) {
         let root = self
             .git

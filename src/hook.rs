@@ -99,6 +99,85 @@ fn extract_hook_file_from_stdin() -> Option<String> {
         .map(str::to_string)
 }
 
+fn extract_notification_from_stdin() -> Option<(Option<String>, Option<String>)> {
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    let mut buf = String::new();
+    if std::io::stdin().read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
+        return None;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&buf) else {
+        return None;
+    };
+    let ntype = val
+        .get("notification_type")
+        .or_else(|| val.get("type"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let msg = val
+        .get("message")
+        .or_else(|| val.get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Some((ntype, msg))
+}
+
+/// Silent-when-solo Notification hook (e.g. Claude Code `permission_prompt` / `idle_prompt`):
+/// marks the session `blocked` so its lease and claims stay alive while waiting on a human.
+pub fn run_hook_notification(
+    cwd: &Path,
+    store_override: Option<&Path>,
+    agent: Option<&str>,
+    harness: Option<&str>,
+    notification_type: Option<&str>,
+    reason: Option<&str>,
+) -> Result<String, AppError> {
+    let git = detect_git_context(cwd);
+    let (enabled, has_db) = is_parley_enabled_without_creating(cwd, git.as_ref(), store_override)?;
+    if !enabled || !has_db {
+        return Ok(String::new());
+    }
+    let (stdin_type, stdin_msg) = if reason.is_some() {
+        (notification_type.map(str::to_string), None)
+    } else {
+        match extract_notification_from_stdin() {
+            Some((t, m)) => (notification_type.map(str::to_string).or(t), m),
+            None => (notification_type.map(str::to_string), None),
+        }
+    };
+    let final_reason = if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        r.to_string()
+    } else {
+        let msg_clean = stdin_msg
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (stdin_type.as_deref(), msg_clean) {
+            (Some("permission_prompt"), Some(m)) => format!("waiting for approval: {m}"),
+            (Some("permission_prompt"), None) => "waiting for approval".to_string(),
+            (Some("idle_prompt"), Some(m)) => format!("waiting for user input: {m}"),
+            (Some("idle_prompt"), None) => "waiting for user input".to_string(),
+            (_, Some(m)) => m.to_string(),
+            (Some(t), None) if !t.trim().is_empty() => format!("waiting ({t})"),
+            _ => return Ok(String::new()),
+        }
+    };
+    let engine = Engine::open_for_cli(cwd, store_override)?;
+    let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    let _ = engine.set_blocked(agent, harness, &final_reason)?;
+    engine.record_telemetry(TelemetryRecord::simple(
+        "hook",
+        "hook.notification",
+        Some(&agent_id),
+        Some(&norm_h),
+        0,
+        0,
+        "blocked",
+    ));
+    Ok(String::new())
+}
+
 /// Silent-when-solo PreEdit hook: checks active exclusive conflicts before editing a file.
 pub fn run_hook_pre_edit(
     cwd: &Path,
@@ -126,6 +205,7 @@ pub fn run_hook_pre_edit(
 
     let engine = Engine::open_for_cli(cwd, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    let _ = engine.store.clear_session_blocked(&agent_id);
     let upgrade_warn = engine
         .store
         .upgrade_notice_for_current_build()
@@ -230,6 +310,7 @@ pub fn run_hook_stop(
     }
     let engine = Engine::open_for_cli(cwd, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    let _ = engine.store.clear_session_blocked(&agent_id);
     let upgrade_warn = engine
         .store
         .upgrade_notice_for_current_build()
