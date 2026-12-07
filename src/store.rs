@@ -7,7 +7,7 @@ use crate::model::{
 };
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
-    atomic_write, fmt_ts, globs_overlap, is_url, is_virtual_target, new_ulid,
+    atomic_write, canonical_str, fmt_ts, globs_overlap, is_url, is_virtual_target, new_ulid,
     normalize_claim_target, normalize_repo_path, normalize_scope_target, now_utc, parse_ts,
 };
 use chrono::{DateTime, Duration, Utc};
@@ -183,6 +183,8 @@ pub struct ClaimAcquireResult {
     pub protected_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lane_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takeover_hints: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1193,6 +1195,8 @@ impl Store {
 
         let conflicts = self.find_conflicts_for_globs(&req.agent_id, &norm_globs, &mode)?;
         let lane_warnings = self.compute_lane_warnings(&req.agent_id, &norm_globs, repo_root)?;
+        let takeover_hints =
+            self.same_worktree_takeover_hints(&req.agent_id, &req.worktree, &conflicts, req.force)?;
         let strict = req.strict || self.config.claims.is_strict();
         let has_blocking = conflicts
             .iter()
@@ -1214,6 +1218,7 @@ impl Store {
                 stolen_ids: Vec::new(),
                 protected_warnings,
                 lane_warnings,
+                takeover_hints,
             });
         }
 
@@ -1340,7 +1345,34 @@ impl Store {
             stolen_ids,
             protected_warnings,
             lane_warnings,
+            takeover_hints,
         })
+    }
+
+    fn same_worktree_takeover_hints(
+        &self,
+        caller_agent: &str,
+        caller_worktree: &str,
+        conflicts: &[Conflict],
+        force: bool,
+    ) -> Result<Vec<String>, AppError> {
+        if force || conflicts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let caller_canon = canonical_str(caller_worktree);
+        let mut hints = Vec::new();
+        for c in conflicts {
+            if let Some(owner_sess) = self.get_session(&c.owner)? {
+                let owner_inactive = owner_sess.status != "active" || c.owner_status != "active";
+                if owner_inactive && canonical_str(&owner_sess.worktree) == caller_canon {
+                    hints.push(format!(
+                        "overlapping claim `{}` belongs to inactive identity `{}` (session: {}, claim: {}) in this same worktree; pass `--force` to take over or pin `--agent {}` / `eval \"$(parley whoami --export)\"` to keep one identity",
+                        c.claim_id, c.owner, owner_sess.status, c.owner_status, caller_agent
+                    ));
+                }
+            }
+        }
+        Ok(hints)
     }
 
     fn compute_lane_warnings(

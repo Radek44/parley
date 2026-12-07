@@ -16,6 +16,7 @@ description: Coordinate work across independent agents (Claude Code, Codex, Anti
 When working inside any multi-agent repository or git worktree:
 
 1. **Session Start / Post-Compaction**: Call `parley_brief` (passing `workspace: "<repo_or_worktree_path>"` when using a global MCP server, or run `parley brief --format md`) before scanning files or making edits. Pass `model` when known, and `parent_agent_id` for delegated sub-agents.
+   - **Pin CLI Identity Once Per Shell**: Run `eval "$(parley whoami --export)"` (or set `PARLEY_AGENT_ID` / `PARLEY_HARNESS`) so later CLI commands do not split across `other-*` and `<harness>-*` identities.
 2. **Before Editing or Exclusive Gates**: Acquire a claim via `parley_claim` (supports paths/globs, `lane:<slug>`, and `resource:<slug>`). Respect active exclusive conflicts and `lane_warnings`.
    - **Scoped Command Locks**: Prefer `parley with-lock resource:<gate> -- <cmd...>` for serialized test/commit gates so locks always release on exit.
    - **Shared Worktree Commits**: When sharing one working tree with peers, acquire `parley_claim` on `resource:git-commit` (or use `parley with-lock`) before staging/committing, stage only your lane's files (`git add <your-lane-files>`), and include any durable `.parley/` files you promoted.

@@ -310,6 +310,13 @@ pub fn globs_overlap(a: &str, b: &str) -> bool {
     true
 }
 
+/// Canonicalizes a path string if possible on disk, falling back to `p`.
+pub fn canonical_str(p: &str) -> String {
+    std::fs::canonicalize(p)
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| p.to_string())
+}
+
 fn literal_extension(pattern: &str) -> Option<&str> {
     let last = pattern.rsplit('/').next()?;
     let dot_idx = last.rfind('.')?;
