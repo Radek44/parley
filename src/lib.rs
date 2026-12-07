@@ -769,6 +769,7 @@ impl Engine {
         remaining: Vec<String>,
         risks: Vec<String>,
         durable: bool,
+        supersedes: Option<String>,
         allow_secret_like: bool,
     ) -> Result<Handoff, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
@@ -786,6 +787,7 @@ impl Engine {
                 remaining,
                 risks,
                 durable,
+                supersedes,
                 created_at: None,
                 allow_secret_like,
             },

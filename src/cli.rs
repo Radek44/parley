@@ -524,6 +524,8 @@ pub enum HandoffSubcommand {
         #[arg(long)]
         durable: bool,
         #[arg(long)]
+        supersedes: Option<String>,
+        #[arg(long)]
         allow_secret_like: bool,
     },
     Amend {
@@ -1335,6 +1337,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 remaining,
                 risk,
                 durable,
+                supersedes,
                 allow_secret_like,
             } => {
                 let verified: Vec<VerifiedCommand> = verified_cmds
@@ -1356,6 +1359,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     remaining,
                     risk,
                     durable,
+                    supersedes,
                     allow_secret_like,
                 )?;
                 let rendered = format_output(cli.format, &h, || {

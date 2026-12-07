@@ -270,6 +270,7 @@ pub fn ingest_durable(store: &Store, repo_root: &Path) -> Result<usize, AppError
                                     remaining,
                                     risks,
                                     durable: true,
+                                    supersedes: None,
                                     created_at: Some(fm.created_at),
                                     allow_secret_like: true,
                                 },

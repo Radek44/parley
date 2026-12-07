@@ -387,6 +387,8 @@ pub struct BriefResponse {
     pub pending_handoffs: Vec<BriefHandoff>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub other_pending_handoffs: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub superseded_handoffs_for_me: usize,
     #[serde(default)]
     pub incoming_requests: Vec<BriefTask>,
     pub tasks: Vec<BriefTask>,
