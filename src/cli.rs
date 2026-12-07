@@ -4,7 +4,7 @@ use crate::init::{run_init, InitOptions};
 use crate::mcp::run_mcp_server;
 use crate::model::{FactEvidence, VerifiedCommand};
 use crate::setup::{run_global_doctor, run_setup, GlobalDoctorReport, SetupOptions};
-use crate::{DoctorReport, Engine, StatusReport};
+use crate::{DoctorReport, Engine, StatusReport, UpgradeReport};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 
@@ -106,6 +106,9 @@ pub enum Commands {
     /// Check store, SQLite journal mode, git discovery, and harness integration
     Doctor(DoctorArgs),
 
+    /// Check session builds against the installed binary and optionally broadcast an upgrade notice
+    Upgrade(UpgradeArgs),
+
     /// Show Parley token spend and positive coordination impact (`--all` across repos)
     Stats(StatsArgs),
 
@@ -116,7 +119,21 @@ pub enum Commands {
     Hook(HookArgs),
 
     /// Start synchronous JSON-RPC 2.0 stdio MCP server
-    Mcp,
+    Mcp(McpArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct UpgradeArgs {
+    /// Post a `#all` upgrade notice from `system` naming any outdated live sessions
+    #[arg(long)]
+    pub notify: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Disable automatic in-place re-exec when the on-disk `parley` binary changes
+    #[arg(long)]
+    pub no_auto_upgrade: bool,
 }
 
 #[derive(Debug, Args)]
@@ -724,12 +741,13 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             crate::watch::run_watch_all_tui(cwd, args.interval)?;
             return Ok(String::new());
         }
-        Commands::Mcp => {
+        Commands::Mcp(args) => {
             run_mcp_server(
                 cwd,
                 cli.store.as_deref(),
                 cli.agent.as_deref(),
                 cli.harness.as_deref(),
+                !args.no_auto_upgrade,
             )?;
             return Ok(String::new());
         }
@@ -1541,13 +1559,17 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             let report = engine.doctor();
             format_output(cli.format, &report, || format_doctor_md(&report))
         }
+        Commands::Upgrade(args) => {
+            let report = engine.upgrade_report(args.notify)?;
+            format_output(cli.format, &report, || format_upgrade_md(&report))
+        }
         Commands::Setup(_)
         | Commands::Init(_)
         | Commands::Enable
         | Commands::Disable
         | Commands::Discover(_)
         | Commands::Hook(_)
-        | Commands::Mcp => unreachable!(),
+        | Commands::Mcp(_) => unreachable!(),
     }
 }
 
@@ -1726,6 +1748,43 @@ fn format_doctor_md(d: &DoctorReport) -> String {
     }
     if let Some(ref warn) = d.mixed_builds_warning {
         out.push_str(&format!("- WARNING: {warn}\n"));
+    }
+    out
+}
+
+fn format_upgrade_md(u: &UpgradeReport) -> String {
+    let mut out = format!(
+        "## parley upgrade\n\
+         - Current Build: `{}`\n\
+         - Schema Version: `{}`\n\
+         - Latest Build Recorded: `{}`\n\
+         - Notified: `{}`\n\
+         - Up-to-date Sessions: `{}`\n\
+         - Outdated Sessions: `{}`\n",
+        u.current_build,
+        u.schema_version.as_deref().unwrap_or("-"),
+        u.latest_build.as_deref().unwrap_or("-"),
+        u.notified,
+        u.up_to_date_sessions.len(),
+        u.outdated_sessions.len(),
+    );
+    for s in &u.outdated_sessions {
+        out.push_str(&format!(
+            "- [OUTDATED] `{}` ({}, status `{}`): build `{}`\n",
+            s.agent_id,
+            s.harness,
+            s.status,
+            s.build_id.as_deref().unwrap_or("unknown"),
+        ));
+    }
+    for s in &u.up_to_date_sessions {
+        out.push_str(&format!(
+            "- [CURRENT] `{}` ({}, status `{}`): build `{}`\n",
+            s.agent_id,
+            s.harness,
+            s.status,
+            s.build_id.as_deref().unwrap_or("unknown"),
+        ));
     }
     out
 }

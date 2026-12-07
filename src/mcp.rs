@@ -2,7 +2,7 @@ use crate::brief::format_brief_markdown;
 use crate::error::AppError;
 use crate::model::{FactEvidence, VerifiedCommand};
 use crate::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ struct JsonRpcRequest {
     params: Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct McpSessionState {
     session_cwd: PathBuf,
     init_root_bound: bool,
@@ -35,6 +36,46 @@ impl McpSessionState {
     }
 }
 
+#[cfg(unix)]
+fn binary_signature(path: Option<&Path>) -> Option<(u64, u64, i64, i64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let p = path?;
+    let meta = std::fs::metadata(p).ok()?;
+    Some((
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.len(),
+    ))
+}
+
+#[cfg(unix)]
+fn try_reexec_if_upgraded(
+    exe_path: Option<&Path>,
+    initial_sig: Option<(u64, u64, i64, i64, u64)>,
+    state: &McpSessionState,
+) {
+    use std::os::unix::process::CommandExt;
+    let (Some(exe), Some(prev)) = (exe_path, initial_sig) else {
+        return;
+    };
+    let Some(cur) = binary_signature(Some(exe)) else {
+        return;
+    };
+    if cur == prev || !exe.is_file() {
+        return;
+    }
+    let Ok(state_json) = serde_json::to_string(state) else {
+        return;
+    };
+    let err = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env("PARLEY_MCP_RESUME_STATE", state_json)
+        .exec();
+    eprintln!("parley mcp auto-upgrade re-exec failed: {err}");
+}
+
 /// Runs a synchronous newline-delimited JSON-RPC 2.0 stdio MCP server for `parley`.
 /// Dynamically opens the target project store per request based on `workspace` or MCP session root.
 pub fn run_mcp_server(
@@ -42,10 +83,11 @@ pub fn run_mcp_server(
     store_override: Option<&Path>,
     default_agent: Option<&str>,
     default_harness: Option<&str>,
+    auto_upgrade: bool,
 ) -> Result<(), AppError> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let reader = BufReader::new(stdin.lock());
+    let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
     // `--agent`/`--harness` win; otherwise `initialize` and the first resolved tool call bind them for the connection.
     let mut state = McpSessionState {
@@ -56,8 +98,33 @@ pub fn run_mcp_server(
         bound_harness: default_harness.map(str::to_string),
     };
 
-    for line_res in reader.lines() {
-        let line = line_res?;
+    if let Ok(raw_state) = std::env::var("PARLEY_MCP_RESUME_STATE") {
+        std::env::remove_var("PARLEY_MCP_RESUME_STATE");
+        if let Ok(restored) = serde_json::from_str::<McpSessionState>(&raw_state) {
+            state = restored;
+            write_json_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed"
+                }),
+            )?;
+        }
+    }
+
+    let exe_path = std::env::current_exe().ok();
+    #[cfg(unix)]
+    let initial_sig = if auto_upgrade {
+        binary_signature(exe_path.as_deref())
+    } else {
+        None
+    };
+
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -94,7 +161,14 @@ pub fn run_mcp_server(
         };
 
         write_json_line(&mut writer, &response)?;
+        #[cfg(unix)]
+        if auto_upgrade && reader.buffer().is_empty() {
+            try_reexec_if_upgraded(exe_path.as_deref(), initial_sig, &state);
+        }
     }
+
+    #[cfg(not(unix))]
+    let _ = (&exe_path, auto_upgrade);
 
     Ok(())
 }

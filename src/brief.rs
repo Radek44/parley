@@ -739,6 +739,16 @@ fn workspace_warnings(
         }
     }
 
+    if let Some(notice) = store.upgrade_notice_for_current_build()? {
+        warnings.push(RealityWarning {
+            kind: "parley_upgraded".to_string(),
+            worktree: None,
+            paths: Vec::new(),
+            total_count: 0,
+            detail: Some(notice),
+        });
+    }
+
     Ok(warnings)
 }
 

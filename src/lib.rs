@@ -61,6 +61,28 @@ pub fn build_version() -> String {
         .unwrap_or_else(|| env!("PARLEY_BUILD_VERSION").to_string())
 }
 
+/// Monotonic sortable rank for comparing builds during mixed-version checks.
+/// Honors `PARLEY_BUILD_RANK` when set; otherwise encodes schema, semver, and binary mtime.
+pub fn build_rank() -> String {
+    if let Ok(over) = std::env::var("PARLEY_BUILD_RANK") {
+        let trimmed = over.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let major: u32 = env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap_or(0);
+    let minor: u32 = env!("CARGO_PKG_VERSION_MINOR").parse().unwrap_or(0);
+    let patch: u32 = env!("CARGO_PKG_VERSION_PATCH").parse().unwrap_or(0);
+    let mtime_secs: u64 = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{SCHEMA_VERSION:04}.{major:04}.{minor:04}.{patch:04}.{mtime_secs:012}")
+}
+
 fn session_builds_and_mixed_warning(
     current_build: &str,
     sessions: &[Session],
@@ -163,6 +185,29 @@ pub struct DoctorReport {
     pub mcp_json_exists: bool,
     pub agents_md_managed: bool,
     pub claude_hooks_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpgradeSessionStatus {
+    pub agent_id: String,
+    pub harness: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    pub up_to_date: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpgradeReport {
+    pub ok: bool,
+    pub current_build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_build: Option<String>,
+    pub up_to_date_sessions: Vec<UpgradeSessionStatus>,
+    pub outdated_sessions: Vec<UpgradeSessionStatus>,
+    pub notified: bool,
 }
 
 impl Engine {
@@ -1029,5 +1074,70 @@ impl Engine {
             agents_md_managed,
             claude_hooks_configured,
         }
+    }
+
+    pub fn upgrade_report(&self, notify: bool) -> Result<UpgradeReport, AppError> {
+        let current_build = build_version();
+        let schema_version = self.store.get_meta("schema_version")?;
+        let latest_build = self.store.get_meta("latest_build")?;
+        let sessions = self.store.list_sessions(false)?;
+        let mut up_to_date_sessions = Vec::new();
+        let mut outdated_sessions = Vec::new();
+        for s in sessions {
+            let up_to_date = s.build_id.as_deref() == Some(current_build.as_str());
+            let entry = UpgradeSessionStatus {
+                agent_id: s.agent_id,
+                harness: s.harness,
+                status: s.status,
+                build_id: s.build_id,
+                up_to_date,
+            };
+            if up_to_date {
+                up_to_date_sessions.push(entry);
+            } else {
+                outdated_sessions.push(entry);
+            }
+        }
+        let mut notified = false;
+        if notify {
+            let summary = if outdated_sessions.is_empty() {
+                format!("Parley upgraded to `{current_build}`; all live sessions are current.")
+            } else {
+                let names: Vec<String> = outdated_sessions
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{} ({})",
+                            s.agent_id,
+                            s.build_id.as_deref().unwrap_or("unknown")
+                        )
+                    })
+                    .collect();
+                format!(
+                    "Parley upgraded to `{current_build}`. Outdated sessions needing restart/reconnect: {}.",
+                    names.join(", ")
+                )
+            };
+            self.store.send_message(store::MessageSendRequest {
+                from: "system".to_string(),
+                to: vec!["#all".to_string()],
+                kind: "warning".to_string(),
+                body: summary,
+                refs: Vec::new(),
+                thread_id: None,
+                reply_to: None,
+                allow_secret_like: true,
+            })?;
+            notified = true;
+        }
+        Ok(UpgradeReport {
+            ok: true,
+            current_build,
+            schema_version,
+            latest_build,
+            up_to_date_sessions,
+            outdated_sessions,
+            notified,
+        })
     }
 }

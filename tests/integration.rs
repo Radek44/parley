@@ -5235,3 +5235,261 @@ fn test_build_version_stamp_schema_version_and_mixed_build_warnings() {
     assert_eq!(doc_val["session_builds"]["0.5.1 (old11111)"][0], "peer-old");
     assert!(doc_val["mixed_builds_warning"].is_string());
 }
+
+#[test]
+fn test_upgrade_notifications_schema_guard_operator_cmd_and_mcp_reexec() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Upgrades\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &["init"],
+            &[
+                ("PARLEY_BUILD_ID", "0.5.1 (old11111)"),
+                ("PARLEY_BUILD_RANK", "0001"),
+            ],
+        )
+        .0,
+        0
+    );
+
+    // 1. Old build joins, then new build opens store -> records `parley.upgraded`.
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &["--agent", "peer-old", "join"],
+            &[
+                ("PARLEY_BUILD_ID", "0.5.1 (old11111)"),
+                ("PARLEY_BUILD_RANK", "0001"),
+            ],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley_env(
+            &repo,
+            &["--agent", "peer-new", "join"],
+            &[
+                ("PARLEY_BUILD_ID", "0.5.2 (new22222)"),
+                ("PARLEY_BUILD_RANK", "0002"),
+            ],
+        )
+        .0,
+        0
+    );
+
+    let (code, watch_json, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "watch", "--once"],
+        &[
+            ("PARLEY_BUILD_ID", "0.5.2 (new22222)"),
+            ("PARLEY_BUILD_RANK", "0002"),
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let watch_val: Value = serde_json::from_str(&watch_json).unwrap();
+    assert!(
+        watch_val["recent_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "parley.upgraded"),
+        "expected parley.upgraded event in watch: {watch_val}"
+    );
+
+    // 2. Old build running `brief` receives a `parley_upgraded` reality warning.
+    let (code, old_brief_out, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "--agent", "peer-old", "brief"],
+        &[
+            ("PARLEY_BUILD_ID", "0.5.1 (old11111)"),
+            ("PARLEY_BUILD_RANK", "0001"),
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let old_brief: Value = serde_json::from_str(&old_brief_out).unwrap();
+    assert!(
+        old_brief["reality_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "parley_upgraded"),
+        "expected parley_upgraded reality warning for old build: {old_brief}"
+    );
+
+    // 3. `parley upgrade --notify` lists outdated sessions and broadcasts a `#all` notice.
+    let (code, up_json, err) = run_parley_env(
+        &repo,
+        &["--format", "json", "upgrade", "--notify"],
+        &[
+            ("PARLEY_BUILD_ID", "0.5.2 (new22222)"),
+            ("PARLEY_BUILD_RANK", "0002"),
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let up_val: Value = serde_json::from_str(&up_json).unwrap();
+    assert_eq!(up_val["notified"], true);
+    assert!(
+        up_val["outdated_sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["agent_id"] == "peer-old"),
+        "expected peer-old in outdated_sessions: {up_val}"
+    );
+
+    // 4. Schema guard refuses incompatible future stores before modifying anything.
+    {
+        let isolated_repo = tmp.path().join("schema_guard_repo");
+        std::fs::create_dir_all(&isolated_repo).unwrap();
+        git(&isolated_repo, &["init", "-b", "main"]);
+        git(
+            &isolated_repo,
+            &["config", "user.email", "test@example.com"],
+        );
+        git(&isolated_repo, &["config", "user.name", "Test User"]);
+        std::fs::write(isolated_repo.join("README.md"), "# Guard\n").unwrap();
+        git(&isolated_repo, &["add", "."]);
+        git(&isolated_repo, &["commit", "-m", "init"]);
+        assert_eq!(run_parley(&isolated_repo, &["init"]).0, 0);
+
+        let store = Store::open(&isolated_repo.join(".git/parley"), Config::default()).unwrap();
+        store.set_meta("min_compatible_schema", "99").unwrap();
+        drop(store);
+
+        let (code, _, err) = run_parley(&isolated_repo, &["status"]);
+        assert_eq!(
+            code, 2,
+            "expected exit code 2 on schema guard, stderr={err}"
+        );
+        assert!(
+            err.contains("schema v99"),
+            "expected schema v99 error message, got: {err}"
+        );
+    }
+
+    // 5. Unix in-place MCP server reload when on-disk binary changes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mcp_repo = tmp.path().join("mcp_reexec_repo");
+        std::fs::create_dir_all(&mcp_repo).unwrap();
+        git(&mcp_repo, &["init", "-b", "main"]);
+        git(&mcp_repo, &["config", "user.email", "test@example.com"]);
+        git(&mcp_repo, &["config", "user.name", "Test User"]);
+        std::fs::write(mcp_repo.join("README.md"), "# Reexec\n").unwrap();
+        git(&mcp_repo, &["add", "."]);
+        git(&mcp_repo, &["commit", "-m", "init"]);
+        assert_eq!(run_parley(&mcp_repo, &["init"]).0, 0);
+
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let live_bin = bin_dir.join("parley-live");
+        let tmp_bin1 = bin_dir.join("parley-live.tmp1");
+        std::fs::copy(bin(), &tmp_bin1).unwrap();
+        std::fs::set_permissions(&tmp_bin1, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp_bin1, &live_bin).unwrap();
+
+        let mut child = Command::new(&live_bin)
+            .current_dir(&mcp_repo)
+            .env_remove("PARLEY_AGENT_ID")
+            .env_remove("PARLEY_DIR")
+            .args(["mcp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn copied mcp binary");
+
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut send_and_read =
+            |rdr: &mut BufReader<std::process::ChildStdout>, req: Value| -> Value {
+                writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+                stdin.flush().unwrap();
+                let mut line = String::new();
+                rdr.read_line(&mut line).unwrap();
+                serde_json::from_str(&line).expect("valid json-rpc response")
+            };
+
+        let _ = send_and_read(
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {}
+            }),
+        );
+        let b1 = send_and_read(
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "parley_brief",
+                    "arguments": {
+                        "agent_id": "reexec-peer",
+                        "harness": "claude-code",
+                        "mode": "full"
+                    }
+                }
+            }),
+        );
+        assert_eq!(b1["result"]["isError"], false);
+        assert_eq!(b1["result"]["structuredContent"]["agent_id"], "reexec-peer");
+
+        // Atomically replace binary on disk (new inode).
+        let tmp_bin2 = bin_dir.join("parley-live.tmp2");
+        std::fs::copy(bin(), &tmp_bin2).unwrap();
+        std::fs::set_permissions(&tmp_bin2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp_bin2, &live_bin).unwrap();
+
+        // Ping completes, then server re-execs itself and emits `notifications/tools/list_changed`.
+        let ping_resp = send_and_read(
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "ping",
+                "params": {}
+            }),
+        );
+        assert_eq!(ping_resp["id"], 3);
+
+        let mut notif_line = String::new();
+        reader.read_line(&mut notif_line).unwrap();
+        let notif: Value = serde_json::from_str(&notif_line).unwrap();
+        assert_eq!(notif["method"], "notifications/tools/list_changed");
+
+        // Next call on the same open stdio pipe keeps the bound `reexec-peer` identity!
+        let b2 = send_and_read(
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "parley_brief",
+                    "arguments": {}
+                }
+            }),
+        );
+        assert_eq!(b2["result"]["isError"], false);
+        assert_eq!(b2["result"]["structuredContent"]["agent_id"], "reexec-peer");
+
+        drop(stdin);
+        let _ = child.wait();
+    }
+}
