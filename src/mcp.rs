@@ -716,16 +716,37 @@ fn call_tool(
                 }))
             }
             "parley_message" => {
+                let ack_seqs: Vec<i64> = args
+                    .get("ack_seqs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+                    .unwrap_or_default();
+                let body_opt = opt_str(&args, "body");
+                if !ack_seqs.is_empty() && body_opt.is_none() {
+                    let (_, acked) =
+                        engine.ack_messages(agent_override, harness_override, ack_seqs)?;
+                    return Ok(json!({ "acked": acked }));
+                }
                 let to = match args.get("to") {
                     Some(Value::String(s)) => vec![s.clone()],
                     _ => str_array(&args, "to"),
                 };
                 let kind = opt_str(&args, "kind").unwrap_or_else(|| "info".to_string());
-                let body = opt_str(&args, "body")
-                    .ok_or_else(|| AppError::InvalidInput("`body` is required".into()))?;
+                let body =
+                    body_opt.ok_or_else(|| AppError::InvalidInput("`body` is required".into()))?;
                 let refs = str_array(&args, "refs");
                 let thread_id = opt_str(&args, "thread_id");
-                let reply_to = opt_str(&args, "reply_to");
+                let reply_to_arg = opt_str(&args, "reply_to");
+                let answers_arg = opt_str(&args, "answers");
+                if reply_to_arg.is_some()
+                    && answers_arg.is_some()
+                    && reply_to_arg.as_deref() != answers_arg.as_deref()
+                {
+                    return Err(AppError::InvalidInput(
+                        "cannot pass differing `reply_to` and `answers`".into(),
+                    ));
+                }
+                let reply_to = reply_to_arg.or(answers_arg);
                 let msg = engine.send_message(
                     agent_override,
                     harness_override,
@@ -737,6 +758,15 @@ fn call_tool(
                     reply_to,
                     false,
                 )?;
+                let acked = if !ack_seqs.is_empty() {
+                    Some(
+                        engine
+                            .ack_messages(agent_override, harness_override, ack_seqs)?
+                            .1,
+                    )
+                } else {
+                    None
+                };
                 let mut payload = json!({
                     "seq": msg.seq,
                     "id": msg.id,
@@ -744,6 +774,9 @@ fn call_tool(
                     "thread_id": msg.thread_id,
                     "created_at": msg.created_at
                 });
+                if let Some(a) = acked {
+                    payload["acked"] = json!(a);
+                }
                 if !msg.warnings.is_empty() {
                     payload["warnings"] = json!(msg.warnings);
                 }
@@ -1389,10 +1422,9 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "parley_message",
-            "description": "Send a targeted or threaded asynchronous message to @agent, #topic, or #all.",
+            "description": "Send a targeted or threaded asynchronous message to @agent, #topic, or #all, or structured-ack seqs.",
             "inputSchema": {
                 "type": "object",
-                "required": ["to", "body"],
                 "properties": {
                     "workspace": ws_prop,
                     "agent_id": { "type": "string" },
@@ -1402,7 +1434,9 @@ fn tool_definitions() -> Value {
                     "body": { "type": "string" },
                     "refs": { "type": "array", "items": { "type": "string" } },
                     "thread_id": { "type": "string" },
-                    "reply_to": { "type": "string" }
+                    "reply_to": { "type": "string" },
+                    "answers": { "type": "string", "description": "Mark a question/request seq or id as answered (sets reply_to)" },
+                    "ack_seqs": { "type": "array", "items": { "type": "integer" }, "description": "Message seq numbers to structured-ack" }
                 }
             }
         },

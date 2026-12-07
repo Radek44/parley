@@ -400,6 +400,8 @@ pub struct BriefResponse {
     pub open_proposals: Vec<BriefProposal>,
     pub peers: Vec<PeerSummary>,
     pub unread_messages: Vec<BriefMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_questions: Vec<BriefMessage>,
     pub pending_handoffs: Vec<BriefHandoff>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub other_pending_handoffs: usize,

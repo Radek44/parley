@@ -385,6 +385,25 @@ pub fn build_brief_with_meta(
     let superseded_handoffs_for_me =
         store.count_superseded_handoffs_for_agent_since(&req.agent_id, cursor)?;
 
+    let open_questions_raw: Vec<BriefMessage> =
+        if mode == "full" || cursor == 0 || latest_seq > cursor {
+            store
+                .list_open_questions(Some(&req.agent_id))?
+                .into_iter()
+                .map(|m| BriefMessage {
+                    seq: m.seq,
+                    from: m.from,
+                    to: m.to,
+                    kind: m.kind,
+                    body: m.body,
+                    thread_id: m.thread_id,
+                    reply_to: m.reply_to,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
     let mut resp = BriefResponse {
         project_id: req.project_id.clone(),
         agent_id: req.agent_id.clone(),
@@ -402,6 +421,7 @@ pub fn build_brief_with_meta(
         open_proposals: tier1_needs_human,
         peers: Vec::new(),
         unread_messages: tier1_blockers,
+        open_questions: Vec::new(),
         pending_handoffs: Vec::new(),
         other_pending_handoffs,
         superseded_handoffs_for_me,
@@ -516,6 +536,20 @@ pub fn build_brief_with_meta(
         }
     }
 
+    // Tier 2f: Unanswered open questions & request messages addressed to caller.
+    for q in open_questions_raw {
+        let cost = estimate_json_tokens(&q);
+        if used_tokens + cost <= max_tokens {
+            resp.open_questions.push(q);
+            used_tokens += cost;
+        } else {
+            *resp
+                .omitted
+                .entry("open_questions".to_string())
+                .or_insert(0) += 1;
+        }
+    }
+
     // Tier 3: Peers.
     for p in all_peers {
         let cost = estimate_json_tokens(&p);
@@ -619,6 +653,7 @@ pub fn build_brief_with_meta(
         && resp.other_pending_handoffs == 0
         && resp.superseded_handoffs_for_me == 0
         && resp.unread_remaining == 0
+        && resp.open_questions.is_empty()
         && !resp
             .peers
             .iter()
@@ -1031,6 +1066,28 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
             out.push_str(&format!(
                 "- `{}` [REQ/{}] **{}**{}{}\n",
                 t.id, t.status, t.title, scope, repro
+            ));
+        }
+    }
+
+    if !b.open_questions.is_empty() {
+        out.push_str("\n### Open Questions & Requests\n");
+        for q in &b.open_questions {
+            let thread_note = q
+                .thread_id
+                .as_deref()
+                .map(|t| format!(" thread={t}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- [#{} {}{}] **{}** -> `{}`: {} (reply with `parley msg --answers {} ...` or `parley ack {}`)\n",
+                q.seq,
+                q.kind,
+                thread_note,
+                q.from,
+                q.to.join(", "),
+                q.body,
+                q.seq,
+                q.seq
             ));
         }
     }

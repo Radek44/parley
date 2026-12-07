@@ -123,6 +123,16 @@ pub enum Commands {
 
     /// Read coordination events without initializing, joining, or mutating store state
     Log(LogArgs),
+
+    /// Structured acknowledgement of message seq numbers (closes tracked open questions/requests)
+    Ack(AckArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AckArgs {
+    /// One or more message seq numbers to acknowledge
+    #[arg(required = true)]
+    pub seqs: Vec<i64>,
 }
 
 #[derive(Debug, Args)]
@@ -471,6 +481,9 @@ pub struct MsgArgs {
     pub thread: Option<String>,
     #[arg(long)]
     pub reply_to: Option<String>,
+    /// Mark a question or request seq/id as answered (sets reply_to and closes tracking)
+    #[arg(long)]
+    pub answers: Option<String>,
     #[arg(long)]
     pub allow_secret_like: bool,
 }
@@ -1306,6 +1319,15 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             Ok(rendered)
         }
         Commands::Msg(args) => {
+            if args.reply_to.is_some()
+                && args.answers.is_some()
+                && args.reply_to.as_deref() != args.answers.as_deref()
+            {
+                return Err(AppError::InvalidInput(
+                    "cannot pass differing `--reply-to` and `--answers` values".into(),
+                ));
+            }
+            let reply_to = args.reply_to.or(args.answers);
             let body = args.body.join(" ");
             let msg = engine.send_message(
                 agent,
@@ -1315,7 +1337,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 body,
                 args.refs,
                 args.thread,
-                args.reply_to,
+                reply_to,
                 args.allow_secret_like,
             )?;
             let rendered = format_output(cli.format, &msg, || {
@@ -1335,6 +1357,16 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 s
             })?;
             record_cli_simple(&engine, agent, harness, "cli.msg", &rendered, "ok", &[]);
+            Ok(rendered)
+        }
+        Commands::Ack(args) => {
+            let (_, acked) = engine.ack_messages(agent, harness, args.seqs)?;
+            let rendered =
+                format_output(cli.format, &serde_json::json!({ "acked": acked }), || {
+                    let list: Vec<String> = acked.iter().map(|s| format!("#{s}")).collect();
+                    format!("Acked message(s): {}\n", list.join(", "))
+                })?;
+            record_cli_simple(&engine, agent, harness, "cli.ack", &rendered, "ok", &[]);
             Ok(rendered)
         }
         Commands::Propose(args) => match args.sub {
