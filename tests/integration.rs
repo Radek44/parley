@@ -5493,3 +5493,135 @@ fn test_upgrade_notifications_schema_guard_operator_cmd_and_mcp_reexec() {
         let _ = child.wait();
     }
 }
+
+#[test]
+fn test_non_durable_handoff_preserves_durable_and_emits_superseded_notice() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Durable Handoffs\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+    assert_eq!(run_parley(&repo, &["--agent", "bob", "brief"]).0, 0);
+
+    // 1. Create a durable handoff -> @bob.
+    let (code, dur_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "handoff",
+            "create",
+            "--to",
+            "@bob",
+            "--durable",
+            "--summary",
+            "Durable milestone baton",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let durable_id = serde_json::from_str::<Value>(&dur_out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Non-durable handoff to the same recipient must NOT silently supersede the durable handoff.
+    let (code, nd_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "handoff",
+            "create",
+            "--to",
+            "@bob",
+            "--summary",
+            "Quick ephemeral update",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let ephemeral_id = serde_json::from_str::<Value>(&nd_out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (_, list_out, _) = run_parley(&repo, &["--format", "json", "handoff", "list", "--all"]);
+    let rows = serde_json::from_str::<Value>(&list_out).unwrap();
+    let dur_status = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == durable_id)
+        .unwrap()["status"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(dur_status, "pending");
+
+    // 3. Explicit `--supersedes` retires the durable handoff and emits `handoff.superseded`.
+    let (code, sup_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "handoff",
+            "create",
+            "--to",
+            "@bob",
+            "--supersedes",
+            &durable_id,
+            "--summary",
+            "Replacing durable baton",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let replacement_id = serde_json::from_str::<Value>(&sup_out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (_, watch_json, _) = run_parley(&repo, &["--format", "json", "watch", "--once"]);
+    let watch_val: Value = serde_json::from_str(&watch_json).unwrap();
+    assert!(
+        watch_val["recent_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| {
+                e["type"] == "handoff.superseded"
+                    && e["entity_id"] == durable_id
+                    && e["payload"]["replaced_by"] == replacement_id
+            }),
+        "expected handoff.superseded event with replaced_by: {watch_val}"
+    );
+    assert_ne!(ephemeral_id, replacement_id);
+
+    // 4. Bob's next brief surfaces `superseded_handoffs_for_me` in JSON and Markdown.
+    let (code, bob_json, err) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "bob", "brief", "--mode", "delta", "--no-ack",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let bob_brief: Value = serde_json::from_str(&bob_json).unwrap();
+    assert_eq!(bob_brief["superseded_handoffs_for_me"], 1);
+
+    let (code, bob_md, err) = run_parley(&repo, &["--agent", "bob", "brief", "--mode", "delta"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(
+        bob_md.contains("handoff(s) for you were replaced"),
+        "expected replaced handoff notice in Markdown brief:\n{bob_md}"
+    );
+}

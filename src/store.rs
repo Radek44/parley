@@ -287,6 +287,7 @@ pub struct HandoffCreateRequest {
     pub remaining: Vec<String>,
     pub risks: Vec<String>,
     pub durable: bool,
+    pub supersedes: Option<String>,
     pub created_at: Option<String>,
     pub allow_secret_like: bool,
 }
@@ -2782,6 +2783,9 @@ impl Store {
                 &req.from,
                 task_id.as_deref(),
                 normalized_to.as_deref(),
+                req.durable,
+                &id,
+                req.supersedes.as_deref(),
             )?;
         }
 
@@ -3026,7 +3030,47 @@ impl Store {
         sender: &str,
         task_id: Option<&str>,
         recipient: Option<&str>,
+        incoming_durable: bool,
+        new_handoff_id: &str,
+        explicit_supersedes: Option<&str>,
     ) -> Result<(), AppError> {
+        if let Some(target_id) = explicit_supersedes.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut h = self.get_handoff(target_id)?.ok_or_else(|| {
+                AppError::InvalidInput(format!("handoff `{target_id}` not found for --supersedes"))
+            })?;
+            if h.status != "pending" {
+                return Err(AppError::InvalidInput(format!(
+                    "handoff `{target_id}` is `{}` and cannot be superseded (must be `pending`)",
+                    h.status
+                )));
+            }
+            if h.from != sender {
+                return Err(AppError::InvalidInput(format!(
+                    "only the sender `{}` may supersede handoff `{target_id}` (caller is `{sender}`)",
+                    h.from
+                )));
+            }
+            h.status = "superseded".to_string();
+            let payload_json =
+                serde_json::to_string(&h).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+            self.conn.execute(
+                "UPDATE handoffs SET status = 'superseded', payload_json = ?2 WHERE id = ?1",
+                params![h.id, payload_json],
+            )?;
+            self.append_event(
+                sender,
+                "handoff.superseded",
+                Some(&h.id),
+                &serde_json::json!({
+                    "from": h.from,
+                    "to": h.to,
+                    "task_id": h.task_id,
+                    "replaced_by": new_handoff_id,
+                }),
+            )?;
+            return Ok(());
+        }
+
         let want_recipient = Self::normalize_recipient_key(recipient);
         let mut stmt = self.conn.prepare(
             "SELECT payload_json, status, durable, accepted_by, dismissed_by FROM handoffs WHERE sender = ?1 AND status = 'pending'",
@@ -3043,6 +3087,9 @@ impl Store {
             if Self::normalize_recipient_key(h.to.as_deref()) != want_recipient {
                 continue;
             }
+            if h.durable && !incoming_durable {
+                continue;
+            }
             h.status = "superseded".to_string();
             let payload_json =
                 serde_json::to_string(&h).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
@@ -3050,8 +3097,45 @@ impl Store {
                 "UPDATE handoffs SET status = 'superseded', payload_json = ?2 WHERE id = ?1",
                 params![h.id, payload_json],
             )?;
+            self.append_event(
+                sender,
+                "handoff.superseded",
+                Some(&h.id),
+                &serde_json::json!({
+                    "from": h.from,
+                    "to": h.to,
+                    "task_id": h.task_id,
+                    "replaced_by": new_handoff_id,
+                }),
+            )?;
         }
         Ok(())
+    }
+
+    pub fn count_superseded_handoffs_for_agent_since(
+        &self,
+        agent_id: &str,
+        since_seq: i64,
+    ) -> Result<usize, AppError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT payload FROM events WHERE seq > ?1 AND type = 'handoff.superseded'")?;
+        let payloads: Vec<String> = stmt
+            .query_map(params![since_seq], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let count = payloads
+            .iter()
+            .filter_map(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+            .filter(|v| {
+                let from = v.get("from").and_then(|x| x.as_str()).unwrap_or("");
+                if from == agent_id {
+                    return false;
+                }
+                let to = v.get("to").and_then(|x| x.as_str());
+                to.is_none_or(|t| t.trim().trim_start_matches('@') == agent_id)
+            })
+            .count();
+        Ok(count)
     }
 
     pub fn get_handoff(&self, id: &str) -> Result<Option<Handoff>, AppError> {

@@ -361,6 +361,9 @@ pub fn build_brief_with_meta(
     let mut delivered_msg_seqs: Vec<i64> = tier1_blockers.iter().map(|m| m.seq).collect();
     let mut omitted_msg_seqs: Vec<i64> = Vec::new();
 
+    let superseded_handoffs_for_me =
+        store.count_superseded_handoffs_for_agent_since(&req.agent_id, cursor)?;
+
     let mut resp = BriefResponse {
         project_id: req.project_id.clone(),
         agent_id: req.agent_id.clone(),
@@ -378,6 +381,7 @@ pub fn build_brief_with_meta(
         unread_messages: tier1_blockers,
         pending_handoffs: Vec::new(),
         other_pending_handoffs,
+        superseded_handoffs_for_me,
         incoming_requests: Vec::new(),
         tasks: Vec::new(),
         facts: Vec::new(),
@@ -992,7 +996,10 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         }
     }
 
-    if !b.pending_handoffs.is_empty() || b.other_pending_handoffs > 0 {
+    if !b.pending_handoffs.is_empty()
+        || b.other_pending_handoffs > 0
+        || b.superseded_handoffs_for_me > 0
+    {
         out.push_str("\n### Pending Handoffs\n");
         for h in &b.pending_handoffs {
             let task = h.task_id.as_deref().unwrap_or("-");
@@ -1008,6 +1015,12 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
             out.push_str(&format!(
                 "- ({} other pending handoff(s) not addressed to `{}`; inspect with `parley handoff list`)\n",
                 b.other_pending_handoffs, b.agent_id
+            ));
+        }
+        if b.superseded_handoffs_for_me > 0 {
+            out.push_str(&format!(
+                "- ({} handoff(s) for you were replaced since seq {})\n",
+                b.superseded_handoffs_for_me, b.cursor
             ));
         }
     }

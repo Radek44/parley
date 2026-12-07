@@ -825,6 +825,7 @@ fn call_tool(
                             args.get("durable")
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false),
+                            opt_str(&args, "supersedes"),
                             false,
                         )?;
                         Ok(json!({ "handoff": h }))
@@ -1423,6 +1424,7 @@ fn tool_definitions() -> Value {
                     },
                     "remaining": { "type": "array", "items": { "type": "string" } },
                     "risks": { "type": "array", "items": { "type": "string" } },
+                    "supersedes": { "type": "string" },
                     "durable": { "type": "boolean" }
                 }
             }
