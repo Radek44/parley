@@ -841,12 +841,36 @@ impl Store {
             )?;
         }
 
-        self.conn.execute(
-            "UPDATE claims SET status = 'expired' \
+        let mut claim_stmt = self.conn.prepare(
+            "SELECT id, agent_id, globs_json, lease_expires_at FROM claims \
              WHERE status IN ('active', 'stale') AND lease_expires_at < ?1 \
              AND agent_id NOT IN (SELECT agent_id FROM sessions WHERE status IN ('blocked', 'away'))",
-            params![cutoff],
         )?;
+        let expired_claims: Vec<(String, String, String, String)> = claim_stmt
+            .query_map(params![cutoff], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (claim_id, owner, globs_json, lease_expires_at) in expired_claims {
+            let n = self.conn.execute(
+                "UPDATE claims SET status = 'expired' WHERE id = ?1 AND status IN ('active', 'stale')",
+                params![claim_id],
+            )?;
+            if n > 0 {
+                let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
+                self.append_event(
+                    "system",
+                    "claim.expired",
+                    Some(&claim_id),
+                    &serde_json::json!({
+                        "agent_id": owner,
+                        "globs": globs,
+                        "lease_expires_at": lease_expires_at,
+                    }),
+                )?;
+            }
+        }
 
         self.sweep_handoffs(now)?;
 
@@ -1156,25 +1180,61 @@ impl Store {
         keep_claims: bool,
     ) -> Result<usize, AppError> {
         let now_str = fmt_ts(now_utc());
-        let released = if keep_claims {
-            0
-        } else {
+        self.conn.execute_batch("SAVEPOINT sp_leave;")?;
+        let res = (|| -> Result<usize, AppError> {
+            let released = if keep_claims {
+                0
+            } else {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, globs_json FROM claims WHERE agent_id = ?1 AND status IN ('active', 'stale') AND held_by IS NULL",
+                )?;
+                let targets: Vec<(String, String)> = stmt
+                    .query_map(params![agent_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut count = 0usize;
+                for (id, globs_json) in targets {
+                    let n = self.conn.execute(
+                        "UPDATE claims SET status = 'released' WHERE id = ?1 AND status IN ('active', 'stale')",
+                        params![id],
+                    )?;
+                    if n > 0 {
+                        count += n;
+                        let globs: Vec<String> =
+                            serde_json::from_str(&globs_json).unwrap_or_default();
+                        self.append_event(
+                            agent_id,
+                            "claim.released",
+                            Some(&id),
+                            &serde_json::json!({ "globs": globs, "reason": "leave" }),
+                        )?;
+                    }
+                }
+                count
+            };
             self.conn.execute(
-                "UPDATE claims SET status = 'released' WHERE agent_id = ?1 AND status IN ('active', 'stale') AND held_by IS NULL",
-                params![agent_id],
-            )?
-        };
-        self.conn.execute(
-            "UPDATE sessions SET status = 'left', blocked_reason = NULL, blocked_since = NULL, last_seen_at = ?2, summary = COALESCE(?3, summary) WHERE agent_id = ?1",
-            params![agent_id, now_str, summary],
-        )?;
-        self.append_event(
-            agent_id,
-            "session.left",
-            Some(agent_id),
-            &serde_json::json!({ "released_claims": released, "keep_claims": keep_claims, "summary": summary }),
-        )?;
-        Ok(released)
+                "UPDATE sessions SET status = 'left', blocked_reason = NULL, blocked_since = NULL, last_seen_at = ?2, summary = COALESCE(?3, summary) WHERE agent_id = ?1",
+                params![agent_id, now_str, summary],
+            )?;
+            self.append_event(
+                agent_id,
+                "session.left",
+                Some(agent_id),
+                &serde_json::json!({ "released_claims": released, "keep_claims": keep_claims, "summary": summary }),
+            )?;
+            Ok(released)
+        })();
+        match res {
+            Ok(released) => {
+                self.conn.execute_batch("RELEASE SAVEPOINT sp_leave;")?;
+                Ok(released)
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO SAVEPOINT sp_leave; RELEASE SAVEPOINT sp_leave;");
+                Err(err)
+            }
+        }
     }
 
     pub fn get_session(&self, agent_id: &str) -> Result<Option<Session>, AppError> {
@@ -2919,6 +2979,9 @@ impl Store {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
         loop {
+            if !norm_watch.is_empty() {
+                let _ = self.sweep_leases(now_utc());
+            }
             let messages = if let Some(tid) = thread_id {
                 self.list_messages_in_thread(tid, since_seq)?
                     .into_iter()
@@ -3050,6 +3113,43 @@ impl Store {
             }
         }
         Ok(out.into_iter().collect())
+    }
+
+    /// Returns `(agent_id, globs, lease_expires_at)` for `claim.expired` events recorded after `since_seq`.
+    pub fn expired_claims_since(
+        &self,
+        since_seq: i64,
+    ) -> Result<Vec<(String, Vec<String>, String)>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload FROM events WHERE seq > ?1 AND type = 'claim.expired' ORDER BY seq ASC",
+        )?;
+        let payloads: Vec<String> = stmt
+            .query_map(params![since_seq], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for p in payloads {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&p) {
+                let Some(agent_id) = val.get("agent_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let globs: Vec<String> = val
+                    .get("globs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let exp = val
+                    .get("lease_expires_at")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_string();
+                out.push((agent_id.to_string(), globs, exp));
+            }
+        }
+        Ok(out)
     }
 
     fn matching_handoffs_since(
