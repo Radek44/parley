@@ -269,7 +269,7 @@ fn auto_join_instructions(
     }
     let engine = Engine::open(&cwd, store_override).ok()?;
     let me = engine
-        .join(agent, harness, None, None, None, None, None)
+        .join(agent, harness, None, None, None, None, None, false)
         .ok()?;
     let peers: Vec<String> = engine
         .store

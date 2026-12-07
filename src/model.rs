@@ -46,6 +46,8 @@ pub struct Session {
     pub parent_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observer: bool,
     /// `"active"` | `"stale"` | `"expired"` | `"left"`
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -287,6 +289,8 @@ pub struct PeerSummary {
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observer: bool,
     pub status: String,
     pub claims: Vec<ClaimSummary>,
 }
@@ -378,6 +382,8 @@ pub struct BriefResponse {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_change: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observer: bool,
     pub omitted: BTreeMap<String, usize>,
     pub conflicts: Vec<Conflict>,
     #[serde(default)]

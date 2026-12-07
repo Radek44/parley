@@ -191,13 +191,15 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
                 .as_deref()
                 .map(|b| format!(", build: `{b}`"))
                 .unwrap_or_default();
+            let obs_note = if s.observer { ", observer" } else { "" };
             out.push_str(&format!(
-                "- **{}** ({}, status: `{}`, lag: `{}`, branch: `{}`{}{}): {}\n",
+                "- **{}** ({}, status: `{}`, lag: `{}`, branch: `{}`{}{}{}): {}\n",
                 s.agent_id,
                 s.harness,
                 s.status,
                 lag,
                 s.branch.as_deref().unwrap_or("-"),
+                obs_note,
                 parent_note,
                 build_note,
                 claim_str

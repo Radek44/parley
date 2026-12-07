@@ -360,6 +360,7 @@ impl Engine {
             None,
             None,
             true,
+            None,
         )?;
         Ok(())
     }
@@ -447,6 +448,7 @@ impl Engine {
         summary: Option<&str>,
         parent_agent_id: Option<&str>,
         ttl_seconds: Option<i64>,
+        observer: bool,
     ) -> Result<Session, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         let sess = self.store.upsert_session(
@@ -460,6 +462,7 @@ impl Engine {
             parent_agent_id,
             ttl_seconds,
             true,
+            Some(observer),
         )?;
         self.touch_registry();
         Ok(sess)
