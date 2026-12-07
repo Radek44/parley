@@ -9,7 +9,7 @@ use crate::model::{
 };
 use crate::store::Store;
 use crate::util::{
-    estimate_tokens, globs_overlap, normalize_claim_target, normalize_repo_path,
+    canonical_str, estimate_tokens, globs_overlap, normalize_claim_target, normalize_repo_path,
     path_matches_any_glob,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -876,12 +876,6 @@ fn compute_reality_warnings(
     }
 
     warnings
-}
-
-fn canonical_str(p: &str) -> String {
-    std::fs::canonicalize(p)
-        .map(|c| c.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| p.to_string())
 }
 
 /// Renders `BriefResponse` as compact, high-signal Markdown.

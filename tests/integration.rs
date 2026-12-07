@@ -4830,3 +4830,139 @@ fn test_handoff_lifecycle_expiry_validation_amend_and_brief_filtering() {
         .clone();
     assert_eq!(expired_row["status"], "expired");
 }
+
+#[test]
+fn test_sticky_mcp_identity_whoami_export_and_same_worktree_takeover_hint() {
+    let tmp = TempDir::new().unwrap();
+    let neutral = tmp.path().join("neutral");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&neutral).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    std::fs::write(repo.join("README.md"), "# Identity\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+
+    // 1. `parley whoami` and `parley whoami --export` match and avoid writing a session.
+    let (code, who_json, err) =
+        run_parley(&repo, &["--format", "json", "--harness", "codex", "whoami"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let who_val: Value = serde_json::from_str(&who_json).unwrap();
+    let expected_id = who_val["agent_id"].as_str().unwrap().to_string();
+    assert_eq!(who_val["harness"], "codex");
+
+    let (code, export_out, err) = run_parley(&repo, &["--harness", "codex", "whoami", "--export"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(export_out.contains(&format!("export PARLEY_AGENT_ID='{expected_id}'")));
+    assert!(export_out.contains("export PARLEY_HARNESS='codex'"));
+
+    // 2. Sticky MCP connection: first tool call binds agent_id/harness/workspace for later empty calls.
+    let mut child = Command::new(bin())
+        .current_dir(&neutral)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .args(["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parley mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    let mut send = |req: Value| -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let _ = send(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {}
+    }));
+    let b1 = send(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "parley_brief",
+            "arguments": {
+                "workspace": repo.to_string_lossy(),
+                "agent_id": "sticky-claude",
+                "harness": "claude-code",
+                "mode": "full"
+            }
+        }
+    }));
+    assert_eq!(b1["result"]["isError"], false);
+    assert_eq!(
+        b1["result"]["structuredContent"]["agent_id"],
+        "sticky-claude"
+    );
+
+    // Second call omits workspace, agent_id, and harness and must inherit all three.
+    let b2 = send(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "parley_brief",
+            "arguments": {}
+        }
+    }));
+    assert_eq!(b2["result"]["isError"], false);
+    assert_eq!(
+        b2["result"]["structuredContent"]["agent_id"],
+        "sticky-claude"
+    );
+
+    drop(stdin);
+    let _ = child.wait();
+
+    // 3. Overlapping exclusive claim against an inactive identity in the same worktree emits a takeover hint.
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    std::fs::write(
+        repo.join(".parley/config.toml"),
+        "[leases]\nsession_ttl_seconds = 1\nclaim_ttl_seconds = 60\nstale_grace_seconds = 600\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        run_parley(&repo, &["--agent", "stale-other", "claim", "src/shared.rs"]).0,
+        0
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    let (code, claim_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-worker",
+            "claim",
+            "src/shared.rs",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let claim_val: Value = serde_json::from_str(&claim_out).unwrap();
+    let hints = claim_val["takeover_hints"].as_array().unwrap();
+    assert!(
+        hints.iter().any(|h| {
+            let s = h.as_str().unwrap_or("");
+            s.contains("stale-other") && s.contains("--force")
+        }),
+        "expected same-worktree takeover hint mentioning stale-other and --force, got: {claim_val}"
+    );
+}

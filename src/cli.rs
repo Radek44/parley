@@ -61,6 +61,9 @@ pub enum Commands {
     /// Explicitly register or renew session lease
     Join(JoinArgs),
 
+    /// Print resolved agent identity (`--export` prints shell env vars)
+    Whoami(WhoamiArgs),
+
     /// Acquire, renew, or check file/glob, lane:<slug>, or resource:<slug> claims
     Claim(ClaimArgs),
 
@@ -274,6 +277,13 @@ pub struct JoinArgs {
     pub parent_agent_id: Option<String>,
     #[arg(long)]
     pub ttl: Option<i64>,
+}
+
+#[derive(Debug, Args)]
+pub struct WhoamiArgs {
+    /// Emit `export PARLEY_AGENT_ID=...` and `export PARLEY_HARNESS=...` for `eval`
+    #[arg(long)]
+    pub export: bool,
 }
 
 #[derive(Debug, Args)]
@@ -783,6 +793,31 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             record_cli_simple(&engine, agent, harness, "cli.join", &rendered, "ok", &[]);
             Ok(rendered)
         }
+        Commands::Whoami(args) => {
+            let (agent_id, norm_harness) = engine.identity(agent, harness)?;
+            if args.export {
+                Ok(format!(
+                    "export PARLEY_AGENT_ID={}\nexport PARLEY_HARNESS={}\n",
+                    shell_single_quote(&agent_id),
+                    shell_single_quote(&norm_harness),
+                ))
+            } else {
+                let payload = serde_json::json!({
+                    "agent_id": agent_id,
+                    "harness": norm_harness,
+                    "project_id": engine.project_id,
+                    "worktree": engine.worktree_str(),
+                    "repo_root": engine.repo_root().map(|p| p.to_string_lossy().into_owned()),
+                });
+                format_output(cli.format, &payload, || {
+                    format!(
+                        "Agent: `{agent_id}`\nHarness: `{norm_harness}`\nWorktree: `{}`\nProject: `{}`\n",
+                        engine.worktree_str(),
+                        engine.project_id,
+                    )
+                })
+            }
+        }
         Commands::Claim(args) => {
             let res = match engine.claim(
                 agent,
@@ -856,6 +891,9 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                             c.overlapping_globs.join(", ")
                         ));
                     }
+                }
+                for hint in &res.takeover_hints {
+                    out.push_str(&format!("Hint: {hint}\n"));
                 }
                 out
             })?;
@@ -1511,6 +1549,10 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         | Commands::Hook(_)
         | Commands::Mcp => unreachable!(),
     }
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
 fn record_cli_simple(

@@ -17,6 +17,24 @@ struct JsonRpcRequest {
     params: Value,
 }
 
+struct McpSessionState {
+    session_cwd: PathBuf,
+    init_root_bound: bool,
+    bound_workspace: Option<PathBuf>,
+    bound_agent: Option<String>,
+    bound_harness: Option<String>,
+}
+
+impl McpSessionState {
+    fn default_cwd(&self) -> &Path {
+        if self.init_root_bound {
+            &self.session_cwd
+        } else {
+            self.bound_workspace.as_deref().unwrap_or(&self.session_cwd)
+        }
+    }
+}
+
 /// Runs a synchronous newline-delimited JSON-RPC 2.0 stdio MCP server for `parley`.
 /// Dynamically opens the target project store per request based on `workspace` or MCP session root.
 pub fn run_mcp_server(
@@ -29,9 +47,14 @@ pub fn run_mcp_server(
     let stdout = std::io::stdout();
     let reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
-    let mut session_cwd = default_cwd.to_path_buf();
-    // `--harness` wins; otherwise `initialize` may fill it from `clientInfo.name`.
-    let mut harness: Option<String> = default_harness.map(str::to_string);
+    // `--agent`/`--harness` win; otherwise `initialize` and the first resolved tool call bind them for the connection.
+    let mut state = McpSessionState {
+        session_cwd: default_cwd.to_path_buf(),
+        init_root_bound: false,
+        bound_workspace: None,
+        bound_agent: default_agent.map(str::to_string),
+        bound_harness: default_harness.map(str::to_string),
+    };
 
     for line_res in reader.lines() {
         let line = line_res?;
@@ -57,14 +80,7 @@ pub fn run_mcp_server(
             continue;
         };
 
-        let response = match handle_request(
-            &mut session_cwd,
-            store_override,
-            default_agent,
-            &mut harness,
-            &req.method,
-            req.params,
-        ) {
+        let response = match handle_request(&mut state, store_override, &req.method, req.params) {
             Ok(result) => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -269,21 +285,19 @@ fn resolve_target_cwd(session_cwd: &Path, workspace: Option<&str>) -> Result<Pat
 }
 
 fn handle_request(
-    session_cwd: &mut PathBuf,
+    state: &mut McpSessionState,
     store_override: Option<&Path>,
-    default_agent: Option<&str>,
-    harness: &mut Option<String>,
     method: &str,
     params: Value,
 ) -> Result<Value, (i32, String)> {
-    let default_harness = harness.as_deref();
     match method {
         "initialize" => {
             if let Some(root) = extract_init_root(&params) {
-                *session_cwd = root;
+                state.session_cwd = root;
+                state.init_root_bound = true;
             }
-            if harness.is_none() {
-                *harness = params
+            if state.bound_harness.is_none() {
+                state.bound_harness = params
                     .pointer("/clientInfo/name")
                     .and_then(|v| v.as_str())
                     .and_then(crate::identity::harness_from_client_name);
@@ -300,10 +314,10 @@ fn handle_request(
                 }
             });
             if let Some(text) = auto_join_instructions(
-                session_cwd,
+                state.default_cwd(),
                 store_override,
-                default_agent,
-                harness.as_deref(),
+                state.bound_agent.as_deref(),
+                state.bound_harness.as_deref(),
             ) {
                 result["instructions"] = Value::String(text);
             }
@@ -313,9 +327,12 @@ fn handle_request(
         "tools/list" => {
             let tools = tool_definitions();
             let payload = json!({ "tools": tools });
+            let default_cwd = state.default_cwd();
             let cwd_abs =
-                std::fs::canonicalize(&*session_cwd).unwrap_or_else(|_| session_cwd.to_path_buf());
+                std::fs::canonicalize(default_cwd).unwrap_or_else(|_| default_cwd.to_path_buf());
             let git = crate::git::detect_git_context(&cwd_abs);
+            let default_agent = state.bound_agent.as_deref();
+            let default_harness = state.bound_harness.as_deref();
             if let Ok((enabled, has_db)) = crate::hook::is_parley_enabled_without_creating(
                 &cwd_abs,
                 git.as_ref(),
@@ -358,14 +375,7 @@ fn handle_request(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            Ok(call_tool(
-                session_cwd,
-                store_override,
-                default_agent,
-                default_harness,
-                name,
-                args,
-            ))
+            Ok(call_tool(state, store_override, name, args))
         }
         "resources/list" => Ok(json!({ "resources": resource_definitions() })),
         "resources/read" => {
@@ -374,10 +384,10 @@ fn handle_request(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| (-32602, "missing resource `uri`".to_string()))?;
             read_resource(
-                session_cwd,
+                state.default_cwd(),
                 store_override,
-                default_agent,
-                default_harness,
+                state.bound_agent.as_deref(),
+                state.bound_harness.as_deref(),
                 uri,
             )
         }
@@ -386,22 +396,19 @@ fn handle_request(
 }
 
 fn call_tool(
-    session_cwd: &Path,
+    state: &mut McpSessionState,
     store_override: Option<&Path>,
-    default_agent: Option<&str>,
-    default_harness: Option<&str>,
     name: &str,
     args: Value,
 ) -> Value {
-    let agent_override = args
-        .get("agent_id")
-        .and_then(|v| v.as_str())
-        .or(default_agent);
-    let harness_override = args
-        .get("harness")
-        .and_then(|v| v.as_str())
-        .or(default_harness);
+    let explicit_agent = opt_str(&args, "agent_id");
+    let explicit_harness = opt_str(&args, "harness");
     let workspace_override = opt_str(&args, "workspace");
+    let agent_override_owned = explicit_agent.or_else(|| state.bound_agent.clone());
+    let harness_override_owned = explicit_harness.or_else(|| state.bound_harness.clone());
+    let agent_override = agent_override_owned.as_deref();
+    let harness_override = harness_override_owned.as_deref();
+    let base_cwd = state.default_cwd().to_path_buf();
 
     let req_tokens = serde_json::to_string(&args)
         .map(|s| crate::util::estimate_tokens(&s))
@@ -413,7 +420,7 @@ fn call_tool(
     let mut opened_engine: Option<Engine> = None;
 
     let res: Result<Value, AppError> = (|| {
-        let target_cwd = resolve_target_cwd(session_cwd, workspace_override.as_deref())?;
+        let target_cwd = resolve_target_cwd(&base_cwd, workspace_override.as_deref())?;
         if name == "parley_discover" {
             let include_all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
             let projects = crate::registry::discover_projects(&target_cwd, None, include_all);
@@ -851,6 +858,25 @@ fn call_tool(
         Ok(val)
     })();
 
+    if res.is_ok() && name != "parley_discover" {
+        if !state.init_root_bound && state.bound_workspace.is_none() && workspace_override.is_some()
+        {
+            if let Some(ref eng) = opened_engine {
+                state.bound_workspace = Some(PathBuf::from(eng.worktree_str()));
+            }
+        }
+        if let Some((ref aid, ref hid)) = caller_identity {
+            if state.bound_agent.is_none() {
+                state.bound_agent = Some(aid.clone());
+            }
+            if state.bound_harness.is_none()
+                || (state.bound_harness.as_deref() == Some("other") && hid != "other")
+            {
+                state.bound_harness = Some(hid.clone());
+            }
+        }
+    }
+
     let out = match res {
         Ok(val) => {
             let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
@@ -922,8 +948,7 @@ fn call_tool(
                 serde_json::to_string_pretty(&err_payload).unwrap_or_else(|_| err.to_string());
             let resp_tokens = crate::util::estimate_tokens(&text);
             if name != "parley_discover" {
-                if let Ok(target_cwd) =
-                    resolve_target_cwd(session_cwd, workspace_override.as_deref())
+                if let Ok(target_cwd) = resolve_target_cwd(&base_cwd, workspace_override.as_deref())
                 {
                     if let Ok(engine) = Engine::open(&target_cwd, store_override) {
                         let ident = engine.identity(agent_override, harness_override).ok();
