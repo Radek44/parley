@@ -4203,3 +4203,142 @@ fn test_session_start_hook_no_ack_and_init_hooks() {
     let after_ack: Value = serde_json::from_str(&after_ack_out).unwrap();
     assert!(after_ack["unread_messages"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn test_claim_ttl_preserved_renewed_by_writes_and_outlives_short_session() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let mut cfg = Config::default();
+    cfg.leases.session_ttl_seconds = 1;
+    cfg.leases.claim_ttl_seconds = 1;
+    cfg.leases.stale_grace_seconds = 1;
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    std::fs::write(
+        repo.join(".parley/config.toml"),
+        toml::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    // Long claim with --ttl 7200 must keep ~2h expiry across `brief` and `msg`,
+    // and survive past a 1s session expiry!
+    let (code, claim_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "long-holder",
+            "--harness",
+            "codex",
+            "claim",
+            "src/**",
+            "--ttl",
+            "7200",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let claim_val: Value = serde_json::from_str(&claim_out).unwrap();
+    let initial_exp = chrono::DateTime::parse_from_rfc3339(
+        claim_val["claim"]["lease_expires_at"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claim_val["claim"]["ttl_seconds"], 7200);
+
+    // Running `brief --mode delta` must NOT shorten the 7200s claim to claim_ttl_seconds (1s).
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "long-holder",
+                "--harness",
+                "codex",
+                "brief",
+                "--mode",
+                "delta"
+            ]
+        )
+        .0,
+        0
+    );
+    let (_, st1, _) = run_parley(&repo, &["--format", "json", "status"]);
+    let st1_val: Value = serde_json::from_str(&st1).unwrap();
+    let c1 = st1_val["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["agent_id"] == "long-holder")
+        .unwrap();
+    let exp_after_brief =
+        chrono::DateTime::parse_from_rfc3339(c1["lease_expires_at"].as_str().unwrap()).unwrap();
+    assert!(
+        exp_after_brief >= initial_exp,
+        "brief shortened claim lease: initial={initial_exp}, after={exp_after_brief}"
+    );
+
+    // Wait >1s so the session lease + grace expire, then confirm the 7200s claim is still active.
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let (_, st2, _) = run_parley(&repo, &["--format", "json", "status"]);
+    let st2_val: Value = serde_json::from_str(&st2).unwrap();
+    let sess = st2_val["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent_id"] == "long-holder")
+        .unwrap();
+    let c2 = st2_val["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["agent_id"] == "long-holder")
+        .unwrap();
+    assert_eq!(sess["status"], "expired");
+    assert_eq!(
+        c2["status"], "active",
+        "7200s claim should outlive session: {c2}"
+    );
+
+    // Another agent with default 1s claim keeps its claim alive by sending `msg` across 0.7s intervals.
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "writer-a",
+                "--harness",
+                "claude",
+                "claim",
+                "docs/**"
+            ]
+        )
+        .0,
+        0
+    );
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(750));
+        assert_eq!(
+            run_parley(
+                &repo,
+                &[
+                    "--agent",
+                    "writer-a",
+                    "--harness",
+                    "claude",
+                    "msg",
+                    "heartbeat"
+                ]
+            )
+            .0,
+            0
+        );
+    }
+    let (_, st3, _) = run_parley(&repo, &["--format", "json", "status"]);
+    let st3_val: Value = serde_json::from_str(&st3).unwrap();
+    let cw = st3_val["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["agent_id"] == "writer-a")
+        .unwrap();
+    assert_eq!(cw["status"], "active", "msg should keep claim alive: {cw}");
+}

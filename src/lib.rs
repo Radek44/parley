@@ -253,7 +253,7 @@ impl Engine {
             None,
             None,
             None,
-            false,
+            true,
         )?;
         Ok(())
     }
