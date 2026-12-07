@@ -117,16 +117,22 @@ pub fn build_brief_with_meta(
         .filter(|c| c.agent_id == req.agent_id)
         .collect();
 
-    let mut caller_globs = norm_scope;
+    let mut caller_globs = norm_scope.clone();
+    let mut exclusive_conflict_globs = norm_scope;
     for c in &my_claims {
         caller_globs.extend(c.globs.iter().cloned());
+        if c.mode != "shared" {
+            exclusive_conflict_globs.extend(c.globs.iter().cloned());
+        }
     }
     caller_globs.sort();
     caller_globs.dedup();
+    exclusive_conflict_globs.sort();
+    exclusive_conflict_globs.dedup();
 
-    // Tier 1a: Active claim conflicts overlapping caller scope or held claims.
-    let conflicts: Vec<Conflict> = if !caller_globs.is_empty() {
-        store.find_conflicts_for_globs(&req.agent_id, &caller_globs, "exclusive")?
+    // Tier 1a: Active claim conflicts overlapping caller scope or held exclusive claims.
+    let conflicts: Vec<Conflict> = if !exclusive_conflict_globs.is_empty() {
+        store.find_conflicts_for_globs(&req.agent_id, &exclusive_conflict_globs, "exclusive")?
     } else {
         Vec::new()
     };
@@ -264,6 +270,7 @@ pub fn build_brief_with_meta(
                     globs: c.globs.clone(),
                     exclusions: c.exclusions.clone(),
                     mode: c.mode.clone(),
+                    capacity: c.capacity,
                     intent: c.intent.clone(),
                     held_by: c.held_by.clone(),
                 })
@@ -440,6 +447,7 @@ pub fn build_brief_with_meta(
         };
 
     let release_requests = store.list_pending_release_requests(Some(&req.agent_id))?;
+    let resource_queues = store.list_resource_queues(true)?;
 
     let mut resp = BriefResponse {
         project_id: req.project_id.clone(),
@@ -455,6 +463,7 @@ pub fn build_brief_with_meta(
         omitted: BTreeMap::new(),
         conflicts,
         release_requests,
+        resource_queues,
         pinned_facts,
         open_proposals: tier1_needs_human,
         peers: Vec::new(),
@@ -682,6 +691,7 @@ pub fn build_brief_with_meta(
     let empty_brief = mode == "delta"
         && resp.conflicts.is_empty()
         && resp.release_requests.is_empty()
+        && resp.resource_queues.is_empty()
         && resp.open_proposals.is_empty()
         && resp.unread_messages.is_empty()
         && resp.pending_handoffs.is_empty()
@@ -1079,6 +1089,23 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         }
     }
 
+    if !b.resource_queues.is_empty() {
+        out.push_str("\n### Resource Queues\n");
+        for (idx, q) in b.resource_queues.iter().enumerate() {
+            out.push_str(&format!(
+                "- `{}` **{}** (#{} waiting, cap={}{})\n",
+                q.resource,
+                q.agent_id,
+                idx + 1,
+                q.capacity,
+                q.intent
+                    .as_deref()
+                    .map(|i| format!(", intent: {i}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+
     let blocked_peers: Vec<&PeerSummary> =
         b.peers.iter().filter(|p| p.status == "blocked").collect();
     if !blocked_peers.is_empty() {
@@ -1234,12 +1261,13 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                             .as_deref()
                             .map(|h| format!(" held_by={h}"))
                             .unwrap_or_default();
+                        let cap = c.capacity.map(|n| format!(" cap={n}")).unwrap_or_default();
                         let excl = if c.exclusions.is_empty() {
                             String::new()
                         } else {
                             format!(" excl=[{}]", c.exclusions.join(","))
                         };
-                        format!("{} [{}{hb}{excl}]", c.globs.join(","), c.mode)
+                        format!("{} [{}{cap}{hb}{excl}]", c.globs.join(","), c.mode)
                     })
                     .collect::<Vec<_>>()
                     .join("; ")

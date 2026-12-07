@@ -24,7 +24,7 @@ use crate::git::{detect_git_context, GitContext};
 use crate::identity::{detect_harness_from_env, normalize_harness, resolve_agent_id};
 use crate::model::{
     BriefResponse, Claim, ClaimReleaseRequest, Event, Fact, Handoff, Message, Proposal,
-    ProposalVoteOutcome, Session, Task,
+    ProposalVoteOutcome, ResourceQueueEntry, Session, Task,
 };
 use crate::store::{
     derive_project_id, resolve_store_dir, ClaimAcquireRequest, ClaimAcquireResult,
@@ -131,6 +131,8 @@ pub struct StatusReport {
     pub latest_seq: i64,
     pub sessions: Vec<Session>,
     pub claims: Vec<crate::model::Claim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_queues: Vec<ResourceQueueEntry>,
     pub tasks: Vec<Task>,
     pub facts: Vec<Fact>,
     pub proposals: Vec<Proposal>,
@@ -151,6 +153,8 @@ pub struct WatchSnapshot {
     pub latest_seq: i64,
     pub sessions: Vec<Session>,
     pub claims: Vec<crate::model::Claim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_queues: Vec<ResourceQueueEntry>,
     pub tasks: Vec<Task>,
     pub facts: Vec<Fact>,
     pub proposals: Vec<Proposal>,
@@ -486,6 +490,38 @@ impl Engine {
         check_only: bool,
         held_by: Option<String>,
     ) -> Result<ClaimAcquireResult, AppError> {
+        self.claim_with_options(
+            agent_override,
+            harness,
+            globs,
+            mode,
+            None,
+            intent,
+            ttl_seconds,
+            force,
+            reason,
+            strict,
+            check_only,
+            held_by,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_with_options(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        globs: Vec<String>,
+        mode: String,
+        capacity: Option<u32>,
+        intent: Option<String>,
+        ttl_seconds: Option<i64>,
+        force: bool,
+        reason: Option<String>,
+        strict: bool,
+        check_only: bool,
+        held_by: Option<String>,
+    ) -> Result<ClaimAcquireResult, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         if !check_only {
             self.touch_session(&agent_id, &norm_h)?;
@@ -496,6 +532,7 @@ impl Engine {
                 worktree: self.worktree_str(),
                 globs,
                 mode,
+                capacity,
                 intent,
                 ttl_seconds,
                 force,
@@ -1223,6 +1260,7 @@ impl Engine {
             latest_seq,
             sessions,
             claims: self.store.list_claims(true)?,
+            resource_queues: self.store.list_resource_queues(true)?,
             tasks: self.store.list_tasks(true)?,
             facts: self.store.list_active_facts()?,
             proposals: self.store.list_proposals(false)?,
@@ -1264,6 +1302,7 @@ impl Engine {
             latest_seq,
             sessions,
             claims: self.store.list_claims(true)?,
+            resource_queues: self.store.list_resource_queues(true)?,
             tasks: self.store.list_tasks(true)?,
             facts: self.store.list_active_facts()?,
             proposals: self.store.list_proposals(false)?,

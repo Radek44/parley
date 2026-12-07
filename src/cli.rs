@@ -351,6 +351,9 @@ pub struct ClaimArgs {
     pub globs: Vec<String>,
     #[arg(long, default_value = "exclusive")]
     pub mode: String,
+    /// Pool capacity N for `resource:<slug>` claims (allows up to N concurrent shared holders; queues extras FIFO)
+    #[arg(long)]
+    pub capacity: Option<u32>,
     #[arg(long)]
     pub intent: Option<String>,
     #[arg(long)]
@@ -1114,11 +1117,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 return Ok(rendered);
             }
 
-            let res = match engine.claim_full(
+            let res = match engine.claim_with_options(
                 agent,
                 harness,
                 args.globs,
                 args.mode,
+                args.capacity,
                 args.intent,
                 args.ttl,
                 args.force,
@@ -1150,11 +1154,20 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             let rendered = format_output(cli.format, &res, || {
                 let mut out = String::new();
                 if let Some(ref c) = res.claim {
+                    let cap_note = c.capacity.map(|n| format!(" cap={n}")).unwrap_or_default();
                     out.push_str(&format!(
-                        "Claim `{}` [{}] acquired for `{}`\n",
+                        "Claim `{}` [{}{cap_note}] acquired for `{}`\n",
                         c.id,
                         c.mode,
                         c.globs.join(", ")
+                    ));
+                } else if let Some(ref q) = res.queued {
+                    out.push_str(&format!(
+                        "Resource pool `{}` full (cap={}): queued at position #{} (`{}`)\n",
+                        q.resource,
+                        q.capacity,
+                        res.queue_position.unwrap_or(1),
+                        q.id
                     ));
                 } else {
                     out.push_str("Claim check completed.\n");
@@ -2144,14 +2157,27 @@ fn format_status_md(s: &StatusReport) -> String {
             .as_deref()
             .map(|h| format!(" held_by={h}"))
             .unwrap_or_default();
+        let cap = c.capacity.map(|n| format!(" cap={n}")).unwrap_or_default();
         out.push_str(&format!(
-            "- `{}` [{} {}{hb}] by `{}`: `{}`\n",
+            "- `{}` [{} {}{cap}{hb}] by `{}`: `{}`\n",
             c.id,
             c.status,
             c.mode,
             c.agent_id,
             c.globs.join(", ")
         ));
+    }
+    if !s.resource_queues.is_empty() {
+        out.push_str(&format!(
+            "\n### Resource Queues ({})\n",
+            s.resource_queues.len()
+        ));
+        for q in &s.resource_queues {
+            out.push_str(&format!(
+                "- `{}` [{} cap={}] `{}`\n",
+                q.resource, q.status, q.capacity, q.agent_id
+            ));
+        }
     }
     out.push_str(&format!("\n### Tasks ({})\n", s.tasks.len()));
     for t in &s.tasks {

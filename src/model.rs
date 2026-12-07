@@ -72,6 +72,8 @@ pub struct Claim {
     pub exclusions: Vec<String>,
     /// `"exclusive"` | `"shared"`
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,12 +295,28 @@ pub struct RealityWarning {
     pub detail: Option<String>,
 }
 
+/// FIFO waiting-queue entry for a counted `resource:<slug>` pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceQueueEntry {
+    pub id: String,
+    pub resource: String,
+    pub agent_id: String,
+    pub capacity: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    /// `"waiting"` | `"granted"` | `"cancelled"`
+    pub status: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimSummary {
     pub globs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclusions: Vec<String>,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,6 +438,8 @@ pub struct BriefResponse {
     pub conflicts: Vec<Conflict>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub release_requests: Vec<ClaimReleaseRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_queues: Vec<ResourceQueueEntry>,
     #[serde(default)]
     pub pinned_facts: Vec<BriefFact>,
     #[serde(default)]
