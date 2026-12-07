@@ -24,7 +24,7 @@ use crate::git::{detect_git_context, GitContext};
 use crate::identity::{detect_harness_from_env, normalize_harness, resolve_agent_id};
 use crate::model::{
     BriefResponse, Claim, ClaimReleaseRequest, Event, Fact, Handoff, Message, Proposal,
-    ProposalVoteOutcome, ResourceQueueEntry, Session, Task,
+    ProposalVoteOutcome, ResourceQueueEntry, Session, Task, TaskSyncItem, TaskSyncReport,
 };
 use crate::store::{
     derive_project_id, resolve_store_dir, ClaimAcquireRequest, ClaimAcquireResult,
@@ -687,6 +687,25 @@ impl Engine {
             .release_claims(&agent_id, globs.as_deref(), release_all, self.repo_root())
     }
 
+    pub fn upsert_task_req(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        mut req: TaskUpsertRequest,
+    ) -> Result<Task, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        req.updated_by = agent_id;
+        let mut task = self.store.upsert_task(req, self.repo_root())?;
+        if task.durable {
+            let root = self.durable_root();
+            let written = durable::write_durable_task(&self.store, root, &task, &self.config)?;
+            task.durable_path = Some(written.to_string_lossy().into_owned());
+        }
+        self.touch_registry();
+        Ok(task)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_task(
         &self,
@@ -705,9 +724,9 @@ impl Engine {
         durable: Option<bool>,
         allow_secret_like: bool,
     ) -> Result<Task, AppError> {
-        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
-        self.touch_session(&agent_id, &norm_h)?;
-        let mut task = self.store.upsert_task(
+        self.upsert_task_req(
+            agent_override,
+            harness,
             TaskUpsertRequest {
                 id,
                 kind,
@@ -720,17 +739,164 @@ impl Engine {
                 acceptance,
                 doc_refs,
                 durable,
-                updated_by: agent_id,
                 allow_secret_like,
+                ..Default::default()
             },
-            self.repo_root(),
-        )?;
-        if task.durable {
-            let root = self.durable_root();
-            let written = durable::write_durable_task(&self.store, root, &task, &self.config)?;
-            task.durable_path = Some(written.to_string_lossy().into_owned());
+        )
+    }
+
+    pub fn sync_tasks_github(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        task_id: Option<&str>,
+        dry_run: bool,
+    ) -> Result<TaskSyncReport, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        if !dry_run {
+            self.touch_session(&agent_id, &norm_h)?;
         }
-        Ok(task)
+        let gh_bin = std::env::var("PARLEY_GH_BIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "gh".to_string());
+
+        let candidates: Vec<Task> = if let Some(tid) = task_id {
+            let t = self
+                .store
+                .get_task(tid)?
+                .ok_or_else(|| AppError::InvalidInput(format!("unknown task `{tid}`")))?;
+            vec![t]
+        } else {
+            self.store
+                .list_tasks(true)?
+                .into_iter()
+                .filter(|t| {
+                    t.url
+                        .as_deref()
+                        .is_some_and(|u| u.contains("github.com/") && u.contains("/pull/"))
+                })
+                .collect()
+        };
+
+        let mut items = Vec::new();
+        let mut synced = 0usize;
+        for t in candidates {
+            let Some(ref url) = t.url else {
+                if task_id.is_some() {
+                    return Err(AppError::InvalidInput(format!(
+                        "task `{}` has no `--url` to sync from GitHub",
+                        t.id
+                    )));
+                }
+                continue;
+            };
+            let output = std::process::Command::new(&gh_bin)
+                .args([
+                    "pr",
+                    "view",
+                    url,
+                    "--json",
+                    "state,headRefName,baseRefName,reviewDecision,reviewRequests,statusCheckRollup",
+                ])
+                .current_dir(&self.cwd)
+                .output()
+                .map_err(|e| {
+                    AppError::InvalidInput(format!(
+                        "failed to invoke `{gh_bin}` for `{}`: {e}",
+                        t.id
+                    ))
+                })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(AppError::InvalidInput(format!(
+                    "`{gh_bin} pr view {url}` failed: {}",
+                    stderr.trim()
+                )));
+            }
+            let pr: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| {
+                AppError::InvalidInput(format!("invalid JSON from `{gh_bin} pr view`: {e}"))
+            })?;
+
+            let head = pr
+                .get("headRefName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let base = pr
+                .get("baseRefName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let review = pr
+                .get("reviewDecision")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let reviewers = extract_pr_reviewers(&pr);
+            let ci = summarize_status_rollup(pr.get("statusCheckRollup"));
+            let pr_state = pr
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("OPEN")
+                .to_ascii_uppercase();
+            let next_status = match pr_state.as_str() {
+                "MERGED" => "done".to_string(),
+                "CLOSED" => "cancelled".to_string(),
+                "OPEN" if t.status == "done" || t.status == "cancelled" => "open".to_string(),
+                _ => t.status.clone(),
+            };
+            let observed_at = crate::util::fmt_ts(crate::util::now_utc());
+
+            if !dry_run {
+                let updated = self.store.upsert_task(
+                    TaskUpsertRequest {
+                        id: Some(t.id.clone()),
+                        status: Some(next_status.clone()),
+                        head: head.clone(),
+                        base: base.clone(),
+                        ci: ci.clone(),
+                        review: review.clone(),
+                        reviewers: (!reviewers.is_empty()).then_some(reviewers.clone()),
+                        observed_at: Some(observed_at.clone()),
+                        updated_by: "system".to_string(),
+                        allow_secret_like: true,
+                        ..Default::default()
+                    },
+                    self.repo_root(),
+                )?;
+                if updated.durable {
+                    let root = self.durable_root();
+                    let _ = durable::write_durable_task(&self.store, root, &updated, &self.config)?;
+                }
+                synced += 1;
+            }
+            items.push(TaskSyncItem {
+                id: t.id,
+                url: url.clone(),
+                status: next_status,
+                head,
+                base,
+                ci,
+                review,
+                reviewers,
+                observed_at,
+                updated: !dry_run,
+            });
+        }
+
+        if !dry_run && synced > 0 {
+            self.touch_registry();
+        }
+        Ok(TaskSyncReport {
+            source: "github".to_string(),
+            dry_run,
+            synced,
+            items,
+        })
     }
 
     pub fn batch_upsert_tasks(
@@ -1443,6 +1609,63 @@ fn opt_json_str_list(v: &serde_json::Value, key: &str) -> Option<Vec<String>> {
     }
 }
 
+fn extract_pr_reviewers(pr: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = pr.get("reviewRequests").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(name) = item
+                .get("login")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("slug"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn summarize_status_rollup(val: Option<&serde_json::Value>) -> Option<String> {
+    let arr = val?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut any_failed = false;
+    let mut any_pending = false;
+    let mut any_success = false;
+    for item in arr {
+        let outcome = item
+            .get("conclusion")
+            .or_else(|| item.get("state"))
+            .or_else(|| item.get("status"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        match outcome.as_str() {
+            "FAILURE" | "FAILED" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" => {
+                any_failed = true
+            }
+            "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "REQUESTED" => any_pending = true,
+            "SUCCESS" | "COMPLETED" | "NEUTRAL" | "SKIPPED" => any_success = true,
+            _ => {}
+        }
+    }
+    if any_failed {
+        Some("failure".to_string())
+    } else if any_pending {
+        Some("pending".to_string())
+    } else if any_success {
+        Some("success".to_string())
+    } else {
+        Some("unknown".to_string())
+    }
+}
+
 fn parse_batch_task_item(
     v: &serde_json::Value,
     agent_id: &str,
@@ -1464,6 +1687,15 @@ fn parse_batch_task_item(
         acceptance: opt_json_str(v, "acceptance"),
         doc_refs: opt_json_str_list(v, "doc_refs"),
         durable: v.get("durable").and_then(|x| x.as_bool()),
+        url: opt_json_str(v, "url"),
+        head: opt_json_str(v, "head"),
+        base: opt_json_str(v, "base"),
+        ci: opt_json_str(v, "ci"),
+        review: opt_json_str(v, "review"),
+        reviewers: opt_json_str_list(v, "reviewers"),
+        writer: opt_json_str(v, "writer"),
+        observed_at: opt_json_str(v, "observed_at"),
+        owner_only: v.get("owner_only").and_then(|x| x.as_bool()),
         updated_by: agent_id.to_string(),
         allow_secret_like: v
             .get("allow_secret_like")

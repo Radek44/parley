@@ -7576,3 +7576,162 @@ fn test_counted_resource_claims_capacity_queue_and_slot_notification() {
     let w3_acq: Value = serde_json::from_str(&w3_acq_s).unwrap();
     assert_eq!(w3_acq["claim"]["capacity"], 2);
 }
+
+#[test]
+fn test_structured_task_fields_owner_only_dep_graph_and_github_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&dir);
+    let repo = repo.as_path();
+
+    let (c, _, err) = run_parley(repo, &["init", "--agent", "alice", "--harness", "codex"]);
+    assert_eq!(c, 0, "init failed: {err}");
+
+    // 1. Add base task + dependent owner_only task with PR/CI/review/writer + stale observed_at.
+    let (c, base_out, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "task",
+            "add",
+            "--id",
+            "T-BASE",
+            "--title",
+            "Core parser",
+            "--status",
+            "done",
+        ],
+    );
+    assert_eq!(c, 0, "base task add failed: {err}, out={base_out}");
+
+    let (c, pr_out, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "task",
+            "add",
+            "--id",
+            "T-PR-42",
+            "--title",
+            "Follow-up PR integration",
+            "--owner",
+            "alice",
+            "--depends-on",
+            "T-BASE",
+            "--url",
+            "https://github.com/Radek44/parley/pull/42",
+            "--head",
+            "feat/pr-42",
+            "--base",
+            "main",
+            "--ci",
+            "pending",
+            "--review",
+            "review_required",
+            "--reviewer",
+            "bob",
+            "--writer",
+            "codex",
+            "--observed-at",
+            "2020-01-01T00:00:00Z",
+            "--owner-only",
+        ],
+    );
+    assert_eq!(c, 0, "pr task add failed: {err}, out={pr_out}");
+    let pr_task: Value = serde_json::from_str(&pr_out).unwrap();
+    assert_eq!(pr_task["head"], "feat/pr-42");
+    assert_eq!(pr_task["ci"], "pending");
+    assert_eq!(pr_task["reviewers"][0], "bob");
+    assert_eq!(pr_task["writer"], "codex");
+    assert_eq!(pr_task["owner_only"], true);
+
+    // 2. Non-owner (`bob`) cannot mutate an owner_only task owned by `alice`, while `alice` can.
+    let (c, _, err_bob) = run_parley(
+        repo,
+        &[
+            "--agent", "bob", "task", "update", "T-PR-42", "--status", "blocked",
+        ],
+    );
+    assert_ne!(c, 0, "expected non-owner write to owner_only task to fail");
+    assert!(err_bob.contains("owner-only"), "err={err_bob}");
+
+    let (c, _, err) = run_parley(
+        repo,
+        &[
+            "--agent",
+            "alice",
+            "task",
+            "update",
+            "T-PR-42",
+            "--status",
+            "in_progress",
+        ],
+    );
+    assert_eq!(c, 0, "owner update failed: {err}");
+
+    // 3. `watch --once` renders dependency graph and flags stale `observed_at`.
+    let (c, watch_md, err) = run_parley(repo, &["watch", "--once"]);
+    assert_eq!(c, 0, "watch failed: {err}");
+    assert!(
+        watch_md.contains("### Task Dependency Graph"),
+        "md={watch_md}"
+    );
+    assert!(
+        watch_md.contains("depends on `T-BASE` [done]"),
+        "md={watch_md}"
+    );
+    assert!(
+        watch_md.contains("[stale obs: 2020-01-01T00:00:00Z]"),
+        "md={watch_md}"
+    );
+    assert!(watch_md.contains("[owner-only]"), "md={watch_md}");
+
+    // 4. Opt-in `parley task sync --github` using a fake `gh` CLI via `PARLEY_GH_BIN`.
+    let fake_gh = dir.path().join("fake-gh.sh");
+    std::fs::write(
+        &fake_gh,
+        r#"#!/bin/sh
+echo '{"state":"MERGED","headRefName":"feat/pr-42","baseRefName":"main","reviewDecision":"APPROVED","reviewRequests":[{"login":"carol"}],"statusCheckRollup":[{"conclusion":"SUCCESS"}]}'
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let gh_env = fake_gh.to_string_lossy().into_owned();
+    let (c, sync_out, err) = run_parley_env(
+        repo,
+        &[
+            "--format", "json", "--agent", "bob", "task", "sync", "--github",
+        ],
+        &[("PARLEY_GH_BIN", gh_env.as_str())],
+    );
+    assert_eq!(c, 0, "task sync --github failed: {err}, out={sync_out}");
+    let sync_val: Value = serde_json::from_str(&sync_out).unwrap();
+    assert_eq!(sync_val["synced"], 1);
+    assert_eq!(sync_val["items"][0]["status"], "done");
+    assert_eq!(sync_val["items"][0]["ci"], "success");
+    assert_eq!(sync_val["items"][0]["review"], "approved");
+    assert_eq!(sync_val["items"][0]["reviewers"][0], "carol");
+
+    let (c, list_s, _) = run_parley(repo, &["--format", "json", "task", "list", "--all"]);
+    assert_eq!(c, 0);
+    let tasks: Value = serde_json::from_str(&list_s).unwrap();
+    let synced_t = tasks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "T-PR-42")
+        .unwrap();
+    assert_eq!(synced_t["status"], "done");
+    assert_eq!(synced_t["ci"], "success");
+    assert_ne!(synced_t["observed_at"], "2020-01-01T00:00:00Z");
+}

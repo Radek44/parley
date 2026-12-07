@@ -245,7 +245,7 @@ pub struct ClaimAcquireResult {
     pub takeover_hints: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TaskUpsertRequest {
     pub id: Option<String>,
     pub kind: Option<String>,
@@ -258,6 +258,15 @@ pub struct TaskUpsertRequest {
     pub acceptance: Option<String>,
     pub doc_refs: Option<Vec<String>>,
     pub durable: Option<bool>,
+    pub url: Option<String>,
+    pub head: Option<String>,
+    pub base: Option<String>,
+    pub ci: Option<String>,
+    pub review: Option<String>,
+    pub reviewers: Option<Vec<String>>,
+    pub writer: Option<String>,
+    pub observed_at: Option<String>,
+    pub owner_only: Option<bool>,
     pub updated_by: String,
     pub allow_secret_like: bool,
 }
@@ -587,6 +596,15 @@ impl Store {
               acceptance      TEXT,
               doc_refs_json   TEXT NOT NULL DEFAULT '[]',
               durable         INTEGER NOT NULL DEFAULT 0,
+              url             TEXT,
+              head            TEXT,
+              base            TEXT,
+              ci              TEXT,
+              review          TEXT,
+              reviewers_json  TEXT NOT NULL DEFAULT '[]',
+              writer          TEXT,
+              observed_at     TEXT,
+              owner_only      INTEGER NOT NULL DEFAULT 0,
               updated_at      TEXT NOT NULL,
               updated_by      TEXT NOT NULL
             );
@@ -709,6 +727,15 @@ impl Store {
         self.ensure_column("tasks", "scope_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("tasks", "repro_cmd", "TEXT")?;
         self.ensure_column("tasks", "doc_refs_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        self.ensure_column("tasks", "url", "TEXT")?;
+        self.ensure_column("tasks", "head", "TEXT")?;
+        self.ensure_column("tasks", "base", "TEXT")?;
+        self.ensure_column("tasks", "ci", "TEXT")?;
+        self.ensure_column("tasks", "review", "TEXT")?;
+        self.ensure_column("tasks", "reviewers_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        self.ensure_column("tasks", "writer", "TEXT")?;
+        self.ensure_column("tasks", "observed_at", "TEXT")?;
+        self.ensure_column("tasks", "owner_only", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("facts", "doc_refs_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("facts", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("sessions", "parent_agent_id", "TEXT")?;
@@ -2857,6 +2884,19 @@ impl Store {
             .unwrap_or_else(new_ulid);
 
         let existing = self.get_task(&id)?;
+        if let Some(ref prev) = existing {
+            if prev.owner_only {
+                if let Some(ref prev_owner) = prev.owner {
+                    let norm_owner = prev_owner.trim_start_matches('@');
+                    let norm_actor = req.updated_by.trim_start_matches('@');
+                    if norm_actor != norm_owner && norm_actor != "system" {
+                        return Err(AppError::InvalidInput(format!(
+                            "task `{id}` is owner-only (owned by `{prev_owner}`); message `@{norm_owner}` or open a proposal instead"
+                        )));
+                    }
+                }
+            }
+        }
 
         let kind = req
             .kind
@@ -2931,6 +2971,63 @@ impl Store {
         let durable = req
             .durable
             .unwrap_or_else(|| existing.as_ref().map(|t| t.durable).unwrap_or(false));
+        let url = req
+            .url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| existing.as_ref().and_then(|t| t.url.clone()));
+        let head = guard_opt_text(
+            "head",
+            req.head
+                .or_else(|| existing.as_ref().and_then(|t| t.head.clone())),
+            &self.config.security,
+            req.allow_secret_like,
+        )?;
+        let base = guard_opt_text(
+            "base",
+            req.base
+                .or_else(|| existing.as_ref().and_then(|t| t.base.clone())),
+            &self.config.security,
+            req.allow_secret_like,
+        )?;
+        let ci = guard_opt_text(
+            "ci",
+            req.ci
+                .or_else(|| existing.as_ref().and_then(|t| t.ci.clone())),
+            &self.config.security,
+            req.allow_secret_like,
+        )?;
+        let review = guard_opt_text(
+            "review",
+            req.review
+                .or_else(|| existing.as_ref().and_then(|t| t.review.clone())),
+            &self.config.security,
+            req.allow_secret_like,
+        )?;
+        let reviewers = req.reviewers.unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map(|t| t.reviewers.clone())
+                .unwrap_or_default()
+        });
+        let writer = guard_opt_text(
+            "writer",
+            req.writer
+                .or_else(|| existing.as_ref().and_then(|t| t.writer.clone())),
+            &self.config.security,
+            req.allow_secret_like,
+        )?;
+        let observed_at = match req.observed_at {
+            Some(ts) => {
+                let parsed = parse_ts(ts.trim())?;
+                Some(fmt_ts(parsed))
+            }
+            None => existing.as_ref().and_then(|t| t.observed_at.clone()),
+        };
+        let owner_only = req
+            .owner_only
+            .unwrap_or_else(|| existing.as_ref().map(|t| t.owner_only).unwrap_or(false));
+
         let updated_at = fmt_ts(now_utc());
         let scope_json =
             serde_json::to_string(&scope).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
@@ -2938,11 +3035,13 @@ impl Store {
             .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
         let doc_refs_json =
             serde_json::to_string(&doc_refs).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        let reviewers_json = serde_json::to_string(&reviewers)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
 
         self.conn.execute(
             r#"
-            INSERT INTO tasks (id, kind, title, status, owner, scope_json, repro_cmd, depends_on_json, acceptance, doc_refs_json, durable, updated_at, updated_by)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            INSERT INTO tasks (id, kind, title, status, owner, scope_json, repro_cmd, depends_on_json, acceptance, doc_refs_json, durable, url, head, base, ci, review, reviewers_json, writer, observed_at, owner_only, updated_at, updated_by)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
             ON CONFLICT(id) DO UPDATE SET
               kind = excluded.kind,
               title = excluded.title,
@@ -2954,6 +3053,15 @@ impl Store {
               acceptance = excluded.acceptance,
               doc_refs_json = excluded.doc_refs_json,
               durable = MAX(tasks.durable, excluded.durable),
+              url = excluded.url,
+              head = excluded.head,
+              base = excluded.base,
+              ci = excluded.ci,
+              review = excluded.review,
+              reviewers_json = excluded.reviewers_json,
+              writer = excluded.writer,
+              observed_at = excluded.observed_at,
+              owner_only = excluded.owner_only,
               updated_at = excluded.updated_at,
               updated_by = excluded.updated_by
             "#,
@@ -2969,6 +3077,15 @@ impl Store {
                 acceptance,
                 doc_refs_json,
                 if durable { 1 } else { 0 },
+                url,
+                head,
+                base,
+                ci,
+                review,
+                reviewers_json,
+                writer,
+                observed_at,
+                if owner_only { 1 } else { 0 },
                 updated_at,
                 req.updated_by
             ],
@@ -2994,6 +3111,15 @@ impl Store {
             doc_refs,
             durable,
             durable_path: None,
+            url,
+            head,
+            base,
+            ci,
+            review,
+            reviewers,
+            writer,
+            observed_at,
+            owner_only,
             updated_at,
             updated_by: req.updated_by,
         })
@@ -3066,7 +3192,7 @@ impl Store {
     pub fn get_task(&self, id: &str) -> Result<Option<Task>, AppError> {
         self.conn
             .query_row(
-                "SELECT id, kind, title, status, owner, scope_json, repro_cmd, depends_on_json, acceptance, doc_refs_json, durable, updated_at, updated_by FROM tasks WHERE id = ?1",
+                "SELECT id, kind, title, status, owner, scope_json, repro_cmd, depends_on_json, acceptance, doc_refs_json, durable, updated_at, updated_by, url, head, base, ci, review, reviewers_json, writer, observed_at, owner_only FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
             )
@@ -3076,9 +3202,9 @@ impl Store {
 
     pub fn list_tasks(&self, include_done: bool) -> Result<Vec<Task>, AppError> {
         let sql = if include_done {
-            "SELECT id, kind, title, status, owner, scope_json, repro_cmd, depends_on_json, acceptance, doc_refs_json, durable, updated_at, updated_by FROM tasks ORDER BY updated_at DESC"
+            "SELECT id, kind, title, status, owner, scope_json, repro_cmd, depends_on_json, acceptance, doc_refs_json, durable, updated_at, updated_by, url, head, base, ci, review, reviewers_json, writer, observed_at, owner_only FROM tasks ORDER BY updated_at DESC"
         } else {
-            "SELECT id, kind, title, status, owner, scope_json, repro_cmd, depends_on_json, acceptance, doc_refs_json, durable, updated_at, updated_by FROM tasks WHERE status NOT IN ('done', 'cancelled') ORDER BY updated_at DESC"
+            "SELECT id, kind, title, status, owner, scope_json, repro_cmd, depends_on_json, acceptance, doc_refs_json, durable, updated_at, updated_by, url, head, base, ci, review, reviewers_json, writer, observed_at, owner_only FROM tasks WHERE status NOT IN ('done', 'cancelled') ORDER BY updated_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
@@ -5278,6 +5404,8 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let deps_json: String = row.get(7)?;
     let doc_refs_json: String = row.get(9)?;
     let dur: i64 = row.get(10)?;
+    let reviewers_json: String = row.get(18)?;
+    let owner_only: i64 = row.get(21)?;
     Ok(Task {
         id: row.get(0)?,
         kind: row.get(1)?,
@@ -5291,6 +5419,15 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         doc_refs: serde_json::from_str(&doc_refs_json).unwrap_or_default(),
         durable: dur != 0,
         durable_path: None,
+        url: row.get(13)?,
+        head: row.get(14)?,
+        base: row.get(15)?,
+        ci: row.get(16)?,
+        review: row.get(17)?,
+        reviewers: serde_json::from_str(&reviewers_json).unwrap_or_default(),
+        writer: row.get(19)?,
+        observed_at: row.get(20)?,
+        owner_only: owner_only != 0,
         updated_at: row.get(11)?,
         updated_by: row.get(12)?,
     })
