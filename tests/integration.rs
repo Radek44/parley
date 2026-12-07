@@ -3593,3 +3593,78 @@ fn test_stats_backfills_legacy_db_without_telemetry_table() {
     assert_eq!(one_val["source"], "event_backfill");
     assert!(one_val["impact"]["proposals_ratified"].as_u64().unwrap() >= 1);
 }
+
+#[test]
+fn test_urls_preserved_in_doc_refs_and_scope() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let url_ref = "https://github.com/org/repo/pull/12#discussion_r9";
+    let url_scope = "https://github.com/org/repo/issues/34";
+
+    let (code, task_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-url",
+            "task",
+            "add",
+            "--title",
+            "Track external PR",
+            "--scope",
+            url_scope,
+            "--doc-ref",
+            url_ref,
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let task_val: Value = serde_json::from_str(&task_out).unwrap();
+    assert_eq!(task_val["scope"][0], url_scope);
+    assert_eq!(task_val["doc_refs"][0], url_ref);
+
+    let (code, fact_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-url",
+            "fact",
+            "ext.link",
+            "Spec lives externally",
+            "--scope",
+            url_scope,
+            "--doc-ref",
+            url_ref,
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let fact_val: Value = serde_json::from_str(&fact_out).unwrap();
+    assert_eq!(fact_val["scope"][0], url_scope);
+    assert_eq!(fact_val["doc_refs"][0], url_ref);
+
+    let (code, prop_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "codex-url",
+            "propose",
+            "create",
+            "--title",
+            "Link spec",
+            "--body",
+            "Adopt external spec",
+            "--scope",
+            url_scope,
+            "--doc-ref",
+            url_ref,
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let prop_val: Value = serde_json::from_str(&prop_out).unwrap();
+    assert_eq!(prop_val["scope"][0], url_scope);
+    assert_eq!(prop_val["doc_refs"][0], url_ref);
+}

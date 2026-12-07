@@ -52,6 +52,34 @@ pub fn is_virtual_target(target: &str) -> bool {
     target.starts_with("resource:") || target.starts_with("lane:")
 }
 
+/// Detects an RFC 3986 URL scheme (`^[a-zA-Z][a-zA-Z0-9+.-]*://`) so URLs passed in
+/// `--doc-ref` or `--scope` are preserved verbatim instead of being path-normalized.
+pub fn is_url(input: &str) -> bool {
+    let trimmed = input.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Normalizes a task/fact/proposal scope entry: preserves URLs verbatim, otherwise normalizes
+/// as a claim target (`resource:<slug>`, `lane:<slug>`, or repo-relative path/glob).
+pub fn normalize_scope_target(input: &str, repo_root: Option<&Path>) -> Result<String, AppError> {
+    let trimmed = input.trim();
+    if is_url(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    normalize_claim_target(trimmed, repo_root)
+}
+
 /// Normalizes a claim target (`resource:<slug>`, `lane:<slug>`, or a repo-relative POSIX path/glob).
 pub fn normalize_claim_target(input: &str, repo_root: Option<&Path>) -> Result<String, AppError> {
     let trimmed = input.trim();
@@ -203,6 +231,9 @@ fn segments_disjoint(a: &str, b: &str) -> bool {
 
 /// Determines whether two normalized claim targets (paths, globs, `resource:*`, or `lane:*`) overlap.
 pub fn globs_overlap(a: &str, b: &str) -> bool {
+    if is_url(a) || is_url(b) {
+        return a == b;
+    }
     if is_virtual_target(a) || is_virtual_target(b) {
         return a == b;
     }
@@ -360,5 +391,27 @@ mod tests {
         assert!(path_matches_any_glob("src/auth/refresh.rs", &globs));
         assert!(path_matches_any_glob("Cargo.toml", &globs));
         assert!(!path_matches_any_glob("src/billing/tax.rs", &globs));
+    }
+
+    #[test]
+    fn test_is_url_and_scope_preservation() {
+        assert!(is_url("https://github.com/o/r/pull/1"));
+        assert!(is_url("http://localhost:8080/a?x=1#sec"));
+        assert!(!is_url("src/main.rs"));
+        assert!(!is_url("lane:auth"));
+        assert!(!is_url("https://"));
+
+        assert_eq!(
+            normalize_scope_target("  https://example.com/a/b?q=1#frag  ", None).unwrap(),
+            "https://example.com/a/b?q=1#frag"
+        );
+        assert!(globs_overlap(
+            "https://example.com/a/b",
+            "https://example.com/a/b"
+        ));
+        assert!(!globs_overlap(
+            "https://example.com/a/b",
+            "https://example.com/a/c"
+        ));
     }
 }
