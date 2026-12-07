@@ -1947,6 +1947,70 @@ impl Store {
         })
     }
 
+    pub fn batch_upsert_tasks(
+        &self,
+        items: Vec<Result<TaskUpsertRequest, AppError>>,
+        repo_root: Option<&Path>,
+    ) -> Result<(Vec<Task>, crate::model::BatchWriteReport), AppError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut written = Vec::new();
+        let mut results = Vec::with_capacity(items.len());
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+
+        for (index, item) in items.into_iter().enumerate() {
+            let sp = format!("sp_{index}");
+            if let Err(e) = self.conn.execute_batch(&format!("SAVEPOINT {sp};")) {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                return Err(e.into());
+            }
+            match item.and_then(|req| self.upsert_task(req, repo_root)) {
+                Ok(task) => {
+                    if let Err(e) = self.conn.execute_batch(&format!("RELEASE SAVEPOINT {sp};")) {
+                        let _ = self.conn.execute_batch("ROLLBACK;");
+                        return Err(e.into());
+                    }
+                    results.push(crate::model::BatchItemResult {
+                        index,
+                        ok: true,
+                        id: Some(task.id.clone()),
+                        key: None,
+                        error: None,
+                    });
+                    written.push(task);
+                    succeeded += 1;
+                }
+                Err(err) => {
+                    let _ = self.conn.execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"
+                    ));
+                    results.push(crate::model::BatchItemResult {
+                        index,
+                        ok: false,
+                        id: None,
+                        key: None,
+                        error: Some(err.to_string()),
+                    });
+                    failed += 1;
+                }
+            }
+        }
+
+        if let Err(e) = self.conn.execute_batch("COMMIT;") {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+            return Err(e.into());
+        }
+
+        Ok((
+            written,
+            crate::model::BatchWriteReport {
+                results,
+                succeeded,
+                failed,
+            },
+        ))
+    }
+
     pub fn get_task(&self, id: &str) -> Result<Option<Task>, AppError> {
         self.conn
             .query_row(
@@ -2138,6 +2202,70 @@ impl Store {
             durable_path: None,
             created_at,
         })
+    }
+
+    pub fn batch_record_facts(
+        &self,
+        items: Vec<Result<FactRecordRequest, AppError>>,
+        repo_root: Option<&Path>,
+    ) -> Result<(Vec<Fact>, crate::model::BatchWriteReport), AppError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut written = Vec::new();
+        let mut results = Vec::with_capacity(items.len());
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+
+        for (index, item) in items.into_iter().enumerate() {
+            let sp = format!("sp_{index}");
+            if let Err(e) = self.conn.execute_batch(&format!("SAVEPOINT {sp};")) {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                return Err(e.into());
+            }
+            match item.and_then(|req| self.record_fact(req, repo_root)) {
+                Ok(fact) => {
+                    if let Err(e) = self.conn.execute_batch(&format!("RELEASE SAVEPOINT {sp};")) {
+                        let _ = self.conn.execute_batch("ROLLBACK;");
+                        return Err(e.into());
+                    }
+                    results.push(crate::model::BatchItemResult {
+                        index,
+                        ok: true,
+                        id: Some(fact.id.clone()),
+                        key: Some(fact.key.clone()),
+                        error: None,
+                    });
+                    written.push(fact);
+                    succeeded += 1;
+                }
+                Err(err) => {
+                    let _ = self.conn.execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"
+                    ));
+                    results.push(crate::model::BatchItemResult {
+                        index,
+                        ok: false,
+                        id: None,
+                        key: None,
+                        error: Some(err.to_string()),
+                    });
+                    failed += 1;
+                }
+            }
+        }
+
+        if let Err(e) = self.conn.execute_batch("COMMIT;") {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+            return Err(e.into());
+        }
+
+        Ok((
+            written,
+            crate::model::BatchWriteReport {
+                results,
+                succeeded,
+                failed,
+            },
+        ))
     }
 
     pub fn get_fact(&self, id: &str) -> Result<Option<Fact>, AppError> {

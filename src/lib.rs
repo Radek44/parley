@@ -565,6 +565,29 @@ impl Engine {
         Ok(task)
     }
 
+    pub fn batch_upsert_tasks(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        items: Vec<serde_json::Value>,
+    ) -> Result<crate::model::BatchWriteReport, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let reqs: Vec<Result<TaskUpsertRequest, AppError>> = items
+            .into_iter()
+            .map(|v| parse_batch_task_item(&v, &agent_id))
+            .collect();
+        let (written, report) = self.store.batch_upsert_tasks(reqs, self.repo_root())?;
+        let root = self.durable_root();
+        for task in &written {
+            if task.durable {
+                let _ = durable::write_durable_task(&self.store, root, task, &self.config)?;
+            }
+        }
+        self.touch_registry();
+        Ok(report)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_fact(
         &self,
@@ -603,6 +626,29 @@ impl Engine {
             fact.durable_path = Some(written.to_string_lossy().into_owned());
         }
         Ok(fact)
+    }
+
+    pub fn batch_record_facts(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        items: Vec<serde_json::Value>,
+    ) -> Result<crate::model::BatchWriteReport, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let reqs: Vec<Result<FactRecordRequest, AppError>> = items
+            .into_iter()
+            .map(|v| parse_batch_fact_item(&v, &agent_id))
+            .collect();
+        let (written, report) = self.store.batch_record_facts(reqs, self.repo_root())?;
+        let root = self.durable_root();
+        for fact in &written {
+            if fact.durable {
+                let _ = durable::write_durable_fact(&self.store, root, fact, &self.config)?;
+            }
+        }
+        self.touch_registry();
+        Ok(report)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1179,4 +1225,86 @@ impl Engine {
             notified,
         })
     }
+}
+
+fn opt_json_str(v: &serde_json::Value, key: &str) -> Option<String> {
+    v.get(key).and_then(|x| x.as_str()).map(str::to_string)
+}
+
+fn opt_json_str_list(v: &serde_json::Value, key: &str) -> Option<Vec<String>> {
+    match v.get(key) {
+        Some(serde_json::Value::Array(arr)) => Some(
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect(),
+        ),
+        Some(serde_json::Value::String(s)) => Some(vec![s.clone()]),
+        _ => None,
+    }
+}
+
+fn parse_batch_task_item(
+    v: &serde_json::Value,
+    agent_id: &str,
+) -> Result<TaskUpsertRequest, AppError> {
+    if !v.is_object() {
+        return Err(AppError::InvalidInput(
+            "each batch task item must be a JSON object".into(),
+        ));
+    }
+    Ok(TaskUpsertRequest {
+        id: opt_json_str(v, "id"),
+        kind: opt_json_str(v, "kind"),
+        title: opt_json_str(v, "title"),
+        status: opt_json_str(v, "status"),
+        owner: opt_json_str(v, "owner"),
+        scope: opt_json_str_list(v, "scope"),
+        repro_cmd: opt_json_str(v, "repro_cmd"),
+        depends_on: opt_json_str_list(v, "depends_on"),
+        acceptance: opt_json_str(v, "acceptance"),
+        doc_refs: opt_json_str_list(v, "doc_refs"),
+        durable: v.get("durable").and_then(|x| x.as_bool()),
+        updated_by: agent_id.to_string(),
+        allow_secret_like: v
+            .get("allow_secret_like")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+    })
+}
+
+fn parse_batch_fact_item(
+    v: &serde_json::Value,
+    agent_id: &str,
+) -> Result<FactRecordRequest, AppError> {
+    if !v.is_object() {
+        return Err(AppError::InvalidInput(
+            "each batch fact item must be a JSON object".into(),
+        ));
+    }
+    let key = opt_json_str(v, "key")
+        .ok_or_else(|| AppError::InvalidInput("fact item `key` is required".into()))?;
+    let statement = opt_json_str(v, "statement")
+        .ok_or_else(|| AppError::InvalidInput("fact item `statement` is required".into()))?;
+    let evidence = v
+        .get("evidence")
+        .filter(|x| !x.is_null())
+        .map(|x| serde_json::from_value::<crate::model::FactEvidence>(x.clone()))
+        .transpose()
+        .map_err(|e| AppError::InvalidInput(format!("invalid evidence: {e}")))?;
+    Ok(FactRecordRequest {
+        id: opt_json_str(v, "id"),
+        key,
+        statement,
+        scope: opt_json_str_list(v, "scope").unwrap_or_default(),
+        evidence,
+        doc_refs: opt_json_str_list(v, "doc_refs").unwrap_or_default(),
+        pinned: v.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false),
+        author: agent_id.to_string(),
+        durable: v.get("durable").and_then(|x| x.as_bool()).unwrap_or(false),
+        created_at: None,
+        allow_secret_like: v
+            .get("allow_secret_like")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+    })
 }

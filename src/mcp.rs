@@ -672,12 +672,38 @@ fn call_tool(
                             "remaining": res.remaining,
                         }))
                     }
+                    "batch" => {
+                        let items = args
+                            .get("items")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .ok_or_else(|| {
+                                AppError::InvalidInput("`items` array is required for batch".into())
+                            })?;
+                        let report =
+                            engine.batch_upsert_tasks(agent_override, harness_override, items)?;
+                        Ok(json!(report))
+                    }
                     other => Err(AppError::InvalidInput(format!(
-                        "invalid parley_task action `{other}`; expected upsert|list"
+                        "invalid parley_task action `{other}`; expected upsert|list|batch"
                     ))),
                 }
             }
             "parley_fact" => {
+                if opt_str(&args, "action").as_deref() == Some("batch")
+                    || (args.get("items").is_some() && args.get("key").is_none())
+                {
+                    let items = args
+                        .get("items")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .ok_or_else(|| {
+                            AppError::InvalidInput("`items` array is required for batch".into())
+                        })?;
+                    let report =
+                        engine.batch_record_facts(agent_override, harness_override, items)?;
+                    return Ok(json!(report));
+                }
                 let key = opt_str(&args, "key")
                     .ok_or_else(|| AppError::InvalidInput("`key` is required".into()))?;
                 let statement = opt_str(&args, "statement")
@@ -1363,20 +1389,20 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "parley_task",
-            "description": "Create, update, or list shared tasks and cross-lane change requests.",
+            "description": "Create, update, batch-upsert, or list shared tasks and cross-lane change requests.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "workspace": ws_prop,
-                    "action": { "type": "string", "enum": ["upsert", "list"] },
+                    "action": { "type": "string", "enum": ["upsert", "list", "batch"] },
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
                     "id": { "type": "string" },
                     "kind": { "type": "string", "enum": ["task", "request"] },
                     "title": { "type": "string" },
                     "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "review", "done", "cancelled"] },
-                    "owner": { "type": "string" },
+                    "owner": { "type": "string", "description": "Task owner or list filter (leading @ optional)" },
                     "scope": { "type": "array", "items": { "type": "string" } },
                     "repro_cmd": { "type": "string" },
                     "depends_on": { "type": "array", "items": { "type": "string" } },
@@ -1384,22 +1410,21 @@ fn tool_definitions() -> Value {
                     "doc_refs": { "type": "array", "items": { "type": "string" } },
                     "durable": { "type": "boolean" },
                     "include_done": { "type": "boolean" },
-                    "owner": { "type": "string", "description": "Filter by task owner (leading @ optional)" },
-                    "status": { "type": "string", "description": "Filter by task status (open, in_progress, blocked, done, cancelled)" },
                     "updated_since": { "type": "string", "description": "Filter tasks updated since window (e.g. 24h, 7d) or RFC3339 timestamp" },
                     "compact": { "type": "boolean", "description": "Return compact task summaries (id, kind, status, owner, title, updated_at)" },
-                    "limit": { "type": "integer", "description": "Max tasks to return (default 25; pass 0 for unlimited)" }
+                    "limit": { "type": "integer", "description": "Max tasks to return (default 25; pass 0 for unlimited)" },
+                    "items": { "type": "array", "items": { "type": "object" }, "description": "Task objects for action=batch" }
                 }
             }
         },
         {
             "name": "parley_fact",
-            "description": "Record a keyed fact, architectural decision, or pinned Tier-1 invariant (`pinned: true`), automatically superseding prior facts with the same key.",
+            "description": "Record a keyed fact (or batch of facts with action='batch'), automatically superseding prior facts with the same key.",
             "inputSchema": {
                 "type": "object",
-                "required": ["key", "statement"],
                 "properties": {
                     "workspace": ws_prop,
+                    "action": { "type": "string", "enum": ["record", "batch"] },
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
                     "key": { "type": "string" },
@@ -1416,7 +1441,8 @@ fn tool_definitions() -> Value {
                             "passed": { "type": "boolean" }
                         }
                     },
-                    "durable": { "type": "boolean" }
+                    "durable": { "type": "boolean" },
+                    "items": { "type": "array", "items": { "type": "object" }, "description": "Fact objects for action=batch" }
                 }
             }
         },
