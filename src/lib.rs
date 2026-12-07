@@ -83,6 +83,8 @@ pub struct WatchSnapshot {
     pub messages: Vec<Message>,
     pub recent_events: Vec<Event>,
     pub cursors: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub unread_counts: BTreeMap<String, usize>,
     pub dirty_files: Vec<String>,
     pub telemetry: crate::telemetry::TelemetrySummary,
 }
@@ -886,13 +888,21 @@ impl Engine {
             let keep_from = messages.len() - message_limit;
             messages = messages.split_off(keep_from);
         }
+        let sessions = self.store.list_sessions(true)?;
+        let mut unread_counts = BTreeMap::new();
+        for s in &sessions {
+            unread_counts.insert(
+                s.agent_id.clone(),
+                self.store.count_unread_messages_for_agent(&s.agent_id)?,
+            );
+        }
         Ok(WatchSnapshot {
             project_id: self.project_id.clone(),
             store_dir: self.store_dir.to_string_lossy().into_owned(),
             repo_root: self.repo_root().map(|p| p.to_string_lossy().into_owned()),
             branch: self.branch(),
             latest_seq,
-            sessions: self.store.list_sessions(true)?,
+            sessions,
             claims: self.store.list_claims(true)?,
             tasks: self.store.list_tasks(true)?,
             facts: self.store.list_active_facts()?,
@@ -901,6 +911,7 @@ impl Engine {
             messages,
             recent_events: self.store.list_recent_events(event_limit)?,
             cursors: self.store.list_cursors()?,
+            unread_counts,
             dirty_files: self
                 .repo_root()
                 .map(crate::git::worktree_dirty_paths)

@@ -133,7 +133,7 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
         snap.store_dir
     ));
     out.push_str(&format!(
-        "- Token Impact (`{}`): spend `-{}`, brief_saved `+{}`, modeled_saved `+{}`, est_net `{}`\n",
+        "- Token Impact (`{}`): spend `{}`, brief_saved `+{}`, modeled_saved `+{}`, est_net `{}`\n",
         snap.telemetry.source,
         crate::telemetry::format_compact_tokens(snap.telemetry.spend.total_tokens as i64),
         crate::telemetry::format_compact_tokens(
@@ -163,7 +163,13 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
                 .filter(|c| {
                     c.agent_id == s.agent_id && (c.status == "active" || c.status == "stale")
                 })
-                .map(|c| format!("{} [{}]", c.globs.join(","), c.mode))
+                .map(|c| {
+                    if c.status == "stale" {
+                        format!("{} [{} lapsed]", c.globs.join(","), c.mode)
+                    } else {
+                        format!("{} [{}]", c.globs.join(","), c.mode)
+                    }
+                })
                 .collect();
             let claim_str = if claims.is_empty() {
                 "no active claims".to_string()
@@ -817,7 +823,7 @@ fn render_header(
         ),
         Span::styled(
             format!(
-                "tok:-{}/+{} (net {})  ",
+                "tok:{} / +{} (net {})  ",
                 crate::telemetry::format_compact_tokens(snap.telemetry.spend.total_tokens as i64),
                 crate::telemetry::format_compact_tokens(
                     snap.telemetry.impact.estimated_total_saved_tokens as i64
@@ -954,11 +960,12 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &
                     c.agent_id == s.agent_id && (c.status == "active" || c.status == "stale")
                 })
                 .map(|c| {
-                    format!(
-                        "{}[{}]",
-                        c.globs.join(","),
-                        c.mode.chars().next().unwrap_or('?')
-                    )
+                    let mode_ch = c.mode.chars().next().unwrap_or('?');
+                    if c.status == "stale" {
+                        format!("{}[{mode_ch} lapsed]", c.globs.join(","))
+                    } else {
+                        format!("{}[{mode_ch}]", c.globs.join(","))
+                    }
                 })
                 .collect();
             let claim_text = if claims.is_empty() {
@@ -990,7 +997,7 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &
         [
             Constraint::Length(23),
             Constraint::Length(8),
-            Constraint::Length(6),
+            Constraint::Length(8),
             Constraint::Min(12),
         ],
     )
@@ -1900,10 +1907,13 @@ fn status_style(status: &str) -> Style {
 }
 
 fn peer_lag_text(snap: &WatchSnapshot, agent_id: &str) -> String {
-    match snap.cursors.get(agent_id).copied() {
-        Some(cur) if cur >= snap.latest_seq => "ok".to_string(),
-        Some(cur) => format!("-{}", snap.latest_seq - cur),
-        None => "-".to_string(),
+    let unread = snap.unread_counts.get(agent_id).copied().unwrap_or(0);
+    if unread > 0 {
+        format!("{unread} msg")
+    } else if snap.cursors.contains_key(agent_id) {
+        "ok".to_string()
+    } else {
+        "new".to_string()
     }
 }
 
@@ -1914,7 +1924,7 @@ fn unclaimed_dirty_files(snap: &WatchSnapshot) -> Vec<String> {
     let active_globs: Vec<String> = snap
         .claims
         .iter()
-        .filter(|c| c.status == "active" || c.status == "stale")
+        .filter(|c| c.status == "active")
         .flat_map(|c| c.globs.iter().cloned())
         .collect();
     snap.dirty_files

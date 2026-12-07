@@ -1598,7 +1598,7 @@ fn format_output<T: serde::Serialize, F: FnOnce() -> String>(
 fn format_status_md(s: &StatusReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "## parley status\n- Project ID: `{}`\n- Store: `{}` ({})\n- Branch: `{}`\n- Latest seq: `{}`\n- Token Impact: spend `-{}`, brief_saved `+{}`, modeled_saved `+{}`, est_net `{}`\n",
+        "## parley status\n- Project ID: `{}`\n- Store: `{}` ({})\n- Branch: `{}`\n- Latest seq: `{}`\n- Token Impact: spend `{}`, brief_saved `+{}`, modeled_saved `+{}`, est_net `{}`\n",
         s.project_id,
         s.store_dir,
         s.journal_mode,

@@ -126,14 +126,15 @@ fn refresh_entry_read_only(entry: &mut RegistryEntry) {
         return;
     };
     let now = now_utc();
-    let grace = Duration::seconds(600);
+    let cfg = crate::config::Config::load(Some(Path::new(&entry.repo_root))).unwrap_or_default();
+    let _grace = Duration::seconds(cfg.leases.stale_grace_seconds);
     if let Ok(mut stmt) =
-        conn.prepare("SELECT lease_expires_at FROM sessions WHERE status IN ('active', 'stale')")
+        conn.prepare("SELECT lease_expires_at FROM sessions WHERE status = 'active'")
     {
         if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
             entry.active_peers = rows
                 .flatten()
-                .filter(|ts| parse_ts(ts).is_ok_and(|exp| now <= exp + grace))
+                .filter(|ts| parse_ts(ts).is_ok_and(|exp| now <= exp))
                 .count();
         }
     }
