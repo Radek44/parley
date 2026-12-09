@@ -4,7 +4,7 @@ use crate::init::{run_init, InitOptions};
 use crate::mcp::{run_mcp_http_server, run_mcp_server};
 use crate::model::{FactEvidence, VerifiedCommand};
 use crate::setup::{run_global_doctor, run_setup, GlobalDoctorReport, SetupOptions};
-use crate::{DoctorReport, Engine, StatusReport, UpgradeReport};
+use crate::{DoctorReport, Engine, StatusReport, UpgradeOptions, UpgradeReport};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 
@@ -186,9 +186,18 @@ pub struct LogArgs {
 
 #[derive(Debug, Args)]
 pub struct UpgradeArgs {
-    /// Post direct `@agent` and `#all` upgrade warnings naming any outdated live/recent sessions
+    /// Post direct `@agent` and `#all` upgrade warnings naming outdated live/running peers
     #[arg(long)]
     pub notify: bool,
+    /// Preview planned `--notify` recipients without writing messages
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Confirm sending direct warnings when more than 5 recipients would be notified
+    #[arg(long)]
+    pub yes: bool,
+    /// Cap the number of direct upgrade notification recipients
+    #[arg(long)]
+    pub limit: Option<usize>,
     /// Include `left`/`expired` sessions and MCP servers seen within this window (`24h`, `7d`, `all`, or RFC3339)
     #[arg(long, default_value = "24h")]
     pub since: String,
@@ -2192,7 +2201,13 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             format_output(cli.format, &report, || format_doctor_md(&report))
         }
         Commands::Upgrade(args) => {
-            let report = engine.upgrade_report(args.notify, Some(&args.since))?;
+            let report = engine.upgrade_report(&UpgradeOptions {
+                notify: args.notify,
+                dry_run: args.dry_run,
+                yes: args.yes,
+                limit: args.limit,
+                since: Some(args.since),
+            })?;
             format_output(cli.format, &report, || format_upgrade_md(&report))
         }
         Commands::Ingest(args) => {
@@ -2595,6 +2610,25 @@ fn format_upgrade_md(u: &UpgradeReport) -> String {
     }
     if let Some(ref warn) = u.hooks_warning {
         out.push_str(&format!("\n- WARNING: {warn}\n"));
+    }
+    if !u.untracked_mcp_servers.is_empty() {
+        out.push_str(&format!(
+            "\n### Untracked MCP Server Processes ({})\n",
+            u.untracked_mcp_servers.len()
+        ));
+        for p in &u.untracked_mcp_servers {
+            out.push_str(&format!(
+                "- [{}] pid `{}` (started `{}`): `{}`\n",
+                p.status, p.pid, p.started_at, p.command
+            ));
+        }
+    }
+    if u.dry_run && !u.planned_notifications.is_empty() {
+        out.push_str(&format!(
+            "\n- Dry-run `--notify` would warn ({}): {}\n",
+            u.planned_notifications.len(),
+            u.planned_notifications.join(", ")
+        ));
     }
     out
 }

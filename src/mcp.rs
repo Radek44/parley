@@ -785,7 +785,7 @@ fn handle_request(
                         let _ = engine.store.touch_mcp_server(
                             std::process::id(),
                             &state.transport,
-                            aid.as_deref(),
+                            None,
                         );
                         let resp_tokens = serde_json::to_string(&payload)
                             .map(|s| crate::util::estimate_tokens(&s))
@@ -1521,11 +1521,19 @@ fn call_tool(
         }
         if let Some(ref eng) = opened_engine {
             state.last_store_dir = Some(eng.store_dir.clone());
-            let _ = eng.store.touch_mcp_server(
-                std::process::id(),
-                &state.transport,
-                caller_identity.as_ref().map(|(a, _)| a.as_str()),
-            );
+            let explicit_agent = args
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let tracked_agent = if name == "parley_join" || explicit_agent {
+                caller_identity.as_ref().map(|(a, _)| a.as_str())
+            } else {
+                state.bound_agent.as_deref()
+            };
+            let _ = eng
+                .store
+                .touch_mcp_server(std::process::id(), &state.transport, tracked_agent);
         }
         if let Some((ref aid, ref hid)) = caller_identity {
             if state.bound_agent.is_none() {

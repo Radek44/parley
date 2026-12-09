@@ -698,13 +698,14 @@ impl Store {
             );
 
             CREATE TABLE IF NOT EXISTS mcp_servers (
-              pid           INTEGER PRIMARY KEY,
-              transport     TEXT NOT NULL,
-              build_id      TEXT NOT NULL,
-              sweep_version INTEGER,
-              started_at    TEXT NOT NULL,
-              last_seen_at  TEXT NOT NULL,
-              last_agent_id TEXT
+              pid             INTEGER PRIMARY KEY,
+              transport       TEXT NOT NULL,
+              build_id        TEXT NOT NULL,
+              sweep_version   INTEGER,
+              proc_started_at TEXT,
+              started_at      TEXT NOT NULL,
+              last_seen_at    TEXT NOT NULL,
+              last_agent_id   TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_mcp_servers_seen ON mcp_servers(last_seen_at DESC);
 
@@ -770,6 +771,7 @@ impl Store {
         self.ensure_column("sessions", "blocked_reason", "TEXT")?;
         self.ensure_column("sessions", "blocked_since", "TEXT")?;
         self.ensure_column("mcp_servers", "sweep_version", "INTEGER")?;
+        self.ensure_column("mcp_servers", "proc_started_at", "TEXT")?;
         self.ensure_column("messages", "thread_id", "TEXT")?;
         self.ensure_column("messages", "reply_to", "TEXT")?;
         self.ensure_column("handoffs", "dismissed_by", "TEXT")?;
@@ -5601,18 +5603,47 @@ impl Store {
         let build_id = crate::build_version();
         let pid_i = i64::from(pid);
         let sweep_ver = i64::from(crate::SWEEP_RULES_VERSION);
+        let proc_start = crate::util::process_start_token(pid);
         self.conn.execute(
             r#"
-            INSERT INTO mcp_servers (pid, transport, build_id, sweep_version, started_at, last_seen_at, last_agent_id)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
+            INSERT INTO mcp_servers (pid, transport, build_id, sweep_version, proc_started_at, started_at, last_seen_at, last_agent_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
             ON CONFLICT(pid) DO UPDATE SET
               transport = excluded.transport,
               build_id = excluded.build_id,
               sweep_version = excluded.sweep_version,
+              started_at = CASE
+                WHEN mcp_servers.proc_started_at IS NOT NULL
+                 AND excluded.proc_started_at IS NOT NULL
+                 AND mcp_servers.proc_started_at != excluded.proc_started_at
+                THEN excluded.started_at
+                ELSE mcp_servers.started_at
+              END,
+              proc_started_at = CASE
+                WHEN mcp_servers.proc_started_at IS NOT NULL
+                 AND excluded.proc_started_at IS NOT NULL
+                 AND mcp_servers.proc_started_at != excluded.proc_started_at
+                THEN excluded.proc_started_at
+                ELSE COALESCE(mcp_servers.proc_started_at, excluded.proc_started_at)
+              END,
               last_seen_at = excluded.last_seen_at,
-              last_agent_id = COALESCE(excluded.last_agent_id, mcp_servers.last_agent_id)
+              last_agent_id = CASE
+                WHEN mcp_servers.proc_started_at IS NOT NULL
+                 AND excluded.proc_started_at IS NOT NULL
+                 AND mcp_servers.proc_started_at != excluded.proc_started_at
+                THEN excluded.last_agent_id
+                ELSE COALESCE(excluded.last_agent_id, mcp_servers.last_agent_id)
+              END
             "#,
-            params![pid_i, transport, build_id, sweep_ver, now_str, last_agent_id],
+            params![
+                pid_i,
+                transport,
+                build_id,
+                sweep_ver,
+                proc_start,
+                now_str,
+                last_agent_id
+            ],
         )?;
         Ok(())
     }
@@ -5625,10 +5656,33 @@ impl Store {
         Ok(())
     }
 
+    /// Prunes `mcp_servers` rows whose OS process has exited or whose PID was reused.
+    pub fn prune_dead_mcp_servers(&self) -> Result<usize, AppError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT pid, proc_started_at FROM mcp_servers")?;
+        let rows: Vec<(i64, Option<String>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut removed = 0usize;
+        for (pid_i, proc_start) in rows {
+            let alive = u32::try_from(pid_i).is_ok_and(|pid| {
+                crate::util::is_process_alive_with_start(pid, proc_start.as_deref())
+            });
+            if !alive {
+                removed += self
+                    .conn
+                    .execute("DELETE FROM mcp_servers WHERE pid = ?1", params![pid_i])?;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn list_mcp_servers(
         &self,
         since_iso: Option<&str>,
     ) -> Result<Vec<crate::model::McpServerRecord>, AppError> {
+        let _ = self.prune_dead_mcp_servers();
         let current_build = crate::build_version();
         let store_sweep = self
             .stored_sweep_rules_version()
@@ -5677,6 +5731,14 @@ impl Store {
         let _ = self.conn.execute(
             "UPDATE sessions SET build_id = NULL, status = 'expired' WHERE agent_id = ?1",
             params![agent_id],
+        );
+    }
+
+    #[cfg(test)]
+    pub fn set_session_status_for_test(&self, agent_id: &str, status: &str) {
+        let _ = self.conn.execute(
+            "UPDATE sessions SET status = ?2 WHERE agent_id = ?1",
+            params![agent_id, status],
         );
     }
 

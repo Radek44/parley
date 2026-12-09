@@ -420,6 +420,181 @@ fn literal_extension(pattern: &str) -> Option<&str> {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UntrackedMcpProcess {
+    pub pid: u32,
+    pub started_at: String,
+    pub command: String,
+    pub status: String,
+}
+
+/// Parses POSIX `ps` `etime` strings (`[[dd-]hh:]mm:ss`) into elapsed seconds.
+pub fn parse_ps_etime_seconds(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (days, rest) = match trimmed.split_once('-') {
+        Some((d, r)) => (d.trim().parse::<u64>().ok()?, r),
+        None => (0, trimmed),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    match parts.as_slice() {
+        [mm, ss] => {
+            let m: u64 = mm.parse().ok()?;
+            let sec: u64 = ss.parse().ok()?;
+            Some(days * 86400 + m * 60 + sec)
+        }
+        [hh, mm, ss] => {
+            let h: u64 = hh.parse().ok()?;
+            let m: u64 = mm.parse().ok()?;
+            let sec: u64 = ss.parse().ok()?;
+            Some(days * 86400 + h * 3600 + m * 60 + sec)
+        }
+        _ => None,
+    }
+}
+
+/// Returns the OS process start-time token (`ps -p <pid> -o lstart=`) when `pid` is live.
+pub fn process_start_token(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Returns true iff `pid` is alive and (when `expected_start` is known) shares that start token.
+pub fn is_process_alive_with_start(pid: u32, expected_start: Option<&str>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Some(current) = process_start_token(pid) else {
+            return false;
+        };
+        if let Some(exp) = expected_start.map(str::trim).filter(|s| !s.is_empty()) {
+            return current == exp;
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, expected_start);
+        true
+    }
+}
+
+fn is_parley_mcp_command(args: &str) -> bool {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let bin_idx = tokens.iter().position(|tok| {
+        let name = std::path::Path::new(tok)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(tok);
+        name == "parley"
+    });
+    let Some(idx) = bin_idx else {
+        return false;
+    };
+    tokens[idx + 1..].contains(&"mcp")
+}
+
+/// Finds running `parley mcp` processes not present in `tracked_pids` whose start time precedes
+/// `bin_mtime`, reporting them as `pre-tracking`.
+pub fn find_untracked_parley_mcp_processes(
+    bin_mtime: Option<std::time::SystemTime>,
+    tracked_pids: &std::collections::HashSet<u32>,
+    _store_dir: &std::path::Path,
+) -> Vec<UntrackedMcpProcess> {
+    #[cfg(unix)]
+    {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-eo", "pid=,etime=,args="])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let self_pid = std::process::id();
+        let now_sys = std::time::SystemTime::now();
+        let now_dt = chrono::Utc::now();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut results = Vec::new();
+        for line in stdout.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((pid_s, rest)) = trimmed.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let Ok(pid) = pid_s.parse::<u32>() else {
+                continue;
+            };
+            if pid == 0 || pid == self_pid || tracked_pids.contains(&pid) {
+                continue;
+            }
+            let rest = rest.trim_start();
+            let Some((etime_s, cmd)) = rest.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let cmd = cmd.trim();
+            if !is_parley_mcp_command(cmd) {
+                continue;
+            }
+            let Some(elapsed_secs) = parse_ps_etime_seconds(etime_s) else {
+                continue;
+            };
+            let Some(started_sys) =
+                now_sys.checked_sub(std::time::Duration::from_secs(elapsed_secs))
+            else {
+                continue;
+            };
+            if bin_mtime.is_some_and(|bm| started_sys < bm) {
+                let started_dt = now_dt - chrono::Duration::seconds(elapsed_secs as i64);
+                results.push(UntrackedMcpProcess {
+                    pid,
+                    started_at: fmt_ts(started_dt),
+                    command: cmd.to_string(),
+                    status: "pre-tracking".to_string(),
+                });
+            }
+        }
+        results
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (bin_mtime, tracked_pids);
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,5 +737,20 @@ mod tests {
             &globs_a,
             &excl_a
         ));
+    }
+
+    #[test]
+    fn test_parse_ps_etime_seconds() {
+        assert_eq!(parse_ps_etime_seconds("00:45"), Some(45));
+        assert_eq!(parse_ps_etime_seconds("12:30"), Some(12 * 60 + 30));
+        assert_eq!(
+            parse_ps_etime_seconds("02:15:10"),
+            Some(2 * 3600 + 15 * 60 + 10)
+        );
+        assert_eq!(
+            parse_ps_etime_seconds("3-01:02:03"),
+            Some(3 * 86400 + 3600 + 2 * 60 + 3)
+        );
+        assert_eq!(parse_ps_etime_seconds(""), None);
     }
 }

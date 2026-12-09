@@ -8057,6 +8057,14 @@ fn test_upgrade_notify_reaches_left_and_expired_sessions_directly() {
         stdin.flush().unwrap();
         resp.clear();
         reader.read_line(&mut resp).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"parley_brief","arguments":{{"agent_id":"mcp-old","harness":"codex"}}}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        resp.clear();
+        reader.read_line(&mut resp).unwrap();
     }
 
     // 4. On new build 0.5.2, run `parley upgrade --notify`.
@@ -8072,20 +8080,21 @@ fn test_upgrade_notify_reaches_left_and_expired_sessions_directly() {
     let upg: Value = serde_json::from_str(&upg_s).unwrap();
     let outdated = upg["outdated_sessions"].as_array().unwrap();
     assert!(
-        outdated
-            .iter()
-            .any(|s| s["agent_id"] == "agent-a" && s["state"] == "left"),
-        "expected left agent-a in outdated_sessions: {upg}"
+        outdated.iter().any(|s| s["agent_id"] == "agent-a"
+            && s["state"] == "finished"
+            && s["notify_eligible"] == false),
+        "expected left agent-a labelled finished and ineligible for notify: {upg}"
     );
     assert!(
-        outdated
-            .iter()
-            .any(|s| s["agent_id"] == "agent-b" && s["state"] == "expired"),
-        "expected expired agent-b in outdated_sessions: {upg}"
+        outdated.iter().any(|s| s["agent_id"] == "agent-b"
+            && s["state"] == "expired"
+            && s["notify_eligible"] == false),
+        "expected expired agent-b without live server in outdated_sessions: {upg}"
     );
     let notified_agents = upg["notified_agents"].as_array().unwrap();
-    assert!(notified_agents.iter().any(|a| a == "agent-a"));
-    assert!(notified_agents.iter().any(|a| a == "agent-b"));
+    assert!(!notified_agents.iter().any(|a| a == "agent-a"));
+    assert!(!notified_agents.iter().any(|a| a == "agent-b"));
+    assert!(notified_agents.iter().any(|a| a == "mcp-old"));
     assert!(
         upg["mcp_servers"]
             .as_array()
@@ -8095,7 +8104,7 @@ fn test_upgrade_notify_reaches_left_and_expired_sessions_directly() {
         "expected outdated MCP server PID in upgrade report: {upg}"
     );
 
-    // Markdown output shows MCP Server Processes and never labels anything as `unknown`.
+    // Markdown output shows MCP Server Processes and labels finished sessions clearly.
     let (c, upg_md, _) = run_parley_env(
         repo,
         &["upgrade"],
@@ -8106,17 +8115,17 @@ fn test_upgrade_notify_reaches_left_and_expired_sessions_directly() {
     );
     assert_eq!(c, 0);
     assert!(upg_md.contains("MCP Server Processes"), "md={upg_md}");
-    assert!(upg_md.contains("left"), "md={upg_md}");
+    assert!(upg_md.contains("finished"), "md={upg_md}");
     assert!(upg_md.contains("expired"), "md={upg_md}");
 
-    // 5. Agent A comes back with a tightly budgeted delta brief and sees the direct warning!
-    let (c, brief_a_s, err) = run_parley_env(
+    // 5. `mcp-old` comes back with a tightly budgeted delta brief and sees the direct warning!
+    let (c, brief_m_s, err) = run_parley_env(
         repo,
         &[
             "--format",
             "json",
             "--agent",
-            "agent-a",
+            "mcp-old",
             "brief",
             "--mode",
             "delta",
@@ -8128,19 +8137,19 @@ fn test_upgrade_notify_reaches_left_and_expired_sessions_directly() {
             ("PARLEY_BUILD_RANK", "0001"),
         ],
     );
-    assert_eq!(c, 0, "agent-a brief failed: {err}");
-    let brief_a: Value = serde_json::from_str(&brief_a_s).unwrap();
+    assert_eq!(c, 0, "mcp-old brief failed: {err}");
+    let brief_m: Value = serde_json::from_str(&brief_m_s).unwrap();
     assert!(
-        brief_a["unread_messages"]
+        brief_m["unread_messages"]
             .as_array()
             .unwrap()
             .iter()
             .any(|m| {
                 m["kind"] == "warning"
-                    && m["to"].as_array().unwrap().iter().any(|t| t == "@agent-a")
+                    && m["to"].as_array().unwrap().iter().any(|t| t == "@mcp-old")
                     && m["body"].as_str().unwrap().contains("0.5.2 (new22222)")
             }),
-        "expected direct @agent-a upgrade warning in bounded delta brief: {brief_a}"
+        "expected direct @mcp-old upgrade warning in bounded delta brief: {brief_m}"
     );
 
     // Closing stdio removes the MCP server PID row cleanly.
@@ -8588,4 +8597,170 @@ fn test_state_based_lost_claim_warnings_and_previous_holder_notice() {
             .any(|w| w["kind"] == "claim_expired"),
         "lost-claim warning should not repeat after ack: {brief2}"
     );
+}
+
+#[test]
+fn test_upgrade_notify_20_finished_workers_single_live_server_dry_run_and_cap() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let dir = TempDir::new().unwrap();
+    let repo_pb = init_plain_repo(&dir);
+    let repo = repo_pb.as_path();
+    let old_env = [
+        ("PARLEY_BUILD_ID", "0.5.2 (build-n)"),
+        ("PARLEY_BUILD_RANK", "0001"),
+    ];
+    let new_env = [
+        ("PARLEY_BUILD_ID", "0.5.3 (build-n1)"),
+        ("PARLEY_BUILD_RANK", "0002"),
+    ];
+
+    // 1. 20 workers join and leave on build N.
+    for i in 1..=20 {
+        let aid = format!("worker-{i:02}");
+        let (c, _, err) = run_parley_env(repo, &["--agent", &aid, "join"], &old_env);
+        assert_eq!(c, 0, "worker join failed: {err}");
+        let (c, _, err) = run_parley_env(repo, &["--agent", &aid, "leave"], &old_env);
+        assert_eq!(c, 0, "worker leave failed: {err}");
+    }
+
+    // 2. Start MCP server before `parley enable` so `initialize` does not auto-join, then enable
+    //    the repo and call `tools/list`: `mcp_servers` row must have `last_agent_id = null`.
+    let mut mcp_child = Command::new(bin())
+        .current_dir(repo)
+        .args(["mcp", "--no-auto-upgrade"])
+        .env("PARLEY_BUILD_ID", "0.5.2 (build-n)")
+        .env("PARLEY_BUILD_RANK", "0001")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn old mcp server");
+    let mut stdin = mcp_child.stdin.take().unwrap();
+    let mut reader = BufReader::new(mcp_child.stdout.take().unwrap());
+    let mut line = String::new();
+
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    reader.read_line(&mut line).unwrap();
+
+    let (c, _, err) = run_parley_env(repo, &["enable"], &old_env);
+    assert_eq!(c, 0, "enable failed: {err}");
+
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+
+    let (c, st_before_s, _) = run_parley(repo, &["--format", "json", "status"]);
+    assert_eq!(c, 0);
+    let st_before: Value = serde_json::from_str(&st_before_s).unwrap();
+    let srv_row = st_before["mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["pid"] == mcp_child.id())
+        .unwrap();
+    assert!(
+        srv_row.get("last_agent_id").is_none() || srv_row["last_agent_id"].is_null(),
+        "tools/list must not set last_agent_id: {srv_row}"
+    );
+
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"parley_brief","arguments":{{"agent_id":"keeper","harness":"codex"}}}}}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let rpc3: Value = serde_json::from_str(&line).unwrap();
+    assert_ne!(
+        rpc3["result"]["isError"],
+        serde_json::json!(true),
+        "parley_brief failed: {rpc3}"
+    );
+
+    let (c, _, err) = run_parley_env(repo, &["--agent", "keeper", "leave"], &old_env);
+    assert_eq!(c, 0, "keeper leave failed: {err}");
+
+    // 3. On build N+1, `upgrade --notify` messages ONLY `keeper`, while the 20 left workers
+    //    stay in the report labelled `finished` and receive 0 notifications.
+    let (c, upg_s, err) =
+        run_parley_env(repo, &["--format", "json", "upgrade", "--notify"], &new_env);
+    assert_eq!(c, 0, "upgrade --notify failed: {err}");
+    let upg: Value = serde_json::from_str(&upg_s).unwrap();
+    assert_eq!(upg["notified_agents"], serde_json::json!(["keeper"]));
+    let outdated = upg["outdated_sessions"].as_array().unwrap();
+    assert_eq!(
+        outdated
+            .iter()
+            .filter(|s| s["state"] == "finished" && s["notify_eligible"] == false)
+            .count(),
+        20,
+        "expected all 20 left workers labelled finished: {upg}"
+    );
+
+    // 4. Kill MCP server abruptly (SIGKILL) -> next `status` prunes dead mcp_servers row via PID/lstart check!
+    drop(stdin);
+    let _ = mcp_child.kill();
+    let _ = mcp_child.wait();
+    let (c, st_after_s, _) = run_parley(repo, &["--format", "json", "status"]);
+    assert_eq!(c, 0);
+    let st_after: Value = serde_json::from_str(&st_after_s).unwrap();
+    assert!(
+        st_after["mcp_servers"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "expected killed MCP server row pruned automatically: {st_after}"
+    );
+
+    // 5. >5 live outdated sessions require `--yes` or `--limit N`, and `--dry-run` sends 0 messages.
+    for i in 1..=6 {
+        let aid = format!("live-old-{i:02}");
+        let (c, _, err) = run_parley_env(repo, &["--agent", &aid, "join"], &old_env);
+        assert_eq!(c, 0, "live-old join failed: {err}");
+    }
+    let (c, dry_s, err) = run_parley_env(
+        repo,
+        &["--format", "json", "upgrade", "--notify", "--dry-run"],
+        &new_env,
+    );
+    assert_eq!(c, 0, "upgrade --notify --dry-run failed: {err}");
+    let dry: Value = serde_json::from_str(&dry_s).unwrap();
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["notified"], false);
+    assert_eq!(dry["planned_notifications"].as_array().unwrap().len(), 6);
+
+    let (c, _, cap_err) = run_parley_env(repo, &["upgrade", "--notify"], &new_env);
+    assert_ne!(c, 0, "expected cap failure above 5 without --yes/--limit");
+    assert!(cap_err.contains("--yes") && cap_err.contains("--limit"));
+
+    let (c, lim_s, err) = run_parley_env(
+        repo,
+        &["--format", "json", "upgrade", "--notify", "--limit", "2"],
+        &new_env,
+    );
+    assert_eq!(c, 0, "upgrade --notify --limit 2 failed: {err}");
+    let lim: Value = serde_json::from_str(&lim_s).unwrap();
+    assert_eq!(lim["notified"], true);
+    assert_eq!(lim["notified_agents"].as_array().unwrap().len(), 2);
+
+    let (c, yes_s, err) = run_parley_env(
+        repo,
+        &["--format", "json", "upgrade", "--notify", "--yes"],
+        &new_env,
+    );
+    assert_eq!(c, 0, "upgrade --notify --yes failed: {err}");
+    let yes: Value = serde_json::from_str(&yes_s).unwrap();
+    assert_eq!(yes["notified"], true);
+    assert_eq!(yes["notified_agents"].as_array().unwrap().len(), 6);
 }
