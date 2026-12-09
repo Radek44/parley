@@ -375,8 +375,14 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
                 .as_deref()
                 .map(|t| format!(" thread={t}"))
                 .unwrap_or_default();
+            let tags = crate::brief::format_msg_correction_tags(
+                &m.corrects,
+                &m.retracts,
+                m.corrected_by,
+                m.retracted_by,
+            );
             out.push_str(&format!(
-                "- [#{} {}{}] **{}** -> `{}`: {}\n",
+                "- [#{} {}{}] **{}** -> `{}`: {}{tags}\n",
                 m.seq,
                 m.kind,
                 thread,
@@ -885,7 +891,7 @@ fn handle_key(
                     Some("human"),
                     Some("human"),
                     to,
-                    "note".to_string(),
+                    "info".to_string(),
                     body,
                     Vec::new(),
                     thread_id,
@@ -1771,8 +1777,16 @@ fn render_conversations(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, sta
         };
         for m in msgs {
             detail_lines.push(format_message_header_line(m, &snap.project_id));
+            let superseded = m.corrected_by.is_some() || m.retracted_by.is_some();
             for body_line in m.body.lines() {
-                detail_lines.push(Line::from(format!("  {body_line}")));
+                if superseded {
+                    detail_lines.push(Line::from(Span::styled(
+                        format!("  {body_line}"),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                } else {
+                    detail_lines.push(Line::from(format!("  {body_line}")));
+                }
             }
             detail_lines.push(Line::from(""));
         }
@@ -2783,7 +2797,7 @@ fn format_message_header_line(m: &Message, project_id: &str) -> Line<'static> {
             })
             .collect::<Vec<_>>()
             .join(",");
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             format!("#{} ", m.seq),
             Style::default()
@@ -2802,7 +2816,34 @@ fn format_message_header_line(m: &Message, project_id: &str) -> Line<'static> {
             format!("{from} -> {to}"),
             Style::default().add_modifier(Modifier::BOLD),
         ),
-    ])
+    ];
+    if !m.corrects.is_empty() {
+        let seqs: Vec<String> = m.corrects.iter().map(|s| format!("#{s}")).collect();
+        spans.push(Span::styled(
+            format!(" [corrects {}]", seqs.join(",")),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+    if !m.retracts.is_empty() {
+        let seqs: Vec<String> = m.retracts.iter().map(|s| format!("#{s}")).collect();
+        spans.push(Span::styled(
+            format!(" [retracts {}]", seqs.join(",")),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if let Some(c) = m.corrected_by {
+        spans.push(Span::styled(
+            format!(" [corrected by #{c}]"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if let Some(r) = m.retracted_by {
+        spans.push(Span::styled(
+            format!(" [retracted by #{r}]"),
+            Style::default().fg(Color::Red),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn status_style(status: &str) -> Style {

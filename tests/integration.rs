@@ -9592,3 +9592,293 @@ fn test_external_action_receipts_planned_overlap_warnings_and_timeline() {
     let status = child.wait().unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn test_message_corrections_and_retractions_cli_brief_watch_and_mcp() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_plain_repo(&dir);
+    let (c, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(c, 0, "enable failed: {err}");
+
+    let (c, _, err) = run_parley(&repo, &["--agent", "alice", "join", "--summary", "Sender"]);
+    assert_eq!(c, 0, "alice join failed: {err}");
+    let (c, _, err) = run_parley(
+        &repo,
+        &["--agent", "bob", "join", "--summary", "Early reader"],
+    );
+    assert_eq!(c, 0, "bob join failed: {err}");
+
+    // Alice sends two broadcast/threaded messages and an open question.
+    let (c, m1_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "alice",
+            "msg",
+            "--to",
+            "#all",
+            "--thread",
+            "repro",
+            "--format",
+            "json",
+            "Initial repro on port 8080",
+        ],
+    );
+    assert_eq!(c, 0, "m1 failed: {err}");
+    let m1: Value = serde_json::from_str(&m1_s).unwrap();
+    let seq1 = m1["seq"].as_i64().unwrap();
+    let id1 = m1["id"].as_str().unwrap().to_string();
+
+    let (c, m2_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "alice",
+            "msg",
+            "--to",
+            "@bob",
+            "--thread",
+            "repro",
+            "--format",
+            "json",
+            "Secondary detail: env FOO=1",
+        ],
+    );
+    assert_eq!(c, 0, "m2 failed: {err}");
+    let m2: Value = serde_json::from_str(&m2_s).unwrap();
+    let seq2 = m2["seq"].as_i64().unwrap();
+
+    let (c, q1_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "alice",
+            "msg",
+            "--to",
+            "@bob",
+            "--kind",
+            "question",
+            "--format",
+            "json",
+            "Should I deploy now?",
+        ],
+    );
+    assert_eq!(c, 0, "q1 failed: {err}");
+    let q1: Value = serde_json::from_str(&q1_s).unwrap();
+    let q_seq = q1["seq"].as_i64().unwrap();
+
+    // Bob reads & acks all 3 messages before Alice corrects/retracts them.
+    let (c, bob_b1_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent", "bob", "brief", "--mode", "full", "--ack", "--format", "json",
+        ],
+    );
+    assert_eq!(c, 0, "bob initial brief failed: {err}");
+    let bob_b1: Value = serde_json::from_str(&bob_b1_s).unwrap();
+    assert_eq!(bob_b1["unread_messages"].as_array().unwrap().len(), 3);
+    assert_eq!(bob_b1["open_questions"].as_array().unwrap().len(), 1);
+
+    // Ownership enforcement: Bob cannot correct or retract Alice's messages.
+    let (c_bad, _, err_bad) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "bob",
+            "msg",
+            "--corrects",
+            &seq1.to_string(),
+            "Spoofed fix",
+        ],
+    );
+    assert_ne!(c_bad, 0, "expected ownership rejection");
+    assert!(
+        err_bad.contains("only the original sender"),
+        "unexpected ownership error: {err_bad}"
+    );
+
+    // Alice corrects m1 (by ULID id) and m2 (by seq) with repeatable --corrects and no explicit --to.
+    let (c, corr_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "alice",
+            "msg",
+            "--corrects",
+            &id1,
+            "--corrects",
+            &seq2.to_string(),
+            "--format",
+            "json",
+            "Corrected repro: use port 9090 with FOO=2",
+        ],
+    );
+    assert_eq!(c, 0, "alice correction failed: {err}");
+    let corr: Value = serde_json::from_str(&corr_s).unwrap();
+    let corr_seq = corr["seq"].as_i64().unwrap();
+    assert_eq!(corr["thread_id"], "repro");
+    assert_eq!(corr["corrects"], json!([seq1, seq2]));
+
+    // Alice retracts q1 with no body text.
+    let (c, ret_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "alice",
+            "msg",
+            "--retracts",
+            &q_seq.to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(c, 0, "alice retract failed: {err}");
+    let ret: Value = serde_json::from_str(&ret_s).unwrap();
+    let ret_seq = ret["seq"].as_i64().unwrap();
+    assert_eq!(ret["retracts"], json!([q_seq]));
+
+    // Bob (whose cursor already passed the originals) receives both updates in delta brief,
+    // and retracted q1 is removed from open_questions.
+    let (c, bob_b2_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent", "bob", "brief", "--mode", "delta", "--ack", "--format", "json",
+        ],
+    );
+    assert_eq!(c, 0, "bob delta brief failed: {err}");
+    let bob_b2: Value = serde_json::from_str(&bob_b2_s).unwrap();
+    let bob_msgs = bob_b2["unread_messages"].as_array().unwrap();
+    assert!(
+        bob_msgs
+            .iter()
+            .any(|m| m["seq"] == corr_seq && m["corrects"] == json!([seq1, seq2])),
+        "bob missing correction message: {bob_b2}"
+    );
+    assert!(
+        bob_msgs
+            .iter()
+            .any(|m| m["seq"] == ret_seq && m["retracts"] == json!([q_seq])),
+        "bob missing retraction message: {bob_b2}"
+    );
+    assert!(
+        bob_b2
+            .get("open_questions")
+            .and_then(|v| v.as_array())
+            .is_none_or(|arr| arr.iter().all(|q| q["seq"] != q_seq)),
+        "retracted question should be excluded from open_questions: {bob_b2}"
+    );
+
+    // Fresh peer Carol sees the originals folded away under the correction/retraction.
+    let (c, carol_b_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent", "carol", "brief", "--mode", "full", "--ack", "--format", "json",
+        ],
+    );
+    assert_eq!(c, 0, "carol brief failed: {err}");
+    let carol_b: Value = serde_json::from_str(&carol_b_s).unwrap();
+    let carol_seqs: Vec<i64> = carol_b["unread_messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["seq"].as_i64().unwrap())
+        .collect();
+    assert!(
+        !carol_seqs.contains(&seq1) && !carol_seqs.contains(&q_seq),
+        "expected superseded #seq1 and retracted #q_seq to be folded for fresh peer: {carol_b}"
+    );
+    assert!(
+        carol_seqs.contains(&corr_seq),
+        "expected correction seq in fresh peer brief: {carol_b}"
+    );
+
+    // `parley watch --once` (JSON + Markdown) exposes links & markers cleanly.
+    let (c, watch_json_s, err) = run_parley(&repo, &["--format", "json", "watch", "--once"]);
+    assert_eq!(c, 0, "watch json failed: {err}");
+    let watch_json: Value = serde_json::from_str(&watch_json_s).unwrap();
+    let w_msgs = watch_json["messages"].as_array().unwrap();
+    let w_m1 = w_msgs.iter().find(|m| m["seq"] == seq1).unwrap();
+    assert_eq!(w_m1["corrected_by"], corr_seq);
+    let w_q1 = w_msgs.iter().find(|m| m["seq"] == q_seq).unwrap();
+    assert_eq!(w_q1["retracted_by"], ret_seq);
+
+    let (c, watch_md, err) = run_parley(&repo, &["watch", "--once"]);
+    assert_eq!(c, 0, "watch md failed: {err}");
+    assert!(
+        watch_md.contains(&format!("[corrected by #{corr_seq}]")),
+        "missing corrected-by marker in watch md: {watch_md}"
+    );
+    assert!(
+        watch_md.contains(&format!("[retracted by #{ret_seq}]")),
+        "missing retracted-by marker in watch md: {watch_md}"
+    );
+    assert!(
+        watch_md.contains(&format!("(corrects #{seq1}, #{seq2})")),
+        "missing corrects tag in watch md: {watch_md}"
+    );
+
+    // MCP `parley_message` supports `corrects` & `retracts` (integer and string targets).
+    let mut child = Command::new(bin())
+        .current_dir(&repo)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .args(["--agent", "alice", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_message",
+                "arguments": {
+                    "corrects": [corr_seq],
+                    "body": "Final MCP fix: port 9091"
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let mcp_corr: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(mcp_corr["result"]["isError"], false, "mcp corr: {mcp_corr}");
+    assert_eq!(
+        mcp_corr["result"]["structuredContent"]["corrects"],
+        json!([corr_seq])
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}

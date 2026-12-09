@@ -307,6 +307,14 @@ pub struct Message {
     pub thread_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrects: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retracts: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrected_by: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracted_by: Option<i64>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -482,6 +490,14 @@ pub struct BriefMessage {
     pub thread_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrects: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retracts: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrected_by: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracted_by: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
