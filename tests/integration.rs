@@ -911,7 +911,7 @@ fn test_stdio_mcp_server_end_to_end() {
         }),
     );
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
 
     let brief_resp = send_and_recv(
         &mut stdin,
@@ -9271,6 +9271,257 @@ fn test_board_task_notes_unattended_leave_task_and_mcp() {
         board_resp["result"]["structuredContent"]["columns"][0]["entries"][0]["latest_note"]
             ["author"],
         "mcp-coord"
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn test_external_action_receipts_planned_overlap_warnings_and_timeline() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_plain_repo(&dir);
+    let (c, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(c, 0, "enable failed: {err}");
+
+    // Owner holds claim and PR-backed task T-PR38, advances cursor.
+    let (c, _, err) = run_parley(
+        &repo,
+        &["--agent", "owner", "join", "--summary", "PR owner"],
+    );
+    assert_eq!(c, 0, "owner join failed: {err}");
+    let (c, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "owner",
+            "claim",
+            "src/**",
+            "--intent",
+            "Working on PR 38",
+        ],
+    );
+    assert_eq!(c, 0, "owner claim failed: {err}");
+    let (c, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "owner",
+            "task",
+            "add",
+            "--id",
+            "T-PR38",
+            "--title",
+            "PR 38 work",
+            "--status",
+            "in_progress",
+            "--owner",
+            "owner",
+            "--url",
+            "https://github.com/org/repo/pull/38",
+            "--scope",
+            "src/lib.rs",
+        ],
+    );
+    assert_eq!(c, 0, "task add failed: {err}");
+    let (c, _, err) = run_parley(&repo, &["--agent", "owner", "brief", "--ack"]);
+    assert_eq!(c, 0, "owner brief ack failed: {err}");
+
+    // Peer records a planned intent overlapping T-PR38 / owner's claim.
+    let (c, plan_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "reviewer",
+            "act",
+            "pr-edit",
+            "pr:38",
+            "--planned",
+            "--note",
+            "applying review fix",
+            "--by-request",
+            "@owner",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(c, 0, "planned act failed: {err}");
+    let plan_v: Value = serde_json::from_str(&plan_s).unwrap();
+    let planned_id = plan_v["action"]["id"].as_str().unwrap().to_string();
+    assert_eq!(plan_v["action"]["status"], "planned");
+    let warnings = plan_v["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("owner")),
+        "expected overlap warning referencing owner claim: {plan_v}"
+    );
+
+    // Peer completes the action -> closes planned row cleanly.
+    let (c, rec_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "reviewer",
+            "act",
+            "pr-edit",
+            "pr:38",
+            "--sha",
+            "abc1234",
+            "--note",
+            "applied review fix",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(c, 0, "recorded act failed: {err}");
+    let rec_v: Value = serde_json::from_str(&rec_s).unwrap();
+    assert_eq!(rec_v["action"]["status"], "recorded");
+    assert_eq!(rec_v["action"]["sha"], "abc1234");
+    let closed_ids = rec_v["closed_planned_ids"].as_array().unwrap();
+    assert!(
+        closed_ids.iter().any(|v| v.as_str() == Some(&planned_id)),
+        "expected planned id {planned_id} to be auto-closed: {rec_v}"
+    );
+
+    // Owner delta brief sees direct overlap warning message + recent_actions.
+    let (c, owner_brief_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent", "owner", "brief", "--mode", "delta", "--ack", "--format", "json",
+        ],
+    );
+    assert_eq!(c, 0, "owner delta brief failed: {err}");
+    let owner_brief: Value = serde_json::from_str(&owner_brief_s).unwrap();
+    let msgs = owner_brief["unread_messages"].as_array().unwrap();
+    assert!(
+        msgs.iter().any(|m| {
+            m["kind"] == "warning" && m["body"].as_str().unwrap_or("").contains("pr:38")
+        }),
+        "expected direct warning message for pr:38 overlap: {owner_brief}"
+    );
+    let brief_actions = owner_brief["recent_actions"].as_array().unwrap();
+    assert_eq!(brief_actions.len(), 2, "brief actions: {owner_brief}");
+    assert_eq!(brief_actions[0]["id"], planned_id);
+    assert_eq!(brief_actions[0]["status"], "completed");
+    assert_eq!(brief_actions[1]["status"], "recorded");
+
+    // Chronological ASC timeline on `status --target <PR URL>` matches `pr:38`.
+    let (c, status_s, err) = run_parley(
+        &repo,
+        &[
+            "status",
+            "--target",
+            "https://github.com/org/repo/pull/38",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(c, 0, "status --target failed: {err}");
+    let status_v: Value = serde_json::from_str(&status_s).unwrap();
+    let st_actions = status_v["recent_actions"].as_array().unwrap();
+    assert_eq!(st_actions.len(), 2);
+    assert!(
+        st_actions[0]["seq"].as_i64().unwrap() < st_actions[1]["seq"].as_i64().unwrap(),
+        "expected ascending seq order for target timeline: {status_v}"
+    );
+
+    // MCP parley_act (record + list) over stdio JSON-RPC.
+    let mut child = Command::new(bin())
+        .current_dir(&repo)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .args(["--agent", "mcp-releaser", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_act",
+                "arguments": {
+                    "action": "record",
+                    "kind": "pr-merge",
+                    "target": "https://github.com/org/repo/pull/38",
+                    "sha": "def5678",
+                    "note": "Merged via MCP"
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let act_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(act_resp["result"]["isError"], false, "mcp act: {act_resp}");
+    assert_eq!(
+        act_resp["result"]["structuredContent"]["action"]["kind"],
+        "pr-merge"
+    );
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_act",
+                "arguments": {
+                    "action": "list",
+                    "target": "pr:38"
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let list_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        list_resp["result"]["isError"], false,
+        "mcp act list: {list_resp}"
+    );
+    assert_eq!(
+        list_resp["result"]["structuredContent"]["actions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
     );
 
     drop(stdin);

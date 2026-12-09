@@ -3,9 +3,9 @@ use crate::durable;
 use crate::error::AppError;
 use crate::git::{changed_files_since_commit, worktree_dirty_paths, GitContext};
 use crate::model::{
-    BriefBoardSummary, BriefFact, BriefHandoff, BriefMessage, BriefProposal, BriefResponse,
-    BriefTask, Claim, ClaimSummary, Conflict, DocRef, Fact, Message, PeerSummary, Proposal,
-    RealityWarning, Session, Task,
+    ActionRecord, BriefBoardSummary, BriefFact, BriefHandoff, BriefMessage, BriefProposal,
+    BriefResponse, BriefTask, Claim, ClaimSummary, Conflict, DocRef, Fact, Message, PeerSummary,
+    Proposal, RealityWarning, Session, Task,
 };
 use crate::store::Store;
 use crate::util::{
@@ -343,6 +343,7 @@ pub fn build_brief_with_meta(
     let mut board_total_open: usize = 0;
     let mut board_unattended: usize = 0;
     let mut changed_since_cursor: Vec<BriefTask> = Vec::new();
+    let mut action_targets: Vec<String> = caller_globs.clone();
     for t in all_tasks_raw {
         let changed_recent = changed_task_ids.contains(&t.id);
         let is_done = t.status == "done" || t.status == "cancelled";
@@ -368,6 +369,18 @@ pub fn build_brief_with_meta(
         }
         let is_incoming = !is_done && is_incoming_request_for(&t, &req.agent_id, &caller_globs);
         let is_mine = !is_done && t.owner.as_deref() == Some(req.agent_id.as_str());
+        if is_mine || is_incoming {
+            if let Some(ref u) = t.url {
+                if !action_targets.contains(u) {
+                    action_targets.push(u.clone());
+                }
+            }
+            for s in &t.scope {
+                if !action_targets.contains(s) {
+                    action_targets.push(s.clone());
+                }
+            }
+        }
         let bt = BriefTask {
             id: t.id,
             kind: t.kind,
@@ -410,6 +423,21 @@ pub fn build_brief_with_meta(
         })
     } else {
         None
+    };
+    for a in store.list_actions(None, 50)? {
+        if a.actor == req.agent_id && !action_targets.contains(&a.target) {
+            action_targets.push(a.target);
+        }
+    }
+    let actions_since = if mode == "delta" && cursor > 0 {
+        cursor
+    } else {
+        0
+    };
+    let recent_actions: Vec<ActionRecord> = if action_targets.is_empty() {
+        Vec::new()
+    } else {
+        store.list_actions_for_targets(&action_targets, actions_since, 10)?
     };
     let exposed_done_tasks_count = if mode == "full" || cursor == 0 {
         done_tasks_count
@@ -608,6 +636,7 @@ pub fn build_brief_with_meta(
         superseded_handoffs_for_me,
         incoming_requests: Vec::new(),
         board_summary,
+        recent_actions,
         tasks: Vec::new(),
         done_tasks_count: exposed_done_tasks_count,
         facts: Vec::new(),
@@ -849,6 +878,7 @@ pub fn build_brief_with_meta(
             .board_summary
             .as_ref()
             .is_none_or(|b| b.changed_since_cursor.is_empty())
+        && resp.recent_actions.is_empty()
         && resp.reality_warnings.is_empty();
     let is_no_change = empty_brief
         && cursor > 0
@@ -1482,6 +1512,39 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
             out.push_str(&format!(
                 "- [changed] `{}` [{}] **{}** (owner: {owner}{unatt_tag}){note}\n",
                 t.id, t.status, t.title
+            ));
+        }
+    }
+
+    if !b.recent_actions.is_empty() {
+        out.push_str(&format!(
+            "\n### Recent External Actions ({})\n",
+            b.recent_actions.len()
+        ));
+        for a in &b.recent_actions {
+            let tag = if a.status == "planned" {
+                " [planned]"
+            } else {
+                ""
+            };
+            let sha = a
+                .sha
+                .as_deref()
+                .map(|s| format!(" sha={s}"))
+                .unwrap_or_default();
+            let req_note = a
+                .by_request
+                .as_deref()
+                .map(|r| format!(" by_request={r}"))
+                .unwrap_or_default();
+            let note = a
+                .note
+                .as_deref()
+                .map(|n| format!(" — {n}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `#{}` `{}` on `{}` by `{}`{tag}{sha}{req_note}{note}\n",
+                a.seq, a.kind, a.target, a.actor
             ));
         }
     }
