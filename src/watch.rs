@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::model::{Handoff, Message, Proposal, Session, Task};
+use crate::model::{ActionRecord, BoardEntry, Handoff, Message, Proposal, Session, Task};
 use crate::util::path_matches_globs_with_exclusions;
 use crate::WatchSnapshot;
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -20,7 +20,14 @@ use std::io::{self, Stdout};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const TAB_LABELS: [&str; 5] = ["Overview", "Chat", "Proposals", "Tasks", "Activity"];
+const TAB_LABELS: [&str; 6] = [
+    "Overview",
+    "Board",
+    "Actions",
+    "Chat",
+    "Proposals",
+    "Activity",
+];
 
 const SEL_STYLE: Style = Style::new()
     .bg(Color::Blue)
@@ -61,12 +68,31 @@ struct ThreadGroup<'a> {
     messages: Vec<&'a Message>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InputMode {
+    Normal,
+    Filter,
+    ComposeMessage { target: String },
+    AddTaskNote { task_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UiAction {
+    None,
+    Quit,
+    SubmitMessage { target: String, body: String },
+    SubmitTaskNote { task_id: String, body: String },
+}
+
 struct WatchState {
     tab: usize,
-    selected: [usize; 5],
+    selected: [usize; 6],
     detail_scroll: u16,
     show_inactive: bool,
     newest_first: bool,
+    filter_query: String,
+    input_buf: String,
+    input_mode: InputMode,
     toast: Option<(String, Instant)>,
     last_refresh: Instant,
 }
@@ -75,10 +101,13 @@ impl WatchState {
     fn new() -> Self {
         Self {
             tab: 0,
-            selected: [0; 5],
+            selected: [0; 6],
             detail_scroll: 0,
             show_inactive: false,
             newest_first: true,
+            filter_query: String::new(),
+            input_buf: String::new(),
+            input_mode: InputMode::Normal,
             toast: None,
             last_refresh: Instant::now(),
         }
@@ -368,6 +397,106 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
         }
     }
 
+    if snap.board.total_open > 0 || !snap.board.columns.is_empty() {
+        let cols: Vec<String> = snap
+            .board
+            .counts
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let unatt = if snap.board.unattended_count > 0 {
+            format!(", {} unattended", snap.board.unattended_count)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "\n### Task Board ({} open{unatt}: {})\n",
+            snap.board.total_open,
+            if cols.is_empty() {
+                "none".to_string()
+            } else {
+                cols.join(", ")
+            }
+        ));
+        for col in &snap.board.columns {
+            for e in &col.entries {
+                if col.status == "done" || col.status == "cancelled" {
+                    continue;
+                }
+                let owner = e.task.owner.as_deref().unwrap_or("unassigned");
+                let unatt_badge = if e.unattended { " [UNATTENDED]" } else { "" };
+                let note = e
+                    .latest_note
+                    .as_ref()
+                    .map(|n| format!(" — {}: {}", n.author, n.body))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- `{}` [{}] **{}** (owner: {owner}{unatt_badge}){note}\n",
+                    e.task.id, col.status, e.task.title
+                ));
+            }
+        }
+    }
+
+    if !snap.recent_actions.is_empty() {
+        out.push_str(&format!(
+            "\n### Recent External Actions ({})\n",
+            snap.recent_actions.len()
+        ));
+        for a in snap.recent_actions.iter().take(15) {
+            let tag = if a.status == "planned" {
+                " [planned]"
+            } else {
+                ""
+            };
+            let sha = a
+                .sha
+                .as_deref()
+                .map(|s| format!(" sha={s}"))
+                .unwrap_or_default();
+            let note = a
+                .note
+                .as_deref()
+                .map(|n| format!(" — {n}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `#{}` `{}` on `{}` by **{}**{tag}{sha}{note}\n",
+                a.seq, a.kind, a.target, a.actor
+            ));
+        }
+    }
+
+    if !snap.mcp_servers.is_empty() {
+        let outdated_cnt = snap.mcp_servers.iter().filter(|s| !s.up_to_date).count();
+        out.push_str(&format!(
+            "\n### Live MCP Servers ({}, {} outdated)\n",
+            snap.mcp_servers.len(),
+            outdated_cnt
+        ));
+        for srv in &snap.mcp_servers {
+            let tag = if srv.up_to_date {
+                "current"
+            } else {
+                "OUTDATED"
+            };
+            out.push_str(&format!(
+                "- pid `{}` ({}, {}, build `{}`): last_agent=`{}`\n",
+                srv.pid,
+                srv.transport,
+                tag,
+                srv.build_id,
+                srv.last_agent_id.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+
+    if !snap.missing_claude_hooks.is_empty() {
+        out.push_str(&format!(
+            "\n> WARNING: Claude hooks partial (missing: {}). Run `parley setup --hooks-only`.\n",
+            snap.missing_claude_hooks.join(", ")
+        ));
+    }
+
     out
 }
 
@@ -633,12 +762,153 @@ fn draw_lobby_ui(
     f.render_widget(footer, chunks[2]);
 }
 
+fn apply_input_key(state: &mut WatchState, key: KeyEvent) -> UiAction {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
+        return UiAction::Quit;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('u')) {
+        state.input_buf.clear();
+        if state.input_mode == InputMode::Filter {
+            state.filter_query.clear();
+        }
+        return UiAction::None;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            if state.input_mode == InputMode::Filter {
+                state.filter_query.clear();
+            }
+            state.input_mode = InputMode::Normal;
+            state.input_buf.clear();
+            UiAction::None
+        }
+        KeyCode::Enter => {
+            let text = state.input_buf.trim().to_string();
+            let mode = std::mem::replace(&mut state.input_mode, InputMode::Normal);
+            state.input_buf.clear();
+            match mode {
+                InputMode::Filter => {
+                    state.filter_query = text;
+                    UiAction::None
+                }
+                InputMode::ComposeMessage { target } => {
+                    if text.is_empty() {
+                        UiAction::None
+                    } else {
+                        UiAction::SubmitMessage { target, body: text }
+                    }
+                }
+                InputMode::AddTaskNote { task_id } => {
+                    if text.is_empty() {
+                        UiAction::None
+                    } else {
+                        UiAction::SubmitTaskNote {
+                            task_id,
+                            body: text,
+                        }
+                    }
+                }
+                InputMode::Normal => UiAction::None,
+            }
+        }
+        KeyCode::Backspace => {
+            state.input_buf.pop();
+            if state.input_mode == InputMode::Filter {
+                state.filter_query = state.input_buf.trim().to_string();
+            }
+            UiAction::None
+        }
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            state.input_buf.push(c);
+            if state.input_mode == InputMode::Filter {
+                state.filter_query = state.input_buf.trim().to_string();
+            }
+            UiAction::None
+        }
+        _ => UiAction::None,
+    }
+}
+
+fn default_message_target(snap: &WatchSnapshot, state: &WatchState) -> String {
+    match state.tab {
+        0 => {
+            let peers = filtered_sessions(snap, state);
+            peers
+                .get(state.selected[0])
+                .map(|s| format!("@{}", s.agent_id))
+                .unwrap_or_else(|| "#all".to_string())
+        }
+        1 => {
+            let entries = filtered_board_entries(snap, state);
+            entries
+                .get(state.selected[1])
+                .and_then(|e| e.task.owner.as_deref())
+                .map(|o| format!("@{}", o.trim_start_matches('@')))
+                .unwrap_or_else(|| "#all".to_string())
+        }
+        3 => {
+            let threads = filtered_threads(snap, state);
+            threads
+                .get(state.selected[3])
+                .filter(|t| t.name != "(general)")
+                .map(|t| format!("thread:{}", t.name))
+                .unwrap_or_else(|| "#all".to_string())
+        }
+        _ => "#all".to_string(),
+    }
+}
+
 fn handle_key(
     key: KeyEvent,
     engine: &crate::Engine,
     snap: &mut WatchSnapshot,
     state: &mut WatchState,
 ) -> Result<bool, AppError> {
+    if state.input_mode != InputMode::Normal {
+        match apply_input_key(state, key) {
+            UiAction::Quit => return Ok(true),
+            UiAction::None => {
+                clamp_selection(snap, state);
+                return Ok(false);
+            }
+            UiAction::SubmitMessage { target, body } => {
+                let (to, thread_id) = if let Some(tid) = target.strip_prefix("thread:") {
+                    (vec!["#all".to_string()], Some(tid.to_string()))
+                } else {
+                    (vec![target.clone()], None)
+                };
+                engine.send_message(
+                    Some("human"),
+                    Some("human"),
+                    to,
+                    "note".to_string(),
+                    body,
+                    Vec::new(),
+                    thread_id,
+                    None,
+                    false,
+                )?;
+                *snap = engine.watch_snapshot(200, 100)?;
+                state.last_refresh = Instant::now();
+                clamp_selection(snap, state);
+                state.set_toast(format!("Sent message to {target}"));
+                return Ok(false);
+            }
+            UiAction::SubmitTaskNote { task_id, body } => {
+                engine.add_task_note(Some("human"), Some("human"), &task_id, &body, false)?;
+                *snap = engine.watch_snapshot(200, 100)?;
+                state.last_refresh = Instant::now();
+                clamp_selection(snap, state);
+                state.set_toast(format!("Added note to `{task_id}`"));
+                return Ok(false);
+            }
+        }
+    }
+
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
         return Ok(true);
     }
@@ -652,15 +922,49 @@ fn handle_key(
     }
 
     match key.code {
-        KeyCode::Char('q') | KeyCode::Esc => return Ok(true),
+        KeyCode::Char('q') => return Ok(true),
+        KeyCode::Esc => {
+            if !state.filter_query.is_empty() {
+                state.filter_query.clear();
+                clamp_selection(snap, state);
+                state.set_toast("Cleared filter");
+            } else {
+                return Ok(true);
+            }
+        }
         KeyCode::Char('1') => state.set_tab(0),
         KeyCode::Char('2') => state.set_tab(1),
         KeyCode::Char('3') => state.set_tab(2),
         KeyCode::Char('4') => state.set_tab(3),
         KeyCode::Char('5') => state.set_tab(4),
+        KeyCode::Char('6') => state.set_tab(5),
         KeyCode::Tab | KeyCode::Right => state.set_tab((state.tab + 1) % TAB_LABELS.len()),
         KeyCode::BackTab | KeyCode::Left => {
             state.set_tab((state.tab + TAB_LABELS.len() - 1) % TAB_LABELS.len());
+        }
+        KeyCode::Char('/') => {
+            state.input_buf = state.filter_query.clone();
+            state.input_mode = InputMode::Filter;
+        }
+        KeyCode::Char('m') => {
+            let target = default_message_target(snap, state);
+            state.input_buf.clear();
+            state.input_mode = InputMode::ComposeMessage { target };
+        }
+        KeyCode::Char('n') => {
+            if state.tab == 1 {
+                let entries = filtered_board_entries(snap, state);
+                if let Some(entry) = entries.get(state.selected[1]) {
+                    state.input_buf.clear();
+                    state.input_mode = InputMode::AddTaskNote {
+                        task_id: entry.task.id.clone(),
+                    };
+                } else {
+                    state.set_toast("No task selected");
+                }
+            } else {
+                state.set_toast("Switch to Board [2] and select a task to add a note");
+            }
         }
         KeyCode::Down | KeyCode::Char('j') => {
             let max_len = current_list_len(snap, state);
@@ -706,12 +1010,16 @@ fn handle_key(
         KeyCode::Char('r') => {
             *snap = engine.watch_snapshot(200, 100)?;
             state.last_refresh = Instant::now();
+            clamp_selection(snap, state);
             state.set_toast("Snapshot refreshed");
         }
-        KeyCode::Char('a') if state.tab == 2 => {
+        KeyCode::Char('a') if state.tab == 4 => {
             ratify_selected_proposal(engine, snap, state)?;
         }
-        KeyCode::Char('d') if state.tab == 4 => {
+        KeyCode::Char('A') if state.tab == 5 => {
+            accept_selected_handoff(engine, snap, state)?;
+        }
+        KeyCode::Char('d') if state.tab == 5 => {
             dismiss_selected_handoff(engine, snap, state)?;
         }
         _ => {}
@@ -724,8 +1032,8 @@ fn ratify_selected_proposal(
     snap: &mut WatchSnapshot,
     state: &mut WatchState,
 ) -> Result<(), AppError> {
-    let props = sorted_proposals(&snap.proposals);
-    let Some(prop) = props.get(state.selected[2]).copied() else {
+    let props = filtered_proposals(snap, state);
+    let Some(prop) = props.get(state.selected[4]).copied() else {
         state.set_toast("No proposal selected");
         return Ok(());
     };
@@ -757,13 +1065,38 @@ fn ratify_selected_proposal(
     Ok(())
 }
 
+fn accept_selected_handoff(
+    engine: &crate::Engine,
+    snap: &mut WatchSnapshot,
+    state: &mut WatchState,
+) -> Result<(), AppError> {
+    let handoffs = filtered_handoffs(snap, state);
+    let Some(handoff) = handoffs.get(state.selected[5]).copied() else {
+        state.set_toast("No handoff selected");
+        return Ok(());
+    };
+    if handoff.status != "pending" {
+        state.set_toast(format!(
+            "Handoff `{}` is already `{}`",
+            handoff.id, handoff.status
+        ));
+        return Ok(());
+    }
+    let hid = handoff.id.clone();
+    let _ = engine.accept_handoff(Some("human"), Some("human"), &hid)?;
+    *snap = engine.watch_snapshot(200, 100)?;
+    state.last_refresh = Instant::now();
+    state.set_toast(format!("Accepted handoff `{}`", hid));
+    Ok(())
+}
+
 fn dismiss_selected_handoff(
     engine: &crate::Engine,
     snap: &mut WatchSnapshot,
     state: &mut WatchState,
 ) -> Result<(), AppError> {
-    let handoffs = sorted_handoffs(&snap.handoffs);
-    let Some(handoff) = handoffs.get(state.selected[4]).copied() else {
+    let handoffs = filtered_handoffs(snap, state);
+    let Some(handoff) = handoffs.get(state.selected[5]).copied() else {
         state.set_toast("No handoff selected");
         return Ok(());
     };
@@ -784,22 +1117,24 @@ fn dismiss_selected_handoff(
 
 fn current_list_len(snap: &WatchSnapshot, state: &WatchState) -> usize {
     match state.tab {
-        0 => visible_sessions(snap, state.show_inactive).len(),
-        1 => build_threads(&snap.messages).len(),
-        2 => snap.proposals.len(),
-        3 => visible_tasks(snap, state.show_inactive).len(),
-        4 => snap.handoffs.len(),
+        0 => filtered_sessions(snap, state).len(),
+        1 => filtered_board_entries(snap, state).len(),
+        2 => filtered_actions(snap, state).len(),
+        3 => filtered_threads(snap, state).len(),
+        4 => filtered_proposals(snap, state).len(),
+        5 => filtered_handoffs(snap, state).len(),
         _ => 0,
     }
 }
 
 fn clamp_selection(snap: &WatchSnapshot, state: &mut WatchState) {
     let lens = [
-        visible_sessions(snap, state.show_inactive).len(),
-        build_threads(&snap.messages).len(),
-        snap.proposals.len(),
-        visible_tasks(snap, state.show_inactive).len(),
-        snap.handoffs.len(),
+        filtered_sessions(snap, state).len(),
+        filtered_board_entries(snap, state).len(),
+        filtered_actions(snap, state).len(),
+        filtered_threads(snap, state).len(),
+        filtered_proposals(snap, state).len(),
+        filtered_handoffs(snap, state).len(),
     ];
     for (selected, len) in state.selected.iter_mut().zip(lens) {
         if len == 0 {
@@ -822,14 +1157,15 @@ fn draw_ui(f: &mut Frame<'_>, snap: &WatchSnapshot, state: &WatchState, refresh_
         .split(f.area());
 
     render_header(f, chunks[0], snap, state, refresh_every);
-    render_tabs(f, chunks[1], snap, state.tab);
+    render_tabs(f, chunks[1], snap, state);
 
     match state.tab {
         0 => render_overview(f, chunks[2], snap, state),
-        1 => render_conversations(f, chunks[2], snap, state),
-        2 => render_proposals(f, chunks[2], snap, state),
-        3 => render_tasks(f, chunks[2], snap, state),
-        4 => render_handoffs_events(f, chunks[2], snap, state),
+        1 => render_board(f, chunks[2], snap, state),
+        2 => render_actions(f, chunks[2], snap, state),
+        3 => render_conversations(f, chunks[2], snap, state),
+        4 => render_proposals(f, chunks[2], snap, state),
+        5 => render_handoffs_events(f, chunks[2], snap, state),
         _ => {}
     }
 
@@ -960,6 +1296,62 @@ fn render_header(
         ));
         spans.push(Span::raw(" "));
     }
+    let blocked_cnt = snap
+        .sessions
+        .iter()
+        .filter(|s| s.status == "blocked")
+        .count();
+    if blocked_cnt > 0 {
+        spans.push(Span::styled(
+            format!(" BLOCKED:{blocked_cnt} "),
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    if snap.board.unattended_count > 0 {
+        spans.push(Span::styled(
+            format!(" UNATTENDED:{} ", snap.board.unattended_count),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    let outdated_mcp = snap.mcp_servers.iter().filter(|s| !s.up_to_date).count();
+    if outdated_mcp > 0 {
+        spans.push(Span::styled(
+            format!(" OUTDATED_MCP:{outdated_mcp} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    if !snap.missing_claude_hooks.is_empty() {
+        spans.push(Span::styled(
+            " HOOKS_PARTIAL ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    if !state.filter_query.trim().is_empty() {
+        spans.push(Span::styled(
+            format!(" filter:`{}` ", state.filter_query),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
     spans.push(Span::styled(
         format!(
             "[{}] {}ms",
@@ -972,17 +1364,13 @@ fn render_header(
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_tabs(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, active_tab: usize) {
+fn render_tabs(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &WatchState) {
+    let active_tab = state.tab;
     let thread_cnt = build_threads(&snap.messages).len();
     let open_props = snap
         .proposals
         .iter()
         .filter(|p| p.status == "open" || p.status == "needs_human")
-        .count();
-    let open_tasks = snap
-        .tasks
-        .iter()
-        .filter(|t| t.status != "done" && t.status != "cancelled")
         .count();
     let pending_handoffs = snap
         .handoffs
@@ -992,15 +1380,16 @@ fn render_tabs(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, active_tab: 
 
     let labels = [
         format!("1 {}", TAB_LABELS[0]),
-        format!("2 {} ({})", TAB_LABELS[1], thread_cnt),
+        format!("2 {} ({})", TAB_LABELS[1], snap.board.total_open),
+        format!("3 {} ({})", TAB_LABELS[2], snap.recent_actions.len()),
+        format!("4 {} ({})", TAB_LABELS[3], thread_cnt),
         format!(
-            "3 {} ({}/{})",
-            TAB_LABELS[2],
+            "5 {} ({}/{})",
+            TAB_LABELS[4],
             open_props,
             snap.proposals.len()
         ),
-        format!("4 {} ({}/{})", TAB_LABELS[3], open_tasks, snap.tasks.len()),
-        format!("5 {} ({}p)", TAB_LABELS[4], pending_handoffs),
+        format!("6 {} ({}p)", TAB_LABELS[5], pending_handoffs),
     ];
 
     let mut spans = Vec::new();
@@ -1041,7 +1430,7 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &
         .split(rows[1]);
 
     // Top-left: Peers & Claims
-    let peers = visible_sessions(snap, state.show_inactive);
+    let peers = filtered_sessions(snap, state);
     let hidden_cnt = snap.sessions.len().saturating_sub(peers.len());
     let peer_title = if hidden_cnt > 0 {
         format!(
@@ -1172,6 +1561,54 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &
             Span::raw(truncate_line(&unclaimed.join(", "), 54)),
         ]));
     }
+    if snap.board.unattended_count > 0 {
+        urgent_lines.push(Line::from(vec![
+            Span::styled(
+                "[UNATTENDED] ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                "{} open task(s) need attention (see Board [2])",
+                snap.board.unattended_count
+            )),
+        ]));
+    }
+    if !snap.missing_claude_hooks.is_empty() {
+        urgent_lines.push(Line::from(vec![
+            Span::styled(
+                "[HOOKS] ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                "Claude hooks partial (missing: {})",
+                snap.missing_claude_hooks.join(", ")
+            )),
+        ]));
+    }
+    if !snap.mcp_servers.is_empty() {
+        let outdated = snap.mcp_servers.iter().filter(|s| !s.up_to_date).count();
+        urgent_lines.push(Line::from(vec![
+            Span::styled(
+                "[MCP] ",
+                Style::default()
+                    .fg(if outdated > 0 {
+                        Color::Yellow
+                    } else {
+                        Color::Green
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                "{} live server(s), {} outdated",
+                snap.mcp_servers.len(),
+                outdated
+            )),
+        ]));
+    }
     let pending_handoffs: Vec<&Handoff> = snap
         .handoffs
         .iter()
@@ -1195,7 +1632,7 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &
     if pending_handoffs.len() > 3 {
         urgent_lines.push(Line::from(Span::styled(
             format!(
-                "  +{} more pending handoff(s) in Tab 5",
+                "  +{} more pending handoff(s) in Tab 6",
                 pending_handoffs.len() - 3
             ),
             Style::default().fg(Color::Gray),
@@ -1287,8 +1724,8 @@ fn render_conversations(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, sta
         .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
         .split(area);
 
-    let threads = build_threads(&snap.messages);
-    let selected = state.selected[1];
+    let threads = filtered_threads(snap, state);
+    let selected = state.selected[3];
     let items: Vec<ListItem<'_>> = threads
         .iter()
         .enumerate()
@@ -1367,8 +1804,8 @@ fn render_proposals(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: 
         .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
         .split(area);
 
-    let props = sorted_proposals(&snap.proposals);
-    let selected = state.selected[2];
+    let props = filtered_proposals(snap, state);
+    let selected = state.selected[4];
     let items: Vec<ListItem<'_>> = props
         .iter()
         .enumerate()
@@ -1528,20 +1965,20 @@ fn render_proposals(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: 
     f.render_widget(detail, cols[1]);
 }
 
-fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &WatchState) {
+fn render_board(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &WatchState) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
         .split(area);
 
-    let tasks = visible_tasks(snap, state.show_inactive);
-    let hidden_cnt = snap.tasks.len().saturating_sub(tasks.len());
-    let selected = state.selected[3];
+    let entries = filtered_board_entries(snap, state);
+    let selected = state.selected[1];
     let now_utc = chrono::Utc::now();
-    let items: Vec<ListItem<'_>> = tasks
+    let items: Vec<ListItem<'_>> = entries
         .iter()
         .enumerate()
-        .map(|(i, t)| {
+        .map(|(i, e)| {
+            let t = &e.task;
             let stale_obs = is_observation_stale(t.observed_at.as_deref(), now_utc);
             let kind_color = if i == selected {
                 Color::White
@@ -1552,11 +1989,7 @@ fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Wat
             } else {
                 Color::Cyan
             };
-            let kind_label = if t.kind == "request" {
-                "[REQ] "
-            } else {
-                "[TASK] "
-            };
+            let kind_label = if t.kind == "request" { "[REQ] " } else { "" };
             let st_style = if i == selected {
                 Style::default().fg(Color::White)
             } else if stale_obs {
@@ -1578,39 +2011,59 @@ fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Wat
                 t.ci.as_deref()
                     .map(|c| format!(" ci={c}"))
                     .unwrap_or_default();
-            ListItem::new(Line::from(vec![
+            let note_hint = e
+                .latest_note
+                .as_ref()
+                .map(|n| format!(" — {}", truncate_line(&n.body, 24)))
+                .unwrap_or_default();
+            let mut row_spans = vec![
                 Span::styled(
                     kind_label,
                     Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(format!("[{}] ", t.status), st_style),
-                Span::styled(
-                    format!("{} ({owner}{ci_tag})", truncate_line(&t.title, 40)),
-                    text_style,
+            ];
+            if e.unattended {
+                row_spans.push(Span::styled(
+                    "[UNATTENDED] ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            row_spans.push(Span::styled(
+                format!(
+                    "{} ({owner}{ci_tag}){note_hint}",
+                    truncate_line(&t.title, 34)
                 ),
-            ]))
+                text_style,
+            ));
+            ListItem::new(Line::from(row_spans))
         })
         .collect();
 
     let mut list_state = ListState::default();
-    if !tasks.is_empty() {
-        list_state.select(Some(selected.min(tasks.len() - 1)));
+    if !entries.is_empty() {
+        list_state.select(Some(selected.min(entries.len() - 1)));
     }
-    let list_title = if hidden_cnt > 0 {
-        format!(
-            "Tasks & Requests ({} open, {} done [h])",
-            tasks.len(),
-            hidden_cnt
-        )
+    let cols_summary: Vec<String> = snap
+        .board
+        .counts
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect();
+    let list_title = if cols_summary.is_empty() {
+        format!("Board ({})", entries.len())
     } else {
-        format!("Tasks & Requests ({})", tasks.len())
+        format!("Board ({} | {})", entries.len(), cols_summary.join(" "))
     };
-    let task_list = List::new(items)
+    let board_list = List::new(items)
         .highlight_style(SEL_STYLE)
         .block(pane_block(list_title));
-    f.render_stateful_widget(task_list, cols[0], &mut list_state);
+    f.render_stateful_widget(board_list, cols[0], &mut list_state);
 
-    let detail_lines = if let Some(t) = tasks.get(selected).copied() {
+    let detail_lines = if let Some(e) = entries.get(selected).copied() {
+        let t = &e.task;
         let mut lines = vec![
             Line::from(Span::styled(
                 t.title.clone(),
@@ -1623,8 +2076,11 @@ fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Wat
                 Span::styled(t.status.clone(), status_style(&t.status)),
             ]),
             Line::from(format!(
-                "Owner: {}   Updated by: {}",
+                "Owner: {} ({})   Updated by: {}",
                 t.owner.as_deref().unwrap_or("unassigned"),
+                e.owner_status
+                    .as_deref()
+                    .unwrap_or(if e.unattended { "unattended" } else { "-" }),
                 t.updated_by
             )),
             Line::from(format!(
@@ -1636,6 +2092,14 @@ fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Wat
                 }
             )),
         ];
+        if e.unattended {
+            lines.push(Line::from(Span::styled(
+                "ALERT: Owner session left or expired — task is unattended",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
         if let Some(ref cmd) = t.repro_cmd {
             lines.push(Line::from(vec![
                 Span::styled("Repro cmd: ", Style::default().fg(Color::Yellow)),
@@ -1692,10 +2156,39 @@ fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Wat
         if !t.doc_refs.is_empty() {
             lines.push(Line::from(format!("Docs: {}", t.doc_refs.join(", "))));
         }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Task Notes [n to add]:",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if let Some(notes) = snap.task_notes.get(&t.id) {
+            for note in notes {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(
+                            "#{} {} [{}]: ",
+                            note.seq,
+                            short_ts(&note.created_at),
+                            note.author
+                        ),
+                        Style::default().fg(Color::Gray),
+                    ),
+                    Span::raw(note.body.clone()),
+                ]));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  (no notes yet — press [n] to add one)",
+                Style::default().fg(Color::Gray),
+            )));
+        }
         lines
     } else {
         vec![Line::from(Span::styled(
-            "No tasks or cross-lane requests recorded yet.",
+            "No tasks match the current filter.",
             Style::default().fg(Color::Gray),
         ))]
     };
@@ -1703,7 +2196,102 @@ fn render_tasks(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Wat
     let detail = Paragraph::new(detail_lines)
         .wrap(Wrap { trim: false })
         .scroll((state.detail_scroll, 0))
-        .block(pane_block("Task Detail [J/K scroll]"));
+        .block(pane_block("Task Detail & Notes [J/K scroll, n add note]"));
+    f.render_widget(detail, cols[1]);
+}
+
+fn render_actions(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &WatchState) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(area);
+
+    let actions = filtered_actions(snap, state);
+    let selected = state.selected[2];
+    let items: Vec<ListItem<'_>> = actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let st_style = if i == selected {
+                Style::default().fg(Color::White)
+            } else if a.status == "planned" {
+                Style::default().fg(Color::Yellow)
+            } else if a.status == "completed" {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default().fg(Color::Green)
+            };
+            let sha_str = a
+                .sha
+                .as_deref()
+                .map(|s| format!(" @{}", truncate_line(s, 8)))
+                .unwrap_or_default();
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("#{} [{}] ", a.seq, a.status), st_style),
+                Span::raw(format!(
+                    "{} -> {} ({}{})",
+                    a.kind,
+                    truncate_line(&a.target, 28),
+                    short_agent_name(&a.actor, &snap.project_id),
+                    sha_str
+                )),
+            ]))
+        })
+        .collect();
+
+    let mut list_state = ListState::default();
+    if !actions.is_empty() {
+        list_state.select(Some(selected.min(actions.len() - 1)));
+    }
+    let list = List::new(items)
+        .highlight_style(SEL_STYLE)
+        .block(pane_block(format!("External Actions ({})", actions.len())));
+    f.render_stateful_widget(list, cols[0], &mut list_state);
+
+    let detail_lines = if let Some(a) = actions.get(selected).copied() {
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    format!("{} ", a.kind),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!("on {}", a.target)),
+            ]),
+            Line::from(""),
+            Line::from(format!("ID: {}   Seq: #{}", a.id, a.seq)),
+            Line::from(format!("Status: {}   Actor: {}", a.status, a.actor)),
+            Line::from(format!("SHA: {}", a.sha.as_deref().unwrap_or("-"))),
+            Line::from(format!(
+                "Claim: {}   By request: {}",
+                a.claim_id.as_deref().unwrap_or("-"),
+                a.by_request.as_deref().unwrap_or("-")
+            )),
+            Line::from(format!(
+                "Planned: {}   Completed: {}",
+                a.planned_at.as_deref().unwrap_or("-"),
+                a.completed_at.as_deref().unwrap_or("-")
+            )),
+        ];
+        if let Some(ref note) = a.note {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("Note: ", Style::default().fg(Color::Cyan)),
+                Span::raw(note.clone()),
+            ]));
+        }
+        lines
+    } else {
+        vec![Line::from(Span::styled(
+            "No external action receipts recorded yet (`parley act <kind> <target>`).",
+            Style::default().fg(Color::Gray),
+        ))]
+    };
+    let detail = Paragraph::new(detail_lines)
+        .wrap(Wrap { trim: false })
+        .scroll((state.detail_scroll, 0))
+        .block(pane_block("Action Receipt Detail [J/K scroll]"));
     f.render_widget(detail, cols[1]);
 }
 
@@ -1717,8 +2305,8 @@ fn render_handoffs_events(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, s
         .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
         .split(rows[0]);
 
-    let handoffs = sorted_handoffs(&snap.handoffs);
-    let selected = state.selected[4];
+    let handoffs = filtered_handoffs(snap, state);
+    let selected = state.selected[5];
     let items: Vec<ListItem<'_>> = handoffs
         .iter()
         .enumerate()
@@ -1843,43 +2431,221 @@ fn render_handoffs_events(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, s
 }
 
 fn render_footer(f: &mut Frame<'_>, area: Rect, state: &WatchState) {
-    let text = if let Some(toast) = state.active_toast() {
-        Line::from(vec![
+    let text = match &state.input_mode {
+        InputMode::Filter => Line::from(vec![
             Span::styled(
-                format!(" {toast} "),
+                " /filter: ",
                 Style::default()
                     .fg(Color::Black)
-                    .bg(Color::Green)
+                    .bg(Color::Magenta)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::raw(format!("{}█  ", state.input_buf)),
             Span::styled(
-                "  [1-5/Tab] view  [↑↓/jk] select  [J/K] scroll  [h] history  [o] order  [r] refresh  [q] quit",
+                "[Enter] apply  [Esc] clear",
                 Style::default().fg(Color::Gray),
             ),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(" [1-5/Tab]", Style::default().fg(Color::Cyan)),
-            Span::raw(" view "),
-            Span::styled("[↑↓/jk]", Style::default().fg(Color::Cyan)),
-            Span::raw(" select "),
-            Span::styled("[J/K]", Style::default().fg(Color::Cyan)),
-            Span::raw(" scroll "),
-            Span::styled("[h]", Style::default().fg(Color::Cyan)),
-            Span::raw(" history "),
-            Span::styled("[o]", Style::default().fg(Color::Cyan)),
-            Span::raw(" order "),
-            Span::styled("[a]", Style::default().fg(Color::Cyan)),
-            Span::raw(" ratify "),
-            Span::styled("[d]", Style::default().fg(Color::Cyan)),
-            Span::raw(" dismiss "),
-            Span::styled("[r]", Style::default().fg(Color::Cyan)),
-            Span::raw(" refresh "),
-            Span::styled("[q]", Style::default().fg(Color::Cyan)),
-            Span::raw(" quit"),
-        ])
+        ]),
+        InputMode::ComposeMessage { target } => Line::from(vec![
+            Span::styled(
+                format!(" msg->{target}: "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!("{}█  ", state.input_buf)),
+            Span::styled(
+                "[Enter] send  [Esc] cancel",
+                Style::default().fg(Color::Gray),
+            ),
+        ]),
+        InputMode::AddTaskNote { task_id } => Line::from(vec![
+            Span::styled(
+                format!(" note({task_id}): "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!("{}█  ", state.input_buf)),
+            Span::styled(
+                "[Enter] save  [Esc] cancel",
+                Style::default().fg(Color::Gray),
+            ),
+        ]),
+        InputMode::Normal => {
+            if let Some(toast) = state.active_toast() {
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {toast} "),
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "  [1-6/Tab] view  [/] filter  [m] msg  [n] note  [r] refresh  [q] quit",
+                        Style::default().fg(Color::Gray),
+                    ),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(" [1-6/Tab]", Style::default().fg(Color::Cyan)),
+                    Span::raw(" view "),
+                    Span::styled("[↑↓/jk]", Style::default().fg(Color::Cyan)),
+                    Span::raw(" sel "),
+                    Span::styled("[/]", Style::default().fg(Color::Cyan)),
+                    Span::raw(" filter "),
+                    Span::styled("[m]", Style::default().fg(Color::Cyan)),
+                    Span::raw(" msg "),
+                    Span::styled("[n]", Style::default().fg(Color::Cyan)),
+                    Span::raw(" note "),
+                    Span::styled("[a]", Style::default().fg(Color::Cyan)),
+                    Span::raw(" ratify "),
+                    Span::styled("[A]", Style::default().fg(Color::Cyan)),
+                    Span::raw(" accept "),
+                    Span::styled("[d]", Style::default().fg(Color::Cyan)),
+                    Span::raw(" dismiss "),
+                    Span::styled("[h]", Style::default().fg(Color::Cyan)),
+                    Span::raw(" hist "),
+                    Span::styled("[q]", Style::default().fg(Color::Cyan)),
+                    Span::raw(" quit"),
+                ])
+            }
+        }
     };
     f.render_widget(Paragraph::new(text), area);
+}
+
+fn matches_filter(query: &str, fields: &[&str]) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    fields
+        .iter()
+        .any(|f| !f.is_empty() && f.to_ascii_lowercase().contains(&q))
+}
+
+fn filtered_sessions<'a>(snap: &'a WatchSnapshot, state: &WatchState) -> Vec<&'a Session> {
+    visible_sessions(snap, state.show_inactive)
+        .into_iter()
+        .filter(|s| {
+            matches_filter(
+                &state.filter_query,
+                &[
+                    &s.agent_id,
+                    &s.harness,
+                    &s.status,
+                    s.branch.as_deref().unwrap_or(""),
+                    s.blocked_reason.as_deref().unwrap_or(""),
+                ],
+            )
+        })
+        .collect()
+}
+
+fn filtered_board_entries<'a>(snap: &'a WatchSnapshot, state: &WatchState) -> Vec<&'a BoardEntry> {
+    let mut out = Vec::new();
+    for col in &snap.board.columns {
+        if !state.show_inactive && (col.status == "done" || col.status == "cancelled") {
+            continue;
+        }
+        for e in &col.entries {
+            let note_body = e
+                .latest_note
+                .as_ref()
+                .map(|n| n.body.as_str())
+                .unwrap_or("");
+            if matches_filter(
+                &state.filter_query,
+                &[
+                    &e.task.id,
+                    &e.task.title,
+                    &e.task.status,
+                    e.task.owner.as_deref().unwrap_or(""),
+                    e.task.url.as_deref().unwrap_or(""),
+                    note_body,
+                ],
+            ) {
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
+fn filtered_actions<'a>(snap: &'a WatchSnapshot, state: &WatchState) -> Vec<&'a ActionRecord> {
+    snap.recent_actions
+        .iter()
+        .filter(|a| {
+            matches_filter(
+                &state.filter_query,
+                &[
+                    &a.kind,
+                    &a.target,
+                    &a.actor,
+                    &a.status,
+                    a.sha.as_deref().unwrap_or(""),
+                    a.note.as_deref().unwrap_or(""),
+                ],
+            )
+        })
+        .collect()
+}
+
+fn filtered_threads<'a>(snap: &'a WatchSnapshot, state: &WatchState) -> Vec<ThreadGroup<'a>> {
+    build_threads(&snap.messages)
+        .into_iter()
+        .filter(|t| {
+            if state.filter_query.trim().is_empty() {
+                return true;
+            }
+            matches_filter(&state.filter_query, &[&t.name])
+                || t.messages
+                    .iter()
+                    .any(|m| matches_filter(&state.filter_query, &[&m.from, &m.body]))
+        })
+        .collect()
+}
+
+fn filtered_proposals<'a>(snap: &'a WatchSnapshot, state: &WatchState) -> Vec<&'a Proposal> {
+    sorted_proposals(&snap.proposals)
+        .into_iter()
+        .filter(|p| {
+            matches_filter(
+                &state.filter_query,
+                &[
+                    &p.id,
+                    p.key.as_deref().unwrap_or(""),
+                    &p.title,
+                    &p.status,
+                    &p.author,
+                    &p.body,
+                ],
+            )
+        })
+        .collect()
+}
+
+fn filtered_handoffs<'a>(snap: &'a WatchSnapshot, state: &WatchState) -> Vec<&'a Handoff> {
+    sorted_handoffs(&snap.handoffs)
+        .into_iter()
+        .filter(|h| {
+            matches_filter(
+                &state.filter_query,
+                &[
+                    &h.id,
+                    &h.from,
+                    h.to.as_deref().unwrap_or(""),
+                    h.task_id.as_deref().unwrap_or(""),
+                    &h.summary,
+                    &h.status,
+                ],
+            )
+        })
+        .collect()
 }
 
 fn build_threads(messages: &[Message]) -> Vec<ThreadGroup<'_>> {
@@ -1968,23 +2734,6 @@ fn sorted_tasks(tasks: &[Task]) -> Vec<&Task> {
         )
     });
     list
-}
-
-fn visible_tasks(snap: &WatchSnapshot, show_inactive: bool) -> Vec<&Task> {
-    let sorted = sorted_tasks(&snap.tasks);
-    if show_inactive {
-        return sorted;
-    }
-    let open: Vec<&Task> = sorted
-        .iter()
-        .copied()
-        .filter(|t| t.status != "done" && t.status != "cancelled")
-        .collect();
-    if open.is_empty() {
-        sorted
-    } else {
-        open
-    }
 }
 
 fn sorted_facts(facts: &[crate::model::Fact]) -> Vec<&crate::model::Fact> {
@@ -2295,5 +3044,75 @@ mod tests {
         assert_eq!(truncate_line("line1\n  line2  \n", 20), "line1 line2");
         assert_eq!(truncate_line("abcdefghij", 6), "abcde…");
         assert_eq!(truncate_line("abc", 10), "abc");
+    }
+
+    #[test]
+    fn test_input_mode_filter_message_and_note_state_transitions() {
+        let mut st = WatchState::new();
+        st.input_mode = InputMode::Filter;
+        assert_eq!(
+            apply_input_key(&mut st, KeyEvent::from(KeyCode::Char('a'))),
+            UiAction::None
+        );
+        assert_eq!(
+            apply_input_key(&mut st, KeyEvent::from(KeyCode::Char('u'))),
+            UiAction::None
+        );
+        assert_eq!(st.filter_query, "au");
+        assert_eq!(
+            apply_input_key(&mut st, KeyEvent::from(KeyCode::Enter)),
+            UiAction::None
+        );
+        assert_eq!(st.input_mode, InputMode::Normal);
+        assert_eq!(st.filter_query, "au");
+
+        // Escape during Filter clears active filter.
+        st.input_mode = InputMode::Filter;
+        st.input_buf = st.filter_query.clone();
+        assert_eq!(
+            apply_input_key(&mut st, KeyEvent::from(KeyCode::Esc)),
+            UiAction::None
+        );
+        assert_eq!(st.filter_query, "");
+
+        // ComposeMessage emits SubmitMessage.
+        st.input_mode = InputMode::ComposeMessage {
+            target: "@worker-1".to_string(),
+        };
+        for c in "recheck".chars() {
+            assert_eq!(
+                apply_input_key(&mut st, KeyEvent::from(KeyCode::Char(c))),
+                UiAction::None
+            );
+        }
+        assert_eq!(
+            apply_input_key(&mut st, KeyEvent::from(KeyCode::Enter)),
+            UiAction::SubmitMessage {
+                target: "@worker-1".to_string(),
+                body: "recheck".to_string(),
+            }
+        );
+
+        // AddTaskNote emits SubmitTaskNote.
+        st.input_mode = InputMode::AddTaskNote {
+            task_id: "T-1".to_string(),
+        };
+        for c in "lgtm".chars() {
+            let _ = apply_input_key(&mut st, KeyEvent::from(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            apply_input_key(&mut st, KeyEvent::from(KeyCode::Enter)),
+            UiAction::SubmitTaskNote {
+                task_id: "T-1".to_string(),
+                body: "lgtm".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_matches_filter() {
+        assert!(matches_filter("", &["alpha"]));
+        assert!(matches_filter("PR38", &["T-1", "Fix pr38 ci"]));
+        assert!(!matches_filter("missing", &["T-1", "Fix pr38 ci"]));
     }
 }

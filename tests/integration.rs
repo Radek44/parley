@@ -1687,6 +1687,60 @@ fn test_watch_once_snapshot() {
             &[
                 "--agent",
                 "watcher-peer",
+                "task",
+                "add",
+                "--id",
+                "T-WATCH",
+                "--title",
+                "Watch board item",
+                "--status",
+                "in_progress",
+                "--owner",
+                "watcher-peer"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "watcher-peer",
+                "task",
+                "note",
+                "T-WATCH",
+                "Running integration checks"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "watcher-peer",
+                "act",
+                "push",
+                "branch:main",
+                "--sha",
+                "abc9999",
+                "--note",
+                "Pushed watch update"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "watcher-peer",
                 "msg",
                 "--to",
                 "#all",
@@ -1708,6 +1762,12 @@ fn test_watch_once_snapshot() {
     assert!(!snap["proposals"].as_array().unwrap().is_empty());
     assert!(!snap["messages"].as_array().unwrap().is_empty());
     assert!(!snap["recent_events"].as_array().unwrap().is_empty());
+    assert_eq!(snap["board"]["total_open"], 1);
+    assert!(
+        !snap["task_notes"]["T-WATCH"].as_array().unwrap().is_empty(),
+        "expected task notes for T-WATCH in watch snapshot: {snap}"
+    );
+    assert_eq!(snap["recent_actions"][0]["kind"], "push");
 
     let (code, md_out, stderr) = run_parley(&repo, &["watch", "--once"]);
     assert_eq!(code, 0, "stderr={stderr}");
@@ -1716,6 +1776,10 @@ fn test_watch_once_snapshot() {
     assert!(md_out.contains("### Proposals & Decisions"));
     assert!(md_out.contains("### Pinned & Active Facts"));
     assert!(md_out.contains("### Recent Conversations"));
+    assert!(md_out.contains("### Task Board"));
+    assert!(md_out.contains("Running integration checks"));
+    assert!(md_out.contains("### Recent External Actions"));
+    assert!(md_out.contains("branch:main"));
 }
 
 #[test]
