@@ -176,6 +176,15 @@ pub struct WatchSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_queues: Vec<ResourceQueueEntry>,
     pub tasks: Vec<Task>,
+    pub board: BoardReport,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub task_notes: BTreeMap<String, Vec<TaskNote>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_actions: Vec<ActionRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServerRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_claude_hooks: Vec<String>,
     pub facts: Vec<Fact>,
     pub proposals: Vec<Proposal>,
     pub handoffs: Vec<Handoff>,
@@ -1628,6 +1637,13 @@ impl Engine {
                 self.store.count_unread_messages_for_agent(&s.agent_id)?,
             );
         }
+        let since_24h = crate::telemetry::parse_since_window(Some("24h"))
+            .ok()
+            .flatten();
+        let missing_claude_hooks = crate::setup::global_claude_missing_hooks(None)
+            .filter(|(status, _)| status == "partial")
+            .map(|(_, missing)| missing)
+            .unwrap_or_default();
         Ok(WatchSnapshot {
             project_id: self.project_id.clone(),
             build_version: current_build,
@@ -1640,6 +1656,11 @@ impl Engine {
             claims: self.store.list_claims(true)?,
             resource_queues: self.store.list_resource_queues(true)?,
             tasks: self.store.list_tasks(true)?,
+            board: self.store.build_board(&self.project_id, None, true, None)?,
+            task_notes: self.store.all_task_notes_map(20)?,
+            recent_actions: self.store.list_actions(None, 50)?,
+            mcp_servers: self.store.list_mcp_servers(since_24h.as_deref())?,
+            missing_claude_hooks,
             facts: self.store.list_active_facts()?,
             proposals: self.store.list_proposals(false)?,
             handoffs: self.store.list_handoffs(false)?,

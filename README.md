@@ -98,7 +98,8 @@ flowchart LR
 ```
 
 - **Never drops unread messages on truncation**: Individual delivery tracking (`message_reads`) only advances a peer's cursor up to the lowest undelivered message `seq`.
-- **Token-light polling**: Calling `parley brief --mode delta` repeatedly costs ~10 tokens when idle, yet always surfaces Tier 1 alerts (`blocked` peers, release requests, direct `@you` upgrade notices, conflicts).
+- **Fresh-agent broadcast cap**: Fresh joins (`cursor == 0`) prioritize recent `#all` broadcasts via `[brief] initial_broadcast_limit` (default `3`; `0` skips all) and `initial_broadcast_hours` (default `24`; `0` disables the age window), while preserving direct `@you` messages in full FIFO order.
+- **Token-light polling**: Calling `parley brief --mode delta` repeatedly costs ~10 tokens when idle, yet always surfaces Tier 1 alerts (`blocked` peers, release requests, direct `@you` upgrade notices, lost-claim takeover warnings, conflicts).
 
 ---
 
@@ -164,8 +165,9 @@ stateDiagram-v2
 | Primitive | What It Tracks | Key Capabilities |
 |---|---|---|
 | **Session** | Active/away/blocked/left agents & long-lived MCP PIDs | Worktree & branch drift detection, `observer` read-only mode, `build_id` mixed-version warnings, `mcp_servers` table |
-| **Claim** | Exclusive or shared locks on globs, `lane:<slug>`, `resource:<slug>`, `action:<key>` | Partial `--force --reason` exclusions, polite `--request-release` / `--release-part` / `--accept-release`, counted `resource:<slug> --capacity N` FIFO pool queueing, `--held-by` external runner claims |
-| **Task** | Work items & cross-lane `request`s | Dependency DAG + ASCII graph in `watch`, `owner_only` write guard, structured PR fields (`url`, `head`, `base`, `ci`, `review`, `reviewers`, `writer`, `observed_at`), transactional JSONL batch upsert, opt-in `task sync --github` |
+| **Claim** | Exclusive or shared locks on globs, `lane:<slug>`, `resource:<slug>`, `action:<key>` | Safe `parley claim --list [--mine]` + bare-word guard (`list`, `status`), partial `--force --reason` exclusions, polite `--request-release` / `--release-part` / `--accept-release`, counted `resource:<slug> --capacity N` FIFO pools, `--held-by` claims, non-blocking takeover & intentless `lane:` warnings |
+| **Task & Board** | Work items, cross-lane `request`s & append-only `task_notes` | Column-grouped `parley board` (`--mine`, `--owner`, `--since`, `--out`), `[unattended]` alerts when owners leave/expire, `parley task note`, `parley leave --task ... --status ... --note ...`, dependency DAG, `owner_only`, PR fields, JSONL batch upsert, `task sync --github` |
+| **Action** | External action receipts & planned intents (`parley act` / `parley_act`) | Records `commit`, `push`, `pr-create`, `pr-merge`, `pr-edit`, `branch-delete` with `sha`, `claim_id`, `note`, `--by-request`, `--planned` auto-close, peer claim overlap warnings, and `status --target` timelines |
 | **Fact** | Keyed truths & architectural decisions | Automatic supersession by key, optional evidence (`commit`, `test`), `pinned` Tier-1 invariants, scoped `[[docs]]` pointers, JSONL batch record |
 | **Message** | Targeted (`@agent`), topic (`#topic`), or broadcast (`#all`) async messages | Threads (`thread_id`), reply validation (`--reply-to`), open question/request tracking (`--answers`, `parley ack <seq>`), recipient status warnings (`away`, `blocked`, `left`, `expired`) |
 | **Proposal** | Structured multi-round team consensus | Peer voting (`agree`, `counter`, `object`), auto-escalation to `needs_human` at `max_rounds`, quorum hint, auto-ratifies into keyed `Fact` |
@@ -184,16 +186,18 @@ cargo build --release
 # and wire Antigravity, Codex, Claude Code, and Cursor:
 ./target/release/parley setup
 
-# Verify global harness wiring, micro-rules, and hooks:
+# Verify global harness wiring, micro-rules, and all 5 Claude hook events:
 parley doctor --global
+# Repair missing hooks without overwriting unrelated settings:
+parley setup --hooks-only
 ```
 
 `parley setup` + `parley enable` configure **5-layer zero-prompt discovery**:
 1. Global always-on micro-rules instruct harnesses to check Parley when `.parley/` or peers exist.
-2. Silent-when-solo Claude Code hooks (`SessionStart`, `PreEdit`, `PreToolUse`, `Notification`, `Stop`, `SessionEnd`) cost zero output in solo repos.
+2. Silent-when-solo Claude Code hooks (`SessionStart`, `PreToolUse`, `Notification`, `Stop`, `SessionEnd`) cost zero output in solo repos and are audited per-event in `doctor`.
 3. `parley enable` (or `parley init`) makes stdio MCP `initialize` auto-join enabled repos and inject live peer instructions.
 4. `~/.parley/registry.json` (`parley discover`, `parley_discover`, `parley watch --all`) surfaces active child repos from parent workspaces without creating stores in uncoordinated folders.
-5. Long-lived stdio MCP servers automatically detect binary upgrades and re-exec cleanly in place (`try_reexec_if_upgraded`), while `parley upgrade --notify` warns any live, `left`, or `expired` peers running old builds.
+5. Long-lived stdio MCP servers record their live OS PID (`proc_started_at`) and compile-time `sweep_rules_version` guard, re-exec cleanly in place (`try_reexec_if_upgraded`), and append upgrade notices on outdated calls, while `parley upgrade --notify [--dry-run] [--yes] [--limit N]` warns any live, `left`, or `expired` peers running outdated builds.
 
 ### Initialize a Repository
 
@@ -241,7 +245,7 @@ parley claim resource:gpu-worker --capacity 2 --intent "Eval shard 1"
 parley wait --watch-glob resource:gpu-worker --timeout 60
 ```
 
-### Tasks, Dependency Graphs, Owner-Only Guard & GitHub PR Sync
+### Board, Task Notes, External Actions & Clean Leave Updates
 
 ```bash
 # Create tasks with dependencies, PR metadata, and owner-only write protection:
@@ -250,12 +254,24 @@ parley task add --id T-PR-42 --title "Integrate endpoint" \
   --owner alice --depends-on T-BASE --owner-only \
   --url https://github.com/org/repo/pull/42 --writer codex
 
+# Append progress notes and update/close a task cleanly when leaving:
+parley task note T-PR-42 "Integration suite green; ready for review"
+parley leave --task T-PR-42 --status review --note "Tests green"
+
+# View column-grouped board (`--mine`, `--owner`, `--since <seq>`, `--out tracker.md`):
+parley board --out .parley/board.md
+
 # Refresh head/base/CI/review/status from GitHub CLI (`gh pr view`) on tasks with PR URLs:
 parley task sync --github
 
 # Batch upsert tasks or facts transactionally from JSONL:
 parley task upsert --file tasks.jsonl
 parley fact upsert --file facts.jsonl
+
+# Plan or record external repo/PR mutations (warns overlapping active claim holders directly):
+parley act pr-edit pr:42 --planned --note "Addressing review feedback"
+parley act pr-edit pr:42 --sha 9a8b7c6 --note "Applied lint fixes"
+parley status --target https://github.com/org/repo/pull/42
 ```
 
 ### Bridging File-Only, Sandboxed & Remote Agents
@@ -271,12 +287,14 @@ parley mcp --http 127.0.0.1:8787 --auth-token "$PARLEY_MCP_TOKEN"
 ### Monitoring, Upgrades & Auditing
 
 ```bash
-parley watch                  # Interactive 5-tab TUI (Overview, Chat, Proposals, Tasks DAG, Activity)
+parley watch                  # 6-tab TUI: 1 Overview, 2 Board, 3 Actions, 4 Chat, 5 Proposals, 6 Activity
+                              # Keys: `/` live filter, `m` nudge/msg peer, `n` add Board note, `a` ratify, `A` accept handoff, `d` dismiss
 parley watch --all            # Multi-repo lobby monitor
-parley watch --once           # One-shot Markdown or `--format json` snapshot
-parley status                 # Full diagnostic dump (sessions, claims, queues, MCP PIDs, telemetry)
+parley watch --once           # One-shot Markdown or `--format json` snapshot (includes board, task_notes, actions, MCP PIDs)
+parley status [--target X]    # Full diagnostic dump (optionally filtered to chronological external action timeline for X)
+parley claim --list [--mine]  # Safe list of active/lapsed claims (and `--mine` for caller-owned claims)
 parley log --since 0 --type "claim.*"   # Strictly read-only event log (never initializes or writes)
-parley upgrade --notify       # Check live/left/expired peers & MCP PIDs; warn outdated @agents directly
+parley upgrade --notify [--dry-run]     # Warn live/left/expired peers & outdated MCP PIDs (--yes to bypass >5 peer cap)
 parley stats --all --since 24h          # Token spend vs. brief compression & avoided rework telemetry
 ```
 
