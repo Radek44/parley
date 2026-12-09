@@ -548,6 +548,8 @@ pub struct McpServerRecord {
     pub pid: u32,
     pub transport: String,
     pub build_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_version: Option<u32>,
     pub started_at: String,
     pub last_seen_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1478,19 +1478,34 @@ fn call_tool(
             other => Err(AppError::InvalidInput(format!("unknown tool `{other}`"))),
         }?;
 
-        if matches!(
-            name,
-            "parley_claim"
-                | "parley_task"
-                | "parley_fact"
-                | "parley_message"
-                | "parley_propose"
-                | "parley_handoff"
-        ) {
-            if let Some(obj) = val.as_object_mut() {
+        if let Some(obj) = val.as_object_mut() {
+            if matches!(
+                name,
+                "parley_claim"
+                    | "parley_task"
+                    | "parley_fact"
+                    | "parley_message"
+                    | "parley_propose"
+                    | "parley_handoff"
+            ) {
                 if let Ok(Some(hint)) = engine.inbox_hint(agent_override, harness_override) {
                     obj.insert("inbox_hint".to_string(), json!(hint));
                 }
+            }
+            if engine.store.is_sweep_outdated().unwrap_or(false) {
+                let store_sweep = engine
+                    .store
+                    .stored_sweep_rules_version()
+                    .unwrap_or(crate::SWEEP_RULES_VERSION);
+                obj.insert(
+                    "upgrade_warning".to_string(),
+                    json!(format!(
+                        "This Parley MCP server is running outdated sweep rules v{} (store requires v{}). Restart your Parley MCP server/client to apply current lease sweep rules.",
+                        crate::SWEEP_RULES_VERSION, store_sweep
+                    )),
+                );
+            } else if let Ok(Some(notice)) = engine.store.upgrade_notice_for_current_build() {
+                obj.insert("upgrade_warning".to_string(), json!(notice));
             }
         }
         opened_engine = Some(engine);

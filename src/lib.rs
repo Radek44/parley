@@ -52,6 +52,7 @@ pub struct Engine {
 }
 
 pub const SCHEMA_VERSION: u32 = 2;
+pub const SWEEP_RULES_VERSION: u32 = 2;
 
 /// Returns the current Parley build identifier (`<pkg_version> (<sha>[-dirty])`),
 /// honoring `PARLEY_BUILD_ID` when set.
@@ -180,10 +181,14 @@ pub struct DoctorReport {
     pub build_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<String>,
+    pub store_sweep_version: u32,
+    pub compiled_sweep_version: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub session_builds: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mixed_builds_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outdated_mcp_servers: Vec<McpServerRecord>,
     pub store_dir: String,
     pub db_path: String,
     pub journal_mode: String,
@@ -219,6 +224,8 @@ pub struct UpgradeReport {
     pub schema_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_build: Option<String>,
+    pub store_sweep_version: u32,
+    pub compiled_sweep_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
     pub up_to_date_sessions: Vec<UpgradeSessionStatus>,
@@ -1519,14 +1526,28 @@ impl Engine {
         let (session_builds, mixed_builds_warning) =
             session_builds_and_mixed_warning(&current_build, &sessions);
         let schema_version = self.store.get_meta("schema_version").ok().flatten();
+        let store_sweep_version = self
+            .store
+            .stored_sweep_rules_version()
+            .unwrap_or(SWEEP_RULES_VERSION);
+        let outdated_mcp_servers: Vec<McpServerRecord> = self
+            .store
+            .list_mcp_servers(None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| !m.up_to_date)
+            .collect();
 
         DoctorReport {
             ok: self.store.db_path().is_file(),
             project_id: self.project_id.clone(),
             build_version: current_build,
             schema_version,
+            store_sweep_version,
+            compiled_sweep_version: SWEEP_RULES_VERSION,
             session_builds,
             mixed_builds_warning,
+            outdated_mcp_servers,
             store_dir: self.store_dir.to_string_lossy().into_owned(),
             db_path: self.store.db_path().to_string_lossy().into_owned(),
             journal_mode: self.store.journal_mode().to_string(),
@@ -1552,6 +1573,7 @@ impl Engine {
         let current_build = build_version();
         let schema_version = self.store.get_meta("schema_version")?;
         let latest_build = self.store.get_meta("latest_build")?;
+        let store_sweep_version = self.store.stored_sweep_rules_version()?;
         let since_window = since
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1651,6 +1673,8 @@ impl Engine {
             current_build,
             schema_version,
             latest_build,
+            store_sweep_version,
+            compiled_sweep_version: SWEEP_RULES_VERSION,
             since: Some(since_window.to_string()),
             up_to_date_sessions,
             outdated_sessions,
