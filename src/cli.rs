@@ -625,7 +625,6 @@ pub struct FactArgs {
 
 #[derive(Debug, Args)]
 pub struct MsgArgs {
-    #[arg(required = true)]
     pub body: Vec<String>,
     #[arg(long = "to")]
     pub to: Vec<String>,
@@ -640,6 +639,12 @@ pub struct MsgArgs {
     /// Mark a question or request seq/id as answered (sets reply_to and closes tracking)
     #[arg(long)]
     pub answers: Option<String>,
+    /// Mark this message as correcting an earlier message id/seq sent by you (repeatable)
+    #[arg(long = "corrects")]
+    pub corrects: Vec<String>,
+    /// Mark an earlier message id/seq sent by you as retracted/ignored (repeatable)
+    #[arg(long = "retracts")]
+    pub retracts: Vec<String>,
     #[arg(long)]
     pub allow_secret_like: bool,
 }
@@ -1888,7 +1893,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             }
             let reply_to = args.reply_to.or(args.answers);
             let body = args.body.join(" ");
-            let msg = engine.send_message(
+            let msg = engine.send_message_with_corrections(
                 agent,
                 harness,
                 args.to,
@@ -1897,11 +1902,19 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.refs,
                 args.thread,
                 reply_to,
+                args.corrects,
+                args.retracts,
                 args.allow_secret_like,
             )?;
             let rendered = format_output(cli.format, &msg, || {
+                let tags = crate::brief::format_msg_correction_tags(
+                    &msg.corrects,
+                    &msg.retracts,
+                    msg.corrected_by,
+                    msg.retracted_by,
+                );
                 let mut s = format!(
-                    "Sent message #{} [{}] to `{}`{}\n",
+                    "Sent message #{} [{}] to `{}`{}{tags}\n",
                     msg.seq,
                     msg.kind,
                     msg.to.join(", "),

@@ -1068,6 +1068,36 @@ impl Engine {
         reply_to: Option<String>,
         allow_secret_like: bool,
     ) -> Result<Message, AppError> {
+        self.send_message_with_corrections(
+            agent_override,
+            harness,
+            to,
+            kind,
+            body,
+            refs,
+            thread_id,
+            reply_to,
+            Vec::new(),
+            Vec::new(),
+            allow_secret_like,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_message_with_corrections(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        to: Vec<String>,
+        kind: String,
+        body: String,
+        refs: Vec<String>,
+        thread_id: Option<String>,
+        reply_to: Option<String>,
+        corrects: Vec<String>,
+        retracts: Vec<String>,
+        allow_secret_like: bool,
+    ) -> Result<Message, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
         self.store.send_message(MessageSendRequest {
@@ -1078,6 +1108,8 @@ impl Engine {
             refs,
             thread_id,
             reply_to,
+            corrects,
+            retracts,
             allow_secret_like,
         })
     }
@@ -1878,6 +1910,7 @@ impl Engine {
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
+                    ..Default::default()
                 })?;
                 notified_agents.push(aid.clone());
             }
@@ -1912,6 +1945,7 @@ impl Engine {
                 thread_id: None,
                 reply_to: None,
                 allow_secret_like: true,
+                ..Default::default()
             })?;
             notified = true;
         }

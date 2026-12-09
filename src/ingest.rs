@@ -244,6 +244,8 @@ pub fn ingest_once(
             refs: vec![ref_str],
             thread_id,
             reply_to: None,
+            corrects: Vec::new(),
+            retracts: Vec::new(),
             allow_secret_like: opts.allow_secret_like,
         })?;
 

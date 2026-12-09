@@ -1223,8 +1223,15 @@ fn call_tool(
                     _ => str_array(&args, "to"),
                 };
                 let kind = opt_str(&args, "kind").unwrap_or_else(|| "info".to_string());
-                let body =
-                    body_opt.ok_or_else(|| AppError::InvalidInput("`body` is required".into()))?;
+                let corrects = str_or_int_array(&args, "corrects");
+                let retracts = str_or_int_array(&args, "retracts");
+                let body = match body_opt {
+                    Some(b) => b,
+                    None if !retracts.is_empty() && corrects.is_empty() => String::new(),
+                    None => {
+                        return Err(AppError::InvalidInput("`body` is required".into()));
+                    }
+                };
                 let refs = str_array(&args, "refs");
                 let thread_id = opt_str(&args, "thread_id");
                 let reply_to_arg = opt_str(&args, "reply_to");
@@ -1238,7 +1245,7 @@ fn call_tool(
                     ));
                 }
                 let reply_to = reply_to_arg.or(answers_arg);
-                let msg = engine.send_message(
+                let msg = engine.send_message_with_corrections(
                     agent_override,
                     harness_override,
                     to,
@@ -1247,6 +1254,8 @@ fn call_tool(
                     refs,
                     thread_id,
                     reply_to,
+                    corrects,
+                    retracts,
                     false,
                 )?;
                 let acked = if !ack_seqs.is_empty() {
@@ -1265,6 +1274,12 @@ fn call_tool(
                     "thread_id": msg.thread_id,
                     "created_at": msg.created_at
                 });
+                if !msg.corrects.is_empty() {
+                    payload["corrects"] = json!(msg.corrects);
+                }
+                if !msg.retracts.is_empty() {
+                    payload["retracts"] = json!(msg.retracts);
+                }
                 if let Some(a) = acked {
                     payload["acked"] = json!(a);
                 }
@@ -1886,6 +1901,22 @@ fn str_array(v: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn str_or_int_array(v: &Value, key: &str) -> Vec<String> {
+    match v.get(key) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Number(n)) => vec![n.to_string()],
+        _ => Vec::new(),
+    }
+}
+
 fn opt_str_array(v: &Value, key: &str) -> Option<Vec<String>> {
     v.get(key).and_then(|x| x.as_array()).map(|arr| {
         arr.iter()
@@ -2075,6 +2106,8 @@ fn tool_definitions() -> Value {
                     "thread_id": { "type": "string" },
                     "reply_to": { "type": "string" },
                     "answers": { "type": "string", "description": "Mark a question/request seq or id as answered (sets reply_to)" },
+                    "corrects": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "Message id(s) or seq(s) sent by caller that this message corrects" },
+                    "retracts": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "Message id(s) or seq(s) sent by caller to mark retracted/ignored" },
                     "ack_seqs": { "type": "array", "items": { "type": "integer" }, "description": "Message seq numbers to structured-ack" }
                 }
             }

@@ -327,7 +327,7 @@ pub struct FactRecordRequest {
     pub allow_secret_like: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MessageSendRequest {
     pub from: String,
     pub to: Vec<String>,
@@ -336,6 +336,8 @@ pub struct MessageSendRequest {
     pub refs: Vec<String>,
     pub thread_id: Option<String>,
     pub reply_to: Option<String>,
+    pub corrects: Vec<String>,
+    pub retracts: Vec<String>,
     pub allow_secret_like: bool,
 }
 
@@ -699,16 +701,20 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_facts_active_key ON facts(key) WHERE superseded_by IS NULL;
 
             CREATE TABLE IF NOT EXISTS messages (
-              seq         INTEGER NOT NULL UNIQUE,
-              id          TEXT PRIMARY KEY,
-              sender      TEXT NOT NULL,
-              to_json     TEXT NOT NULL,
-              kind        TEXT NOT NULL,
-              body        TEXT NOT NULL,
-              refs_json   TEXT NOT NULL DEFAULT '[]',
-              thread_id   TEXT,
-              reply_to    TEXT,
-              created_at  TEXT NOT NULL
+              seq           INTEGER NOT NULL UNIQUE,
+              id            TEXT PRIMARY KEY,
+              sender        TEXT NOT NULL,
+              to_json       TEXT NOT NULL,
+              kind          TEXT NOT NULL,
+              body          TEXT NOT NULL,
+              refs_json     TEXT NOT NULL DEFAULT '[]',
+              thread_id     TEXT,
+              reply_to      TEXT,
+              created_at    TEXT NOT NULL,
+              corrects_json TEXT NOT NULL DEFAULT '[]',
+              retracts_json TEXT NOT NULL DEFAULT '[]',
+              corrected_by  INTEGER,
+              retracted_by  INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_messages_seq ON messages(seq);
 
@@ -843,6 +849,10 @@ impl Store {
         self.ensure_column("mcp_servers", "proc_started_at", "TEXT")?;
         self.ensure_column("messages", "thread_id", "TEXT")?;
         self.ensure_column("messages", "reply_to", "TEXT")?;
+        self.ensure_column("messages", "corrects_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        self.ensure_column("messages", "retracts_json", "TEXT NOT NULL DEFAULT '[]'")?;
+        self.ensure_column("messages", "corrected_by", "INTEGER")?;
+        self.ensure_column("messages", "retracted_by", "INTEGER")?;
         self.ensure_column("handoffs", "dismissed_by", "TEXT")?;
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, seq);",
@@ -2043,6 +2053,7 @@ impl Store {
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
+                    ..Default::default()
                 });
             }
         }
@@ -2490,6 +2501,7 @@ impl Store {
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
+                    ..Default::default()
                 });
             }
         }
@@ -2705,6 +2717,7 @@ impl Store {
             thread_id: None,
             reply_to: None,
             allow_secret_like: true,
+            ..Default::default()
         });
 
         Ok(ClaimReleaseRequest {
@@ -2790,6 +2803,7 @@ impl Store {
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
+                    ..Default::default()
                 });
             }
         }
@@ -2919,6 +2933,7 @@ impl Store {
             thread_id: None,
             reply_to: None,
             allow_secret_like: true,
+            ..Default::default()
         });
         req.status = "declined".to_string();
         Ok(req)
@@ -3047,6 +3062,7 @@ impl Store {
                 thread_id: None,
                 reply_to: None,
                 allow_secret_like: true,
+                ..Default::default()
             });
         }
         Ok(())
@@ -3905,6 +3921,46 @@ impl Store {
         Ok(rows)
     }
 
+    fn resolve_owned_message(
+        &self,
+        raw_target: &str,
+        expected_sender: &str,
+        verb: &str,
+    ) -> Result<(i64, Vec<String>, Option<String>), AppError> {
+        let trimmed = raw_target.trim();
+        let parsed_seq: Option<i64> = trimmed.trim_start_matches('#').parse().ok();
+        let row: Option<(i64, String, String, Option<String>)> = match parsed_seq {
+            Some(seq_num) => self
+                .conn
+                .query_row(
+                    "SELECT seq, sender, to_json, thread_id FROM messages WHERE id = ?1 OR seq = ?2 LIMIT 1",
+                    params![trimmed, seq_num],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?,
+            None => self
+                .conn
+                .query_row(
+                    "SELECT seq, sender, to_json, thread_id FROM messages WHERE id = ?1 LIMIT 1",
+                    params![trimmed],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?,
+        };
+        let Some((seq, sender, to_json, thread_id)) = row else {
+            return Err(AppError::InvalidInput(format!(
+                "{verb} target `{trimmed}` does not match any existing message id or seq"
+            )));
+        };
+        if sender != expected_sender {
+            return Err(AppError::InvalidInput(format!(
+                "cannot {verb} message #{seq} sent by `{sender}`; only the original sender may {verb} it"
+            )));
+        }
+        let orig_to: Vec<String> = serde_json::from_str(&to_json).unwrap_or_default();
+        Ok((seq, orig_to, thread_id))
+    }
+
     pub fn send_message(&self, req: MessageSendRequest) -> Result<Message, AppError> {
         let kind = req.kind.to_ascii_lowercase();
         if !matches!(
@@ -3915,9 +3971,44 @@ impl Store {
                 "invalid message kind `{kind}`"
             )));
         }
+
+        let mut target_details: Vec<(i64, Vec<String>, Option<String>)> = Vec::new();
+        let mut resolved_corrects: Vec<i64> = Vec::new();
+        for raw in parse_message_targets(&req.corrects) {
+            let (seq, orig_to, orig_thread) =
+                self.resolve_owned_message(&raw, &req.from, "correct")?;
+            if !resolved_corrects.contains(&seq) {
+                resolved_corrects.push(seq);
+                target_details.push((seq, orig_to, orig_thread));
+            }
+        }
+        let mut resolved_retracts: Vec<i64> = Vec::new();
+        for raw in parse_message_targets(&req.retracts) {
+            let (seq, orig_to, orig_thread) =
+                self.resolve_owned_message(&raw, &req.from, "retract")?;
+            if resolved_corrects.contains(&seq) {
+                return Err(AppError::InvalidInput(format!(
+                    "message #{seq} cannot appear in both `corrects` and `retracts`"
+                )));
+            }
+            if !resolved_retracts.contains(&seq) {
+                resolved_retracts.push(seq);
+                target_details.push((seq, orig_to, orig_thread));
+            }
+        }
+
+        let raw_body = if req.body.trim().is_empty()
+            && !resolved_retracts.is_empty()
+            && resolved_corrects.is_empty()
+        {
+            let tags: Vec<String> = resolved_retracts.iter().map(|s| format!("#{s}")).collect();
+            format!("Retracted {}", tags.join(", "))
+        } else {
+            req.body.trim().to_string()
+        };
         let body = guard_text(
             "body",
-            req.body.trim(),
+            &raw_body,
             &self.config.security,
             req.allow_secret_like,
         )?;
@@ -3926,12 +4017,22 @@ impl Store {
                 "message `body` cannot be empty".into(),
             ));
         }
+
         let mut to: Vec<String> = Vec::new();
         for entry in &req.to {
             for part in entry.split(',') {
                 let p = part.trim();
                 if !p.is_empty() && !to.iter().any(|existing| existing == p) {
                     to.push(p.to_string());
+                }
+            }
+        }
+        if to.is_empty() && !target_details.is_empty() {
+            for (_, orig_to, _) in &target_details {
+                for r in orig_to {
+                    if !to.iter().any(|existing| existing == r) {
+                        to.push(r.clone());
+                    }
                 }
             }
         }
@@ -3971,6 +4072,27 @@ impl Store {
                             "recipient `{recipient}` is currently `{eff}`{reason_note}"
                         ));
                     }
+                }
+            }
+        }
+
+        // Ensure every prior reader whose cursor or read state had already passed an updated
+        // original is directly included in recipients if not already covered.
+        for (orig_seq, orig_to, _) in &target_details {
+            let mut reader_stmt = self.conn.prepare(
+                "SELECT DISTINCT agent_id FROM cursors WHERE last_seq >= ?1
+                 UNION
+                 SELECT DISTINCT agent_id FROM message_reads WHERE seq = ?1",
+            )?;
+            let readers = reader_stmt
+                .query_map(params![orig_seq], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for reader in readers {
+                if reader == req.from || !recipient_covers_agent(orig_to, &reader) {
+                    continue;
+                }
+                if !recipient_covers_agent(&to, &reader) {
+                    to.push(format!("@{reader}"));
                 }
             }
         }
@@ -4016,6 +4138,9 @@ impl Store {
                 thread_id = parent_thread;
             }
         }
+        if thread_id.is_none() {
+            thread_id = target_details.iter().find_map(|(_, _, tid)| tid.clone());
+        }
 
         let id = new_ulid();
         let created_at = fmt_ts(now_utc());
@@ -4023,16 +4148,27 @@ impl Store {
             serde_json::to_string(&to).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
         let refs_json =
             serde_json::to_string(&req.refs).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        let corrects_json = serde_json::to_string(&resolved_corrects)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        let retracts_json = serde_json::to_string(&resolved_retracts)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
 
         let seq = self.append_event(
             &req.from,
             "message.sent",
             Some(&id),
-            &serde_json::json!({ "to": to, "kind": kind, "thread_id": thread_id }),
+            &serde_json::json!({
+                "to": to,
+                "kind": kind,
+                "thread_id": thread_id,
+                "corrects": resolved_corrects,
+                "retracts": resolved_retracts,
+            }),
         )?;
 
         self.conn.execute(
-            "INSERT INTO messages (seq, id, sender, to_json, kind, body, refs_json, thread_id, reply_to, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO messages (seq, id, sender, to_json, kind, body, refs_json, thread_id, reply_to, created_at, corrects_json, retracts_json, corrected_by, retracted_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL)",
             params![
                 seq,
                 id,
@@ -4043,9 +4179,24 @@ impl Store {
                 refs_json,
                 thread_id,
                 reply_to,
-                created_at
+                created_at,
+                corrects_json,
+                retracts_json
             ],
         )?;
+
+        for &orig_seq in &resolved_corrects {
+            self.conn.execute(
+                "UPDATE messages SET corrected_by = ?1 WHERE seq = ?2",
+                params![seq, orig_seq],
+            )?;
+        }
+        for &orig_seq in &resolved_retracts {
+            self.conn.execute(
+                "UPDATE messages SET retracted_by = ?1 WHERE seq = ?2",
+                params![seq, orig_seq],
+            )?;
+        }
 
         Ok(Message {
             seq,
@@ -4057,6 +4208,10 @@ impl Store {
             refs: req.refs,
             thread_id,
             reply_to,
+            corrects: resolved_corrects,
+            retracts: resolved_retracts,
+            corrected_by: None,
+            retracted_by: None,
             created_at,
             warnings,
         })
@@ -4064,7 +4219,7 @@ impl Store {
 
     pub fn list_messages_since(&self, since_seq: i64) -> Result<Vec<Message>, AppError> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, id, sender, to_json, kind, body, refs_json, thread_id, reply_to, created_at FROM messages WHERE seq > ?1 ORDER BY seq ASC",
+            "SELECT seq, id, sender, to_json, kind, body, refs_json, thread_id, reply_to, created_at, corrects_json, retracts_json, corrected_by, retracted_by FROM messages WHERE seq > ?1 ORDER BY seq ASC",
         )?;
         let rows = stmt
             .query_map(params![since_seq], row_to_message)?
@@ -4078,7 +4233,7 @@ impl Store {
         since_seq: i64,
     ) -> Result<Vec<Message>, AppError> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, id, sender, to_json, kind, body, refs_json, thread_id, reply_to, created_at FROM messages WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+            "SELECT seq, id, sender, to_json, kind, body, refs_json, thread_id, reply_to, created_at, corrects_json, retracts_json, corrected_by, retracted_by FROM messages WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq ASC",
         )?;
         let rows = stmt
             .query_map(params![thread_id, since_seq], row_to_message)?
@@ -4187,6 +4342,7 @@ impl Store {
             thread_id: Some(thread_id.clone()),
             reply_to: None,
             allow_secret_like: true,
+            ..Default::default()
         });
 
         Ok(Proposal {
@@ -4324,6 +4480,7 @@ impl Store {
             thread_id: Some(p.thread_id.clone()),
             reply_to: None,
             allow_secret_like: true,
+            ..Default::default()
         });
 
         let ev_type = if p.status == "needs_human" {
@@ -4813,6 +4970,7 @@ impl Store {
                 thread_id: None,
                 reply_to: None,
                 allow_secret_like: true,
+                ..Default::default()
             });
         }
         Ok(())
@@ -5720,8 +5878,8 @@ impl Store {
         reader_agent_id: Option<&str>,
     ) -> Result<Vec<Message>, AppError> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, id, sender, to_json, kind, body, refs_json, thread_id, reply_to, created_at \
-             FROM messages WHERE kind IN ('question', 'request') ORDER BY seq ASC",
+            "SELECT seq, id, sender, to_json, kind, body, refs_json, thread_id, reply_to, created_at, corrects_json, retracts_json, corrected_by, retracted_by \
+             FROM messages WHERE kind IN ('question', 'request') AND corrected_by IS NULL AND retracted_by IS NULL ORDER BY seq ASC",
         )?;
         let candidates = stmt
             .query_map([], row_to_message)?
@@ -6337,6 +6495,7 @@ impl Store {
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
+                    ..Default::default()
                 });
             }
         }
@@ -6425,17 +6584,34 @@ impl Store {
     }
 }
 
-pub fn is_message_relevant_for(m: &Message, agent_id: &str) -> bool {
-    if m.from == agent_id {
-        return false;
+fn parse_message_targets(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in raw {
+        for part in entry.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !out.iter().any(|s| s == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
     }
-    m.to.iter().any(|t| {
+    out
+}
+
+pub fn recipient_covers_agent(to: &[String], agent_id: &str) -> bool {
+    to.iter().any(|t| {
         let trimmed = t.trim();
         trimmed == "#all"
             || trimmed.starts_with('#')
             || trimmed == format!("@{agent_id}")
             || trimmed == agent_id
     })
+}
+
+pub fn is_message_relevant_for(m: &Message, agent_id: &str) -> bool {
+    if m.from == agent_id {
+        return false;
+    }
+    recipient_covers_agent(&m.to, agent_id)
 }
 
 fn normalize_doc_refs(list: &[String], repo_root: Option<&Path>) -> Result<Vec<String>, AppError> {
@@ -6523,6 +6699,8 @@ fn row_to_fact(row: &rusqlite::Row<'_>) -> rusqlite::Result<Fact> {
 fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let to_json: String = row.get(3)?;
     let refs_json: String = row.get(6)?;
+    let corrects_json: String = row.get(10)?;
+    let retracts_json: String = row.get(11)?;
     Ok(Message {
         seq: row.get(0)?,
         id: row.get(1)?,
@@ -6534,6 +6712,10 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         thread_id: row.get(7)?,
         reply_to: row.get(8)?,
         created_at: row.get(9)?,
+        corrects: serde_json::from_str(&corrects_json).unwrap_or_default(),
+        retracts: serde_json::from_str(&retracts_json).unwrap_or_default(),
+        corrected_by: row.get(12)?,
+        retracted_by: row.get(13)?,
         warnings: Vec::new(),
     })
 }

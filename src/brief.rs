@@ -200,24 +200,31 @@ pub fn build_brief_with_meta(
     let mut tier1_blockers: Vec<BriefMessage> = Vec::new();
     let mut tier2_direct: Vec<BriefMessage> = Vec::new();
     let mut tier4_broadcast_raw: Vec<(BriefMessage, String)> = Vec::new();
+    let mut folded_superseded_seqs: Vec<i64> = Vec::new();
+    let unread_seq_set: BTreeSet<i64> = relevant_msgs.iter().map(|m| m.seq).collect();
 
     for m in relevant_msgs {
+        if m.retracted_by.is_some()
+            || m.corrected_by
+                .is_some_and(|corr| unread_seq_set.contains(&corr))
+        {
+            folded_superseded_seqs.push(m.seq);
+            continue;
+        }
         let directed_to_me = m.to.iter().any(|t| is_direct_target(t, &req.agent_id));
-        let bm = BriefMessage {
-            seq: m.seq,
-            from: m.from,
-            to: m.to,
-            kind: m.kind.clone(),
-            body: m.body,
-            thread_id: m.thread_id,
-            reply_to: m.reply_to,
-        };
-        if (directed_to_me && m.kind == "blocker") || m.kind == "intent" {
+        let updates_already_read = m
+            .corrects
+            .iter()
+            .chain(m.retracts.iter())
+            .any(|&orig_seq| cursor >= orig_seq || read_seqs.contains(&orig_seq));
+        let created_at = m.created_at.clone();
+        let bm = to_brief_message(m);
+        if (directed_to_me && bm.kind == "blocker") || bm.kind == "intent" {
             tier1_blockers.push(bm);
-        } else if directed_to_me {
+        } else if directed_to_me || updates_already_read {
             tier2_direct.push(bm);
         } else {
-            tier4_broadcast_raw.push((bm, m.created_at));
+            tier4_broadcast_raw.push((bm, created_at));
         }
     }
 
@@ -584,6 +591,7 @@ pub fn build_brief_with_meta(
     )?);
 
     let mut delivered_msg_seqs: Vec<i64> = tier1_blockers.iter().map(|m| m.seq).collect();
+    delivered_msg_seqs.extend(folded_superseded_seqs);
     let mut omitted_msg_seqs: Vec<i64> = Vec::new();
 
     let superseded_handoffs_for_me =
@@ -594,15 +602,7 @@ pub fn build_brief_with_meta(
             store
                 .list_open_questions(Some(&req.agent_id))?
                 .into_iter()
-                .map(|m| BriefMessage {
-                    seq: m.seq,
-                    from: m.from,
-                    to: m.to,
-                    kind: m.kind,
-                    body: m.body,
-                    thread_id: m.thread_id,
-                    reply_to: m.reply_to,
-                })
+                .map(to_brief_message)
                 .collect()
         } else {
             Vec::new()
@@ -1220,6 +1220,50 @@ fn compute_reality_warnings(
     warnings
 }
 
+fn to_brief_message(m: Message) -> BriefMessage {
+    BriefMessage {
+        seq: m.seq,
+        from: m.from,
+        to: m.to,
+        kind: m.kind,
+        body: m.body,
+        thread_id: m.thread_id,
+        reply_to: m.reply_to,
+        corrects: m.corrects,
+        retracts: m.retracts,
+        corrected_by: m.corrected_by,
+        retracted_by: m.retracted_by,
+    }
+}
+
+pub fn format_msg_correction_tags(
+    corrects: &[i64],
+    retracts: &[i64],
+    corrected_by: Option<i64>,
+    retracted_by: Option<i64>,
+) -> String {
+    let mut parts = Vec::new();
+    if !corrects.is_empty() {
+        let seqs: Vec<String> = corrects.iter().map(|s| format!("#{s}")).collect();
+        parts.push(format!("(corrects {})", seqs.join(", ")));
+    }
+    if !retracts.is_empty() {
+        let seqs: Vec<String> = retracts.iter().map(|s| format!("#{s}")).collect();
+        parts.push(format!("(retracts {})", seqs.join(", ")));
+    }
+    if let Some(c) = corrected_by {
+        parts.push(format!("[corrected by #{c}]"));
+    }
+    if let Some(r) = retracted_by {
+        parts.push(format!("[retracted by #{r}]"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(" "))
+    }
+}
+
 /// Renders `BriefResponse` as compact, high-signal Markdown.
 pub fn format_brief_markdown(b: &BriefResponse) -> String {
     if b.no_change {
@@ -1378,8 +1422,14 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                 .as_deref()
                 .map(|t| format!(" thread={t}"))
                 .unwrap_or_default();
+            let tags = format_msg_correction_tags(
+                &m.corrects,
+                &m.retracts,
+                m.corrected_by,
+                m.retracted_by,
+            );
             out.push_str(&format!(
-                "- [#{} {}{}] **{}** -> `{}`: {}\n",
+                "- [#{} {}{}] **{}** -> `{}`: {}{tags}\n",
                 m.seq,
                 m.kind,
                 thread_note,
