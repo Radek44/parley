@@ -697,6 +697,7 @@ impl Store {
               pid           INTEGER PRIMARY KEY,
               transport     TEXT NOT NULL,
               build_id      TEXT NOT NULL,
+              sweep_version INTEGER,
               started_at    TEXT NOT NULL,
               last_seen_at  TEXT NOT NULL,
               last_agent_id TEXT
@@ -760,6 +761,7 @@ impl Store {
         self.ensure_column("sessions", "observer", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("sessions", "blocked_reason", "TEXT")?;
         self.ensure_column("sessions", "blocked_since", "TEXT")?;
+        self.ensure_column("mcp_servers", "sweep_version", "INTEGER")?;
         self.ensure_column("messages", "thread_id", "TEXT")?;
         self.ensure_column("messages", "reply_to", "TEXT")?;
         self.ensure_column("handoffs", "dismissed_by", "TEXT")?;
@@ -812,7 +814,28 @@ impl Store {
             }
             _ => {}
         }
+        let existing_sweep = self
+            .get_meta("sweep_rules_version")?
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        if crate::SWEEP_RULES_VERSION > existing_sweep {
+            self.set_meta(
+                "sweep_rules_version",
+                &crate::SWEEP_RULES_VERSION.to_string(),
+            )?;
+        }
         Ok(())
+    }
+
+    pub fn stored_sweep_rules_version(&self) -> Result<u32, AppError> {
+        Ok(self
+            .get_meta("sweep_rules_version")?
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(crate::SWEEP_RULES_VERSION))
+    }
+
+    pub fn is_sweep_outdated(&self) -> Result<bool, AppError> {
+        Ok(self.stored_sweep_rules_version()? > crate::SWEEP_RULES_VERSION)
     }
 
     pub fn upgrade_notice_for_current_build(&self) -> Result<Option<String>, AppError> {
@@ -900,6 +923,10 @@ impl Store {
     }
 
     pub fn sweep_leases(&self, now: DateTime<Utc>) -> Result<(), AppError> {
+        if self.is_sweep_outdated()? {
+            return Ok(());
+        }
+        let sweeper_build = crate::build_version();
         let grace = Duration::seconds(self.config.leases.stale_grace_seconds);
         let cutoff = fmt_ts(now - grace);
 
@@ -919,7 +946,7 @@ impl Store {
                 "system",
                 "session.expired",
                 Some(&agent_id),
-                &serde_json::json!({ "agent_id": agent_id }),
+                &serde_json::json!({ "agent_id": agent_id, "sweeper_build": sweeper_build }),
             )?;
         }
 
@@ -949,6 +976,7 @@ impl Store {
                         "agent_id": owner,
                         "globs": globs,
                         "lease_expires_at": lease_expires_at,
+                        "sweeper_build": sweeper_build,
                     }),
                 )?;
                 let _ = self.notify_next_resource_waiters(&globs);
@@ -966,6 +994,7 @@ impl Store {
         if ttl <= 0 {
             return Ok(());
         }
+        let sweeper_build = crate::build_version();
         let cutoff = fmt_ts(now - Duration::seconds(ttl));
         let mut stmt = self.conn.prepare(
             "SELECT payload_json, status, durable, accepted_by, dismissed_by FROM handoffs WHERE status = 'pending' AND created_at <= ?1",
@@ -987,7 +1016,12 @@ impl Store {
                 "system",
                 "handoff.expired",
                 Some(&h.id),
-                &serde_json::json!({ "from": h.from, "to": h.to, "task_id": h.task_id }),
+                &serde_json::json!({
+                    "from": h.from,
+                    "to": h.to,
+                    "task_id": h.task_id,
+                    "sweeper_build": sweeper_build,
+                }),
             )?;
         }
         Ok(())
@@ -5376,17 +5410,19 @@ impl Store {
         let now_str = fmt_ts(now_utc());
         let build_id = crate::build_version();
         let pid_i = i64::from(pid);
+        let sweep_ver = i64::from(crate::SWEEP_RULES_VERSION);
         self.conn.execute(
             r#"
-            INSERT INTO mcp_servers (pid, transport, build_id, started_at, last_seen_at, last_agent_id)
-            VALUES (?1, ?2, ?3, ?4, ?4, ?5)
+            INSERT INTO mcp_servers (pid, transport, build_id, sweep_version, started_at, last_seen_at, last_agent_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
             ON CONFLICT(pid) DO UPDATE SET
               transport = excluded.transport,
               build_id = excluded.build_id,
+              sweep_version = excluded.sweep_version,
               last_seen_at = excluded.last_seen_at,
               last_agent_id = COALESCE(excluded.last_agent_id, mcp_servers.last_agent_id)
             "#,
-            params![pid_i, transport, build_id, now_str, last_agent_id],
+            params![pid_i, transport, build_id, sweep_ver, now_str, last_agent_id],
         )?;
         Ok(())
     }
@@ -5404,23 +5440,30 @@ impl Store {
         since_iso: Option<&str>,
     ) -> Result<Vec<crate::model::McpServerRecord>, AppError> {
         let current_build = crate::build_version();
+        let store_sweep = self
+            .stored_sweep_rules_version()
+            .unwrap_or(crate::SWEEP_RULES_VERSION);
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<crate::model::McpServerRecord> {
             let pid_i: i64 = row.get(0)?;
             let build_id: String = row.get(2)?;
-            let up_to_date = build_id == current_build;
+            let sweep_version = row
+                .get::<_, Option<i64>>(3)?
+                .and_then(|v| u32::try_from(v).ok());
+            let up_to_date = build_id == current_build && sweep_version.unwrap_or(0) >= store_sweep;
             Ok(crate::model::McpServerRecord {
                 pid: u32::try_from(pid_i).unwrap_or(0),
                 transport: row.get(1)?,
                 build_id,
-                started_at: row.get(3)?,
-                last_seen_at: row.get(4)?,
-                last_agent_id: row.get(5)?,
+                sweep_version,
+                started_at: row.get(4)?,
+                last_seen_at: row.get(5)?,
+                last_agent_id: row.get(6)?,
                 up_to_date,
             })
         };
         if let Some(since) = since_iso {
             let mut stmt = self.conn.prepare(
-                "SELECT pid, transport, build_id, started_at, last_seen_at, last_agent_id \
+                "SELECT pid, transport, build_id, sweep_version, started_at, last_seen_at, last_agent_id \
                  FROM mcp_servers WHERE last_seen_at >= ?1 ORDER BY last_seen_at DESC",
             )?;
             let rows = stmt
@@ -5429,7 +5472,7 @@ impl Store {
             Ok(rows)
         } else {
             let mut stmt = self.conn.prepare(
-                "SELECT pid, transport, build_id, started_at, last_seen_at, last_agent_id \
+                "SELECT pid, transport, build_id, sweep_version, started_at, last_seen_at, last_agent_id \
                  FROM mcp_servers ORDER BY last_seen_at DESC",
             )?;
             let rows = stmt

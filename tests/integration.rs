@@ -8154,3 +8154,209 @@ fn test_upgrade_notify_reaches_left_and_expired_sessions_directly() {
         "expected stdio mcp_servers row cleaned up on EOF: {st}"
     );
 }
+
+#[test]
+fn test_sweep_version_guard_outdated_mcp_warning_and_sweeper_build_events() {
+    use rusqlite::Connection;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+
+    // Part A: Verify sweeper_build is recorded in session.expired, claim.expired, and handoff.expired.
+    let (c, _, err) = run_parley(repo, &["--agent", "worker-sweep", "join"]);
+    assert_eq!(c, 0, "join failed: {err}");
+    let (c, _, err) = run_parley(
+        repo,
+        &[
+            "--agent",
+            "worker-sweep",
+            "claim",
+            "src/lib.rs",
+            "--ttl",
+            "1",
+            "--intent",
+            "Short lease",
+        ],
+    );
+    assert_eq!(c, 0, "claim failed: {err}");
+    let (c, _, err) = run_parley(
+        repo,
+        &[
+            "--agent",
+            "worker-sweep",
+            "handoff",
+            "create",
+            "--summary",
+            "Expire me",
+        ],
+    );
+    assert_eq!(c, 0, "handoff failed: {err}");
+
+    let db_path = repo.join(".parley").join("local").join("state.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let past = "2020-01-01T00:00:00Z";
+        conn.execute(
+            "UPDATE sessions SET lease_expires_at = ?1 WHERE agent_id = 'worker-sweep'",
+            [past],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE claims SET lease_expires_at = ?1 WHERE agent_id = 'worker-sweep'",
+            [past],
+        )
+        .unwrap();
+        conn.execute("UPDATE handoffs SET created_at = ?1", [past])
+            .unwrap();
+    }
+
+    let (c, _, err) = run_parley_env(
+        repo,
+        &["--agent", "sweeper", "brief"],
+        &[("PARLEY_BUILD_ID", "0.5.2 (sweeper123)")],
+    );
+    assert_eq!(c, 0, "brief failed: {err}");
+
+    let (c, ev_s, _) = run_parley(repo, &["--format", "json", "log", "--since", "0"]);
+    assert_eq!(c, 0);
+    let evs: Value = serde_json::from_str(&ev_s).unwrap();
+    let events = evs.as_array().unwrap();
+    for ev_type in ["session.expired", "claim.expired", "handoff.expired"] {
+        let ev = events
+            .iter()
+            .find(|e| e["type"] == ev_type)
+            .unwrap_or_else(|| panic!("expected {ev_type} event: {evs}"));
+        assert_eq!(
+            ev["payload"]["sweeper_build"], "0.5.2 (sweeper123)",
+            "expected sweeper_build in {ev_type}: {ev}"
+        );
+    }
+
+    // Part B: Simulate a newer store sweep_rules_version (v99) and verify:
+    // 1. Current binary (v2) skips sweeping expired sessions & claims.
+    // 2. Old MCP server receives `upgrade_warning` in tool responses.
+    // 3. `doctor` and `upgrade` flag MCP servers below the store's sweep_rules_version.
+    let (c, _, err) = run_parley(repo, &["--agent", "victim", "join"]);
+    assert_eq!(c, 0, "victim join failed: {err}");
+    let (c, _, err) = run_parley(repo, &["--agent", "victim", "claim", "src/main.rs"]);
+    assert_eq!(c, 0, "victim claim failed: {err}");
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let past = "2020-01-01T00:00:00Z";
+        conn.execute(
+            "UPDATE sessions SET lease_expires_at = ?1 WHERE agent_id = 'victim'",
+            [past],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE claims SET lease_expires_at = ?1 WHERE agent_id = 'victim'",
+            [past],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('sweep_rules_version', '99') \
+             ON CONFLICT(key) DO UPDATE SET value = '99'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Spawn MCP server on current binary (sweep v2 < store v99).
+    let mut mcp_child = Command::new(bin())
+        .args(["mcp", "--no-auto-upgrade"])
+        .current_dir(repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp_child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp_child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"parley_brief","arguments":{{"agent_id":"observer-peer","harness":"codex"}}}}}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut resp_line = String::new();
+    stdout.read_line(&mut resp_line).unwrap(); // initialize
+    resp_line.clear();
+    stdout.read_line(&mut resp_line).unwrap(); // tools/call
+    let rpc_resp: Value = serde_json::from_str(&resp_line).unwrap();
+    let structured = &rpc_resp["result"]["structuredContent"];
+    assert!(
+        structured["upgrade_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("sweep rules") && w.contains("v99")),
+        "expected upgrade_warning on outdated MCP server response: {rpc_resp}"
+    );
+
+    // Victim's session and claim MUST NOT have been swept or emitted expiration events!
+    let (c, ev2_s, _) = run_parley(repo, &["--format", "json", "log", "--since", "0"]);
+    assert_eq!(c, 0);
+    let ev2: Value = serde_json::from_str(&ev2_s).unwrap();
+    assert!(
+        !ev2.as_array().unwrap().iter().any(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("session.expired" | "claim.expired")
+            ) && e["payload"]["agent_id"] == "victim"
+        }),
+        "expected no sweep expiry events for victim when sweep_rules_version > compiled: {ev2}"
+    );
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let sess_status: String = conn
+            .query_row(
+                "SELECT status FROM sessions WHERE agent_id = 'victim'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let claim_status: String = conn
+            .query_row(
+                "SELECT status FROM claims WHERE agent_id = 'victim'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sess_status, "active");
+        assert_eq!(claim_status, "active");
+    }
+
+    // `doctor` and `upgrade` flag the MCP server as outdated against store v99.
+    let (c, doc_s, _) = run_parley(repo, &["--format", "json", "doctor"]);
+    assert_eq!(c, 0);
+    let doc: Value = serde_json::from_str(&doc_s).unwrap();
+    assert_eq!(doc["store_sweep_version"], 99);
+    assert!(
+        !doc["outdated_mcp_servers"].as_array().unwrap().is_empty(),
+        "expected doctor to list MCP server below store sweep version: {doc}"
+    );
+
+    let (c, upg_s, _) = run_parley(repo, &["--format", "json", "upgrade"]);
+    assert_eq!(c, 0);
+    let upg: Value = serde_json::from_str(&upg_s).unwrap();
+    assert_eq!(upg["store_sweep_version"], 99);
+    assert!(
+        upg["mcp_servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|srv| srv["up_to_date"] == false),
+        "expected upgrade report to mark MCP server outdated: {upg}"
+    );
+
+    drop(stdin);
+    let _ = mcp_child.wait();
+}

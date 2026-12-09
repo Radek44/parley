@@ -2455,6 +2455,7 @@ fn format_doctor_md(d: &DoctorReport) -> String {
          - Project ID: `{}`\n\
          - Build: `{}`\n\
          - Schema Version: `{}`\n\
+         - Sweep Rules Version: compiled `v{}` / store `v{}`\n\
          - Store Dir: `{}`\n\
          - DB Path: `{}` ({})\n\
          - Git Detected: `{}`\n\
@@ -2469,6 +2470,8 @@ fn format_doctor_md(d: &DoctorReport) -> String {
         d.project_id,
         d.build_version,
         d.schema_version.as_deref().unwrap_or("-"),
+        d.compiled_sweep_version,
+        d.store_sweep_version,
         d.store_dir,
         d.db_path,
         d.journal_mode,
@@ -2492,6 +2495,23 @@ fn format_doctor_md(d: &DoctorReport) -> String {
     if let Some(ref warn) = d.mixed_builds_warning {
         out.push_str(&format!("- WARNING: {warn}\n"));
     }
+    if !d.outdated_mcp_servers.is_empty() {
+        out.push_str(&format!(
+            "\n### Outdated MCP Servers ({})\n",
+            d.outdated_mcp_servers.len()
+        ));
+        for srv in &d.outdated_mcp_servers {
+            out.push_str(&format!(
+                "- pid `{}` ({}, build `{}`, sweep `v{}`): last_agent=`{}`, last_seen=`{}`\n",
+                srv.pid,
+                srv.transport,
+                srv.build_id,
+                srv.sweep_version.unwrap_or(0),
+                srv.last_agent_id.as_deref().unwrap_or("-"),
+                srv.last_seen_at
+            ));
+        }
+    }
     out
 }
 
@@ -2501,6 +2521,7 @@ fn format_upgrade_md(u: &UpgradeReport) -> String {
          - Current Build: `{}`\n\
          - Schema Version: `{}`\n\
          - Latest Build Recorded: `{}`\n\
+         - Sweep Rules Version: compiled `v{}` / store `v{}`\n\
          - Window: `{}`\n\
          - Notified: `{}`{}\n\
          - Up-to-date Sessions: `{}`\n\
@@ -2508,6 +2529,8 @@ fn format_upgrade_md(u: &UpgradeReport) -> String {
         u.current_build,
         u.schema_version.as_deref().unwrap_or("-"),
         u.latest_build.as_deref().unwrap_or("-"),
+        u.compiled_sweep_version,
+        u.store_sweep_version,
         u.since.as_deref().unwrap_or("24h"),
         u.notified,
         if u.notified_agents.is_empty() {
@@ -2549,8 +2572,12 @@ fn format_upgrade_md(u: &UpgradeReport) -> String {
             } else {
                 "OUTDATED"
             };
+            let sweep_note = srv
+                .sweep_version
+                .map(|v| format!(", sweep `v{v}`"))
+                .unwrap_or_else(|| ", sweep `v0 (untracked)`".to_string());
             out.push_str(&format!(
-                "- [{tag}] pid `{}` ({}, build `{}`): last_agent=`{}`, last_seen=`{}`\n",
+                "- [{tag}] pid `{}` ({}, build `{}`{sweep_note}): last_agent=`{}`, last_seen=`{}`\n",
                 srv.pid,
                 srv.transport,
                 srv.build_id,
