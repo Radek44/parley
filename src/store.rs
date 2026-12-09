@@ -5016,7 +5016,7 @@ impl Store {
         Ok(out)
     }
 
-    pub fn get_cursor(&self, agent_id: &str) -> Result<i64, AppError> {
+    pub fn get_cursor_opt(&self, agent_id: &str) -> Result<Option<i64>, AppError> {
         let val: Option<i64> = self
             .conn
             .query_row(
@@ -5025,7 +5025,11 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(val.unwrap_or(0))
+        Ok(val)
+    }
+
+    pub fn get_cursor(&self, agent_id: &str) -> Result<i64, AppError> {
+        Ok(self.get_cursor_opt(agent_id)?.unwrap_or(0))
     }
 
     pub fn advance_cursor(&self, agent_id: &str, seq: i64) -> Result<(), AppError> {

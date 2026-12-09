@@ -91,6 +91,10 @@ pub struct BriefConfig {
     pub default_max_tokens: usize,
     pub delta_max_tokens: usize,
     pub git_cache_ttl_seconds: i64,
+    /// Maximum historical broadcasts shown on an agent's first brief (default: 3; 0 = skip all).
+    pub initial_broadcast_limit: usize,
+    /// Maximum age in hours for broadcasts shown on an agent's first brief (default: 24; 0 = no age limit).
+    pub initial_broadcast_hours: i64,
 }
 
 impl Default for BriefConfig {
@@ -99,6 +103,8 @@ impl Default for BriefConfig {
             default_max_tokens: 900,
             delta_max_tokens: 300,
             git_cache_ttl_seconds: 5,
+            initial_broadcast_limit: 3,
+            initial_broadcast_hours: 24,
         }
     }
 }
