@@ -542,19 +542,23 @@ impl Store {
             );
 
             CREATE TABLE IF NOT EXISTS claims (
-              id               TEXT PRIMARY KEY,
-              agent_id         TEXT NOT NULL,
-              worktree         TEXT NOT NULL,
-              globs_json       TEXT NOT NULL,
-              exclusions_json  TEXT NOT NULL DEFAULT '[]',
-              mode             TEXT NOT NULL CHECK (mode IN ('exclusive', 'shared')),
-              capacity         INTEGER,
-              intent           TEXT,
-              status           TEXT NOT NULL,
-              ttl_seconds      INTEGER,
-              created_at       TEXT NOT NULL,
-              lease_expires_at TEXT NOT NULL,
-              held_by          TEXT
+              id                   TEXT PRIMARY KEY,
+              agent_id             TEXT NOT NULL,
+              worktree             TEXT NOT NULL,
+              globs_json           TEXT NOT NULL,
+              exclusions_json      TEXT NOT NULL DEFAULT '[]',
+              mode                 TEXT NOT NULL CHECK (mode IN ('exclusive', 'shared')),
+              capacity             INTEGER,
+              intent               TEXT,
+              status               TEXT NOT NULL,
+              ttl_seconds          INTEGER,
+              created_at           TEXT NOT NULL,
+              lease_expires_at     TEXT NOT NULL,
+              held_by              TEXT,
+              ended_at             TEXT,
+              ended_by             TEXT,
+              loss_reported_at     TEXT,
+              takeover_notified_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(status, lease_expires_at);
             CREATE INDEX IF NOT EXISTS idx_claims_agent ON claims(agent_id, status);
@@ -741,6 +745,10 @@ impl Store {
         self.ensure_column("claims", "held_by", "TEXT")?;
         self.ensure_column("claims", "exclusions_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("claims", "capacity", "INTEGER")?;
+        self.ensure_column("claims", "ended_at", "TEXT")?;
+        self.ensure_column("claims", "ended_by", "TEXT")?;
+        self.ensure_column("claims", "loss_reported_at", "TEXT")?;
+        self.ensure_column("claims", "takeover_notified_at", "TEXT")?;
         self.ensure_column("tasks", "kind", "TEXT NOT NULL DEFAULT 'task'")?;
         self.ensure_column("tasks", "scope_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("tasks", "repro_cmd", "TEXT")?;
@@ -961,10 +969,11 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let ended_at_str = fmt_ts(now);
         for (claim_id, owner, globs_json, lease_expires_at) in expired_claims {
             let n = self.conn.execute(
-                "UPDATE claims SET status = 'expired' WHERE id = ?1 AND status IN ('active', 'stale')",
-                params![claim_id],
+                "UPDATE claims SET status = 'expired', ended_at = ?2, ended_by = 'system' WHERE id = ?1 AND status IN ('active', 'stale')",
+                params![claim_id, ended_at_str],
             )?;
             if n > 0 {
                 let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
@@ -1313,8 +1322,8 @@ impl Store {
                 let mut count = 0usize;
                 for (id, globs_json) in targets {
                     let n = self.conn.execute(
-                        "UPDATE claims SET status = 'released' WHERE id = ?1 AND status IN ('active', 'stale')",
-                        params![id],
+                        "UPDATE claims SET status = 'released', ended_at = ?2, ended_by = ?3 WHERE id = ?1 AND status IN ('active', 'stale')",
+                        params![id, now_str, agent_id],
                     )?;
                     if n > 0 {
                         count += n;
@@ -2046,6 +2055,13 @@ impl Store {
         };
 
         let remaining_conflicts = if req.force { Vec::new() } else { conflicts };
+        let _ = self.notify_previous_holders_of_ended_claims(
+            &claim.agent_id,
+            &claim.globs,
+            claim.intent.as_deref(),
+            &stolen_ids,
+            now,
+        );
         Ok(ClaimAcquireResult {
             claim: Some(claim),
             conflicts: remaining_conflicts,
@@ -2160,6 +2176,7 @@ impl Store {
 
         let mut released_ids = Vec::new();
         let mut released_globs = Vec::new();
+        let ended_at_str = fmt_ts(now_utc());
         for c in active {
             if c.agent_id != agent_id {
                 continue;
@@ -2173,8 +2190,8 @@ impl Store {
                     }));
             if matches {
                 self.conn.execute(
-                    "UPDATE claims SET status = 'released' WHERE id = ?1",
-                    params![c.id],
+                    "UPDATE claims SET status = 'released', ended_at = ?2, ended_by = ?3 WHERE id = ?1",
+                    params![c.id, ended_at_str, agent_id],
                 )?;
                 self.append_event(
                     agent_id,
@@ -2436,9 +2453,10 @@ impl Store {
             .collect();
 
         if remaining.is_empty() {
+            let ended_at_str = fmt_ts(now_utc());
             self.conn.execute(
-                "UPDATE claims SET status = ?2 WHERE id = ?1",
-                params![claim_id, final_status],
+                "UPDATE claims SET status = ?2, ended_at = ?3, ended_by = ?4 WHERE id = ?1",
+                params![claim_id, final_status, ended_at_str, actor],
             )?;
             self.append_event(
                 actor,
@@ -4257,6 +4275,178 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Returns lost claims for `agent_id` (`expired`, `stolen`, or externally `released`)
+    /// that have not yet been surfaced in an acknowledged brief (`loss_reported_at IS NULL`),
+    /// along with a display timestamp for when the claim ended.
+    pub fn list_unreported_lost_claims_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<(Claim, String)>, AppError> {
+        let now = now_utc();
+        let cutoff_24h = fmt_ts(now - Duration::seconds(86400));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, agent_id, worktree, globs_json, exclusions_json, mode, capacity, intent, \
+             status, ttl_seconds, created_at, lease_expires_at, held_by, ended_at \
+             FROM claims \
+             WHERE agent_id = ?1 \
+               AND loss_reported_at IS NULL \
+               AND (status IN ('expired', 'stolen') OR (status = 'released' AND COALESCE(ended_by, '') != ?1)) \
+               AND COALESCE(ended_at, CASE WHEN created_at >= ?2 THEN created_at ELSE lease_expires_at END) >= ?2 \
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![agent_id, cutoff_24h], |row| {
+                let globs_json: String = row.get(3)?;
+                let exclusions_json: String = row.get(4)?;
+                let cap_opt: Option<i64> = row.get(6)?;
+                let created_at: String = row.get(10)?;
+                let lease_expires_at: String = row.get(11)?;
+                let ended_at: Option<String> = row.get(13)?;
+                let display_ended = ended_at.unwrap_or_else(|| lease_expires_at.clone());
+                let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
+                let exclusions: Vec<String> =
+                    serde_json::from_str(&exclusions_json).unwrap_or_default();
+                Ok((
+                    Claim {
+                        id: row.get(0)?,
+                        agent_id: row.get(1)?,
+                        worktree: row.get(2)?,
+                        globs,
+                        exclusions,
+                        mode: row.get(5)?,
+                        capacity: cap_opt.and_then(|v| u32::try_from(v).ok()),
+                        intent: row.get(7)?,
+                        held_by: row.get(12)?,
+                        status: row.get(8)?,
+                        ttl_seconds: row.get(9)?,
+                        created_at,
+                        lease_expires_at,
+                    },
+                    display_ended,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn mark_claim_losses_reported(&self, claim_ids: &[String]) -> Result<(), AppError> {
+        if claim_ids.is_empty() {
+            return Ok(());
+        }
+        let now_str = fmt_ts(now_utc());
+        for cid in claim_ids {
+            self.conn.execute(
+                "UPDATE claims SET loss_reported_at = ?2 WHERE id = ?1 AND loss_reported_at IS NULL",
+                params![cid, now_str],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn notify_previous_holders_of_ended_claims(
+        &self,
+        new_holder: &str,
+        new_globs: &[String],
+        new_intent: Option<&str>,
+        stolen_ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let default_ttl = self.config.leases.claim_ttl_seconds.max(1);
+        let cutoff_recent = fmt_ts(now - Duration::seconds(86400));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, agent_id, globs_json, exclusions_json, ttl_seconds, created_at, lease_expires_at, ended_at \
+             FROM claims \
+             WHERE agent_id != ?1 \
+               AND status IN ('expired', 'stolen', 'released') \
+               AND takeover_notified_at IS NULL \
+               AND COALESCE(ended_at, CASE WHEN created_at >= ?2 THEN created_at ELSE lease_expires_at END) >= ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![new_holder, cutoff_recent], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let stolen_set: std::collections::HashSet<&str> =
+            stolen_ids.iter().map(String::as_str).collect();
+        let mut by_owner: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let mut notified_ids: Vec<String> = Vec::new();
+
+        for (cid, owner, globs_json, excl_json, ttl_opt, created_at, lease_exp, ended_opt) in rows {
+            if stolen_set.contains(cid.as_str()) {
+                continue;
+            }
+            let window_secs = ttl_opt.unwrap_or(default_ttl).max(1800);
+            let within_ttl = if let Some(ref ended_s) = ended_opt {
+                parse_ts(ended_s)
+                    .map(|ts| now <= ts + Duration::seconds(window_secs))
+                    .unwrap_or(true)
+            } else {
+                parse_ts(&lease_exp)
+                    .map(|ts| now <= ts + Duration::seconds(window_secs))
+                    .unwrap_or_else(|_| false)
+                    || parse_ts(&created_at)
+                        .map(|ts| now <= ts + Duration::seconds(window_secs))
+                        .unwrap_or(false)
+            };
+            if !within_ttl {
+                continue;
+            }
+            let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
+            let excl: Vec<String> = serde_json::from_str(&excl_json).unwrap_or_default();
+            let overlaps = globs_overlap_with_exclusions(&globs, &excl, new_globs, &[]);
+            if overlaps.is_empty() {
+                continue;
+            }
+            notified_ids.push(cid);
+            by_owner.entry(owner).or_default().extend(overlaps);
+        }
+
+        if notified_ids.is_empty() {
+            return Ok(());
+        }
+        let now_str = fmt_ts(now);
+        for cid in &notified_ids {
+            self.conn.execute(
+                "UPDATE claims SET takeover_notified_at = ?2 WHERE id = ?1",
+                params![cid, now_str],
+            )?;
+        }
+        let intent_note = new_intent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|i| format!(" (intent: {i})"))
+            .unwrap_or_default();
+        for (prev_owner, mut globs) in by_owner {
+            globs.sort();
+            globs.dedup();
+            let _ = self.send_message(MessageSendRequest {
+                from: new_holder.to_string(),
+                to: vec![format!("@{prev_owner}")],
+                kind: "warning".to_string(),
+                body: format!(
+                    "Your ended claim on [{}] was claimed by `{new_holder}`{intent_note}.",
+                    globs.join(", "),
+                ),
+                refs: globs,
+                thread_id: None,
+                reply_to: None,
+                allow_secret_like: true,
+            });
+        }
+        Ok(())
     }
 
     fn matching_handoffs_since(
