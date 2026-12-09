@@ -221,6 +221,24 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 
 - **`initialize` Auto-Discovery**: Reads `params.clientInfo.name` to infer harness identity (`claude-code`, `codex`, `antigravity`, `cursor`) when `--harness` is omitted. On `parley enable`d repos, auto-joins the session and returns dynamic `result.instructions` listing the assigned `agent_id`, active peers, and any active child repos. Outside git repos (or when `cwd == /`), checks `~/.parley/registry.json` + depth-1 child repos and returns `result.instructions` naming active nearby repos without creating any `.parley` directory. On unenabled/solo repos with no active neighbors, returns no `instructions` and creates no session.
 
-Exposes **10 tools** and **4 read-only resources**:
-- **Tools**: `parley_brief`, `parley_claim`, `parley_task`, `parley_fact`, `parley_message`, `parley_propose`, `parley_wait`, `parley_handoff`, `parley_leave`, `parley_discover`.
+Exposes **12 tools** and **4 read-only resources**:
+- **Tools**: `parley_brief`, `parley_claim`, `parley_task`, `parley_fact`, `parley_message`, `parley_propose`, `parley_wait`, `parley_handoff`, `parley_board`, `parley_act`, `parley_leave`, `parley_discover`.
 - **Resources**: `parley://brief`, `parley://peers`, `parley://messages/unread`, `parley://proposals/open`.
+
+### 6.1 Tool Result Format
+
+A `tools/call` result carries exactly one text block (`result.content[0].text`) and no `structuredContent`. Results stay in the calling agent's context for the rest of its session, so the default is written for a reader:
+
+| Mode | Selected by | `content[0].text` |
+|---|---|---|
+| **Text** (default) | nothing, or `format: "text"` on the call | `parley_brief` and `parley_board` return the same Markdown as the CLI. Mutations return a one-line acknowledgement (`ok claim <id> [exclusive] src/auth/jwt.rs — lease 20m (to 22:43Z)`), followed by `conflict:`, `warn:` and `lane:` lines when present. Lists return one line per item. Trailing `inbox:` and `upgrade:` lines carry the inbox hint and upgrade warning. |
+| **JSON** | `format: "json"` on the call, or a server started as `parley --format json mcp` | The full result object as compact (single-line) JSON. |
+
+- Acknowledgements omit fields the caller just sent. Identifiers the caller needs later (claim, handoff, proposal and fact IDs, message and note `seq`) are always present.
+- Accepting or dismissing a handoff prints its summary, remaining work, risks, changed files and verified commands; creating or amending one does not echo them.
+- A claim acknowledgement prints at most three `lane:` warnings and a count of the rest. JSON mode returns all of them.
+- Result keys without a dedicated text rendering are printed as `key: value` lines, so no field is dropped silently.
+- Errors set `isError: true`. Text mode returns `error: <message>` plus one `conflict:` line per strict conflict; JSON mode returns `{"error", "exit_code", "conflicts"?}`.
+- `format` is accepted on every tool and is deliberately left out of the tool schemas to keep `tools/list` small.
+- `parley_task` accepts `add` and `update` as aliases of `upsert`.
+- Resources with `mimeType: application/json` return compact JSON.

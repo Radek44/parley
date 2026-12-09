@@ -34,6 +34,7 @@ Review and track remaining Phase 2 design choices.
 
 - **Option A — Feature-branch commits (`.parley/`) (Current default)**: Durable `decisions/`, `tasks/`, `handoffs/`, and `proposals/` travel in the working branch/PR. Zero extra git machinery; naturally reviewable in PRs.
 - **Option B — Dedicated orphan git branch (`parley-sync`) via `parley push` / `parley pull`**: Keeps coordination artifacts completely out of product PR diffs while still using Git as the transport.
+- **Option C — One hub with thin clients *(direction accepted 2026-12-09)***: An optional long-lived `parley serve` on an always-on machine owns the store and is the only process that applies lease rules. The CLI, hooks, and a stdio MCP shim on other machines forward to it and report their own host, worktree, branch, and dirty files. Local-only use keeps the zero-daemon model. Sandboxes that cannot reach the hub fall back to an outbox on their work branch; managed cloud sessions can push only to their assigned branch, which rules out Option B for them. Design, prerequisites (credential-bound identity, release binaries), and sequencing: [EVOLUTION_REVIEW.md §4.F–§4.G](EVOLUTION_REVIEW.md).
 
 ---
 

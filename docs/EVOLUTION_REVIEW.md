@@ -28,6 +28,36 @@ Token counts use the `o200k_base` tokenizer as a stand-in. Claude's tokenizer gi
 
 Suggested order is in §5; the decisions that are yours are in §6.
 
+### Status since the review
+
+Sections 2–4 describe the code as reviewed at `a311085`. Changes made afterwards are tracked here.
+
+| Item | Status | Result |
+|---|---|---|
+| Decision 1: optional hub | **Accepted** (2026-12-09) | Recorded in [OPEN_QUESTIONS.md §4](OPEN_QUESTIONS.md); not yet built |
+| Decision 2: MCP result format | **Accepted** (2026-12-09); nothing parses the JSON text | Implemented, see below |
+| A1 Compact text over MCP | **Done** | Markdown brief and board, one line per list item, a single text block, no `structuredContent`. JSON on request: `format: "json"` per call or `parley --format json mcp` |
+| A2 One-line acknowledgements | **Done** | `ok claim <id> [exclusive] src/auth/jwt.rs — lease 20m (to 22:43Z)` |
+| A8 Forgiving input (part) | **Done** | `parley_task` accepts `add` and `update`; claim acknowledgements print three `lane:` warnings plus a count |
+
+Measured on one store with both builds, 14 representative calls **[M]**:
+
+| Call | Before, text block | Before, text + `structuredContent` | After |
+|---|---|---|---|
+| `brief` full | 1,884 tok | 3,231 tok | 723 tok |
+| `brief` delta | 1,729 | 2,969 | 632 |
+| `board`, all open | 6,011 | 10,075 | 1,602 |
+| `task list`, default | 3,167 | 5,351 | 939 |
+| `claim` acquire | 445 | 839 | 175 |
+| `message` send | 128 | 232 | 53 |
+| `task` upsert | 167 | 292 | 40 |
+| `wait`, timed out | 472 | 805 | 17 |
+| **All 14 calls** | **16,488** | **28,057** | **4,952** |
+
+That is 70% fewer tokens than the old text block alone, and 82% fewer where a client forwarded both blocks. The result format is specified in [PROTOCOL.md §6.1](PROTOCOL.md).
+
+Still open from §4.A: A3 (budget on rendered text), A4 (short handles), A5 (tier order), A6 (handoff instruction text), A7 (system notices) and A9–A11.
+
 ---
 
 ## 2. What the 44 issues say
@@ -434,8 +464,8 @@ flowchart LR
 
 ## 6. Decisions that are yours
 
-1. **Zero daemon, or an optional hub?** Hub mode adds a long-lived `parley serve` for cross-machine use. Local-only users keep today's model. This is the main architectural choice in this document.
-2. **What MCP returns by default.** A1 changes `content.text` from JSON to Markdown. Any client parsing that text needs `format: "json"`. Is anything relying on the JSON text today?
+1. **Zero daemon, or an optional hub?** *Decided 2026-12-09: yes, an optional hub.* Hub mode adds a long-lived `parley serve` for cross-machine use. Local-only users keep today's model.
+2. **What MCP returns by default.** *Decided 2026-12-09: compact text; nothing parses the JSON text. Implemented.* Clients that want the object pass `format: "json"`.
 3. **How assertive the Stop hook should be.** B2 makes Claude continue its turn when a direct message is unread. Useful, and it can also extend sessions; a per-repository switch is the natural default.
 4. **Trust root for access.** SSH keys tied to GitHub usernames (G3) is the lightest option for one person on several machines. A team would push toward OAuth sooner.
 5. **Whether messages should ever enter git.** The outbox fallback puts session content on a work branch. That is acceptable only with G8, or for repositories where every collaborator may read it.
