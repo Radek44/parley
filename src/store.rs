@@ -18,6 +18,43 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+fn glob_matches_repo_path(root: &Path, norm_glob: &str) -> bool {
+    if !norm_glob.contains(['*', '?', '[', '{']) {
+        return root.join(norm_glob).exists();
+    }
+    let pattern = [norm_glob.to_string()];
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > 10_000 {
+                // Avoid scanning huge trees into rejecting a valid glob; bail conservatively as matched.
+                return true;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s == ".git" || name_s == ".parley" || name_s == "target" {
+                continue;
+            }
+            if let Ok(rel_p) = path.strip_prefix(root) {
+                let rel = rel_p.to_string_lossy().replace('\\', "/");
+                if crate::util::path_matches_any_glob(&rel, &pattern) {
+                    return true;
+                }
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push(path);
+            }
+        }
+    }
+    false
+}
+
 fn short_sha256(input: &str, len: usize) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
@@ -243,6 +280,8 @@ pub struct ClaimAcquireResult {
     pub lane_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub takeover_hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1676,6 +1715,17 @@ impl Store {
                 "at least one path/glob, `lane:<slug>`, or `resource:<slug>` is required".into(),
             ));
         }
+        for raw in &req.globs {
+            let trimmed = raw.trim();
+            if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "list" | "ls" | "show" | "status" | "mine"
+            ) {
+                return Err(AppError::InvalidInput(format!(
+                    "`{trimmed}` looks like a subcommand, not a path/glob; to list claims, run `parley status` (or `parley claim --list`), or pass `./{trimmed}` if you meant a file"
+                )));
+            }
+        }
         let mut mode = req.mode.to_ascii_lowercase();
         if mode != "exclusive" && mode != "shared" {
             return Err(AppError::InvalidInput(format!(
@@ -1766,6 +1816,31 @@ impl Store {
         let lane_warnings = self.compute_lane_warnings(&req.agent_id, &norm_globs, repo_root)?;
         let takeover_hints =
             self.same_worktree_takeover_hints(&req.agent_id, &req.worktree, &conflicts, req.force)?;
+        let mut warnings = Vec::new();
+        if norm_globs.iter().any(|g| g.starts_with("lane:"))
+            && req
+                .intent
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            warnings.push(
+                "lane claim has no `--intent`; pass `--intent \"...\"` so peers know what this lane is doing"
+                    .to_string(),
+            );
+        }
+        if mode == "exclusive" {
+            if let Some(root) = repo_root {
+                for g in &norm_globs {
+                    if !is_virtual_target(g) && !is_url(g) && !glob_matches_repo_path(root, g) {
+                        warnings.push(format!(
+                            "exclusive glob `{g}` matched no existing path in the worktree"
+                        ));
+                    }
+                }
+            }
+        }
         let strict = req.strict || self.config.claims.is_strict();
         let has_blocking = conflicts
             .iter()
@@ -1803,6 +1878,7 @@ impl Store {
                             protected_warnings,
                             lane_warnings,
                             takeover_hints,
+                            warnings,
                         });
                     }
                     let (entry, pos) = self.enqueue_resource_waiter(
@@ -1832,6 +1908,7 @@ impl Store {
                         protected_warnings,
                         lane_warnings,
                         takeover_hints,
+                        warnings,
                     });
                 }
                 // Check FIFO head if someone else is already waiting? Grant anyway if seats are open,
@@ -1860,6 +1937,7 @@ impl Store {
                 protected_warnings,
                 lane_warnings,
                 takeover_hints,
+                warnings,
             });
         }
 
@@ -2074,6 +2152,7 @@ impl Store {
             protected_warnings,
             lane_warnings,
             takeover_hints,
+            warnings,
         })
     }
 
