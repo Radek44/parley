@@ -59,6 +59,7 @@ pub struct SetupOptions {
     pub no_install_bin: bool,
     pub no_global_rules: bool,
     pub no_global_hooks: bool,
+    pub hooks_only: bool,
     pub home_override: Option<PathBuf>,
     pub bin_path_override: Option<PathBuf>,
 }
@@ -80,6 +81,10 @@ pub struct HarnessStatus {
     pub skill_installed: bool,
     pub global_rule_installed: bool,
     pub global_hooks_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_hooks: Vec<String>,
     pub config_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skill_path: Option<String>,
@@ -95,6 +100,9 @@ pub struct GlobalDoctorReport {
 }
 
 fn select_targets(home: &Path, opts: &SetupOptions) -> Vec<&'static str> {
+    if opts.hooks_only && !opts.claude && !opts.codex && !opts.antigravity && !opts.cursor {
+        return vec!["claude"];
+    }
     if opts.claude || opts.codex || opts.antigravity || opts.cursor {
         let mut t = Vec::new();
         if opts.antigravity {
@@ -144,6 +152,17 @@ fn resolve_and_install_bin(
 
     let local_bin = home.join(".local").join("bin").join("parley");
     let current_exe = std::env::current_exe().ok();
+
+    if opts.hooks_only {
+        let chosen = if local_bin.is_file() {
+            local_bin.to_string_lossy().into_owned()
+        } else {
+            current_exe
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "parley".to_string())
+        };
+        return Ok(chosen);
+    }
 
     if opts.no_install_bin {
         let chosen = current_exe
@@ -204,6 +223,28 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
     let bin_path = resolve_and_install_bin(&home, opts, &mut actions)?;
 
     for target in &targets {
+        if opts.hooks_only {
+            if *target == "claude" {
+                let settings_path = home.join(".claude").join("settings.json");
+                if opts.uninstall {
+                    if settings_path.is_file() {
+                        crate::init::remove_claude_hooks(
+                            &settings_path,
+                            opts.dry_run,
+                            &mut actions,
+                        )?;
+                    }
+                } else {
+                    upsert_global_claude_hooks(
+                        &settings_path,
+                        &bin_path,
+                        opts.dry_run,
+                        &mut actions,
+                    )?;
+                }
+            }
+            continue;
+        }
         match *target {
             "antigravity" => {
                 let mcp_path = home.join(".gemini").join("config").join("mcp_config.json");
@@ -385,6 +426,9 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
     let cursor_json = home.join(".cursor").join("mcp.json");
     let cursor_rule = home.join(".cursor").join("rules").join("parley.mdc");
 
+    let (claude_hooks_status, claude_missing_hooks) = inspect_claude_parley_hooks(&claude_settings);
+    let claude_hooks_ok = claude_hooks_status == "configured";
+
     let harnesses = vec![
         HarnessStatus {
             harness: "antigravity".to_string(),
@@ -393,6 +437,8 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
             skill_installed: agy_skill.is_file(),
             global_rule_installed: file_contains_marker(&agy_rule),
             global_hooks_configured: false,
+            hooks_status: None,
+            missing_hooks: Vec::new(),
             config_path: agy_mcp.to_string_lossy().into_owned(),
             skill_path: Some(agy_skill.to_string_lossy().into_owned()),
         },
@@ -403,6 +449,8 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
             skill_installed: codex_skill.is_file(),
             global_rule_installed: file_contains_marker(&codex_rule),
             global_hooks_configured: false,
+            hooks_status: None,
+            missing_hooks: Vec::new(),
             config_path: codex_toml.to_string_lossy().into_owned(),
             skill_path: Some(codex_skill.to_string_lossy().into_owned()),
         },
@@ -412,7 +460,9 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
             mcp_configured: json_has_mcp_server(&claude_json, "parley"),
             skill_installed: claude_skill.is_file(),
             global_rule_installed: file_contains_marker(&claude_rule),
-            global_hooks_configured: json_has_claude_parley_hooks(&claude_settings),
+            global_hooks_configured: claude_hooks_ok,
+            hooks_status: Some(claude_hooks_status),
+            missing_hooks: claude_missing_hooks,
             config_path: claude_json.to_string_lossy().into_owned(),
             skill_path: Some(claude_skill.to_string_lossy().into_owned()),
         },
@@ -423,6 +473,8 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
             skill_installed: false,
             global_rule_installed: cursor_rule.is_file(),
             global_hooks_configured: false,
+            hooks_status: None,
+            missing_hooks: Vec::new(),
             config_path: cursor_json.to_string_lossy().into_owned(),
             skill_path: None,
         },
@@ -648,47 +700,86 @@ fn file_contains_marker(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn json_has_claude_parley_hooks(path: &Path) -> bool {
+pub const EXPECTED_CLAUDE_HOOK_EVENTS: [&str; 5] = [
+    "SessionStart",
+    "PreToolUse",
+    "Notification",
+    "Stop",
+    "SessionEnd",
+];
+
+fn event_has_parley_hook(hooks: &Map<String, Value>, event: &str) -> bool {
+    hooks
+        .get(event)
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|entry| {
+                entry
+                    .get("hooks")
+                    .and_then(|h| h.as_array())
+                    .is_some_and(|hs| {
+                        hs.iter().any(|item| {
+                            item.get("command")
+                                .and_then(|c| c.as_str())
+                                .is_some_and(|c| {
+                                    c.starts_with("parley ")
+                                        || c.contains("/parley hook ")
+                                        || c.contains("\\parley hook ")
+                                })
+                        })
+                    })
+            })
+        })
+}
+
+pub fn inspect_claude_parley_hooks(path: &Path) -> (String, Vec<String>) {
+    let all_missing = || {
+        EXPECTED_CLAUDE_HOOK_EVENTS
+            .iter()
+            .map(|e| (*e).to_string())
+            .collect::<Vec<_>>()
+    };
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
+        return ("missing".to_string(), all_missing());
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return false;
+        return ("missing".to_string(), all_missing());
     };
     let Some(hooks) = val.get("hooks").and_then(|v| v.as_object()) else {
-        return false;
+        return ("missing".to_string(), all_missing());
     };
-    [
-        "SessionStart",
-        "PreToolUse",
-        "Stop",
-        "SessionEnd",
-        "Notification",
-    ]
-    .iter()
-    .any(|event| {
-        hooks
-            .get(*event)
-            .and_then(|v| v.as_array())
-            .is_some_and(|arr| {
-                arr.iter().any(|entry| {
-                    entry
-                        .get("hooks")
-                        .and_then(|h| h.as_array())
-                        .is_some_and(|hs| {
-                            hs.iter().any(|item| {
-                                item.get("command")
-                                    .and_then(|c| c.as_str())
-                                    .is_some_and(|c| {
-                                        c.starts_with("parley ")
-                                            || c.contains("/parley hook ")
-                                            || c.contains("\\parley hook ")
-                                    })
-                            })
-                        })
-                })
-            })
-    })
+    let mut present = 0usize;
+    let mut missing = Vec::new();
+    for event in EXPECTED_CLAUDE_HOOK_EVENTS {
+        if event_has_parley_hook(hooks, event) {
+            present += 1;
+        } else {
+            missing.push(event.to_string());
+        }
+    }
+    let status = if missing.is_empty() {
+        "configured"
+    } else if present > 0 {
+        "partial"
+    } else {
+        "missing"
+    };
+    (status.to_string(), missing)
+}
+
+pub fn global_claude_missing_hooks(home_override: Option<&Path>) -> Option<(String, Vec<String>)> {
+    let home = resolve_home_dir(home_override)?;
+    let claude_detected = home.join(".claude").is_dir() || home.join(".claude.json").is_file();
+    if !claude_detected {
+        return None;
+    }
+    let settings = home.join(".claude").join("settings.json");
+    let (status, missing) = inspect_claude_parley_hooks(&settings);
+    if status == "configured" {
+        None
+    } else {
+        Some((status, missing))
+    }
 }
 
 fn upsert_cursor_rule(

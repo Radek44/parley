@@ -8360,3 +8360,129 @@ fn test_sweep_version_guard_outdated_mcp_warning_and_sweeper_build_events() {
     drop(stdin);
     let _ = mcp_child.wait();
 }
+
+#[test]
+fn test_claude_hooks_partial_reporting_upgrade_and_hooks_only_setup() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let fake_home = tmp.path().join("home");
+    std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+
+    // Legacy ~/.claude/settings.json missing Notification hook.
+    let settings_path = fake_home.join(".claude").join("settings.json");
+    let legacy_settings = serde_json::json!({
+        "hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": "parley hook session-start --harness claude-code"}]}],
+            "PreToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "parley hook pre-edit --harness claude-code"}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "parley hook stop --harness claude-code"}]}],
+            "SessionEnd": [{"hooks": [{"type": "command", "command": "parley hook session-end --harness claude-code"}]}]
+        }
+    });
+    std::fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&legacy_settings).unwrap(),
+    )
+    .unwrap();
+    let claude_json_path = fake_home.join(".claude.json");
+    let claude_json_sentinel = "{\"custom\":true}\n";
+    std::fs::write(&claude_json_path, claude_json_sentinel).unwrap();
+
+    let fake_home_s = fake_home.to_string_lossy().into_owned();
+    let env_home = [("HOME", fake_home_s.as_str())];
+
+    // 1. doctor --global JSON and Markdown report partial hooks and missing Notification.
+    let (c, doc_s, err) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "doctor",
+            "--global",
+            "--home",
+            &fake_home_s,
+        ],
+        &env_home,
+    );
+    assert_eq!(c, 0, "doctor --global failed: {err}");
+    let doc: Value = serde_json::from_str(&doc_s).unwrap();
+    let claude = doc["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["harness"] == "claude-code")
+        .unwrap();
+    assert_eq!(claude["global_hooks_configured"], false);
+    assert_eq!(claude["hooks_status"], "partial");
+    assert_eq!(claude["missing_hooks"], serde_json::json!(["Notification"]));
+
+    let (c, doc_md, _) = run_parley_env(
+        &repo,
+        &["doctor", "--global", "--home", &fake_home_s],
+        &env_home,
+    );
+    assert_eq!(c, 0);
+    assert!(
+        doc_md.contains("hooks: partial (missing: Notification)"),
+        "expected partial hook line in doctor --global markdown: {doc_md}"
+    );
+
+    // 2. parley upgrade flags missing Notification and recommends `parley setup --hooks-only`.
+    let (c, upg_s, err) = run_parley_env(&repo, &["--format", "json", "upgrade"], &env_home);
+    assert_eq!(c, 0, "upgrade failed: {err}");
+    let upg: Value = serde_json::from_str(&upg_s).unwrap();
+    assert_eq!(
+        upg["missing_claude_hooks"],
+        serde_json::json!(["Notification"])
+    );
+    assert!(
+        upg["hooks_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("Notification") && w.contains("parley setup --hooks-only")),
+        "expected hooks_warning in upgrade output: {upg}"
+    );
+
+    // 3. parley setup --hooks-only adds Notification without touching ~/.claude.json or CLAUDE.md/SKILL.md.
+    let (c, _, err) = run_parley_env(
+        &repo,
+        &["setup", "--hooks-only", "--home", &fake_home_s],
+        &env_home,
+    );
+    assert_eq!(c, 0, "setup --hooks-only failed: {err}");
+    assert_eq!(
+        std::fs::read_to_string(&claude_json_path).unwrap(),
+        claude_json_sentinel
+    );
+    assert!(!fake_home.join(".claude").join("CLAUDE.md").exists());
+    assert!(!fake_home.join(".claude").join("skills").exists());
+
+    // 4. doctor --global now reports configured=true and empty missing_hooks; upgrade warning clears.
+    let (c, doc2_s, _) = run_parley_env(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "doctor",
+            "--global",
+            "--home",
+            &fake_home_s,
+        ],
+        &env_home,
+    );
+    assert_eq!(c, 0);
+    let doc2: Value = serde_json::from_str(&doc2_s).unwrap();
+    let claude2 = doc2["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["harness"] == "claude-code")
+        .unwrap();
+    assert_eq!(claude2["global_hooks_configured"], true);
+    assert_eq!(claude2["hooks_status"], "configured");
+    assert!(claude2.get("missing_hooks").is_none());
+
+    let (c, upg2_s, _) = run_parley_env(&repo, &["--format", "json", "upgrade"], &env_home);
+    assert_eq!(c, 0);
+    let upg2: Value = serde_json::from_str(&upg2_s).unwrap();
+    assert!(upg2.get("hooks_warning").is_none());
+}

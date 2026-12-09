@@ -310,6 +310,9 @@ pub struct SetupArgs {
     /// Do not configure global silent-when-solo Claude Code hooks
     #[arg(long)]
     pub no_global_hooks: bool,
+    /// Only install or update missing Claude Code hook entries without changing binary, MCP, skill, or rules
+    #[arg(long)]
+    pub hooks_only: bool,
 }
 
 #[derive(Debug, Args)]
@@ -812,6 +815,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 no_install_bin: args.no_install_bin,
                 no_global_rules: args.no_global_rules,
                 no_global_hooks: args.no_global_hooks,
+                hooks_only: args.hooks_only,
                 home_override: args.home,
                 bin_path_override: args.bin_path,
             })?;
@@ -2495,6 +2499,9 @@ fn format_doctor_md(d: &DoctorReport) -> String {
     if let Some(ref warn) = d.mixed_builds_warning {
         out.push_str(&format!("- WARNING: {warn}\n"));
     }
+    if let Some(ref warn) = d.hooks_warning {
+        out.push_str(&format!("- WARNING: {warn}\n"));
+    }
     if !d.outdated_mcp_servers.is_empty() {
         out.push_str(&format!(
             "\n### Outdated MCP Servers ({})\n",
@@ -2586,6 +2593,9 @@ fn format_upgrade_md(u: &UpgradeReport) -> String {
             ));
         }
     }
+    if let Some(ref warn) = u.hooks_warning {
+        out.push_str(&format!("\n- WARNING: {warn}\n"));
+    }
     out
 }
 
@@ -2604,7 +2614,13 @@ fn format_global_doctor_md(d: &GlobalDoctorReport) -> String {
     );
     for h in &d.harnesses {
         let hooks_part = if h.harness == "claude-code" {
-            format!(", hooks: `{}`", h.global_hooks_configured)
+            match h.hooks_status.as_deref() {
+                Some("partial") => {
+                    format!(", hooks: partial (missing: {})", h.missing_hooks.join(", "))
+                }
+                Some("configured") => ", hooks: `true`".to_string(),
+                _ => ", hooks: `false`".to_string(),
+            }
         } else {
             String::new()
         };
