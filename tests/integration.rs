@@ -8868,3 +8868,123 @@ fn test_fresh_agent_broadcast_cap_newest_first_and_direct_fifo() {
         "expected 0 historical broadcasts with initial_broadcast_limit=0: {zero}"
     );
 }
+
+#[test]
+fn test_claim_list_guard_and_warnings() {
+    let dir = TempDir::new().unwrap();
+    let repo_pb = init_plain_repo(&dir);
+    let repo = repo_pb.as_path();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src").join("real.rs"), "pub fn ok() {}\n").unwrap();
+
+    // 1. Subcommand-like bare words are rejected and acquire 0 claims.
+    for word in ["list", "ls", "show", "status", "mine"] {
+        let (c, _, err) = run_parley(repo, &["--agent", "alice", "claim", word]);
+        assert_ne!(c, 0, "expected `{word}` to be rejected");
+        assert!(
+            err.contains("parley status") && err.contains("parley claim --list"),
+            "missing hint for `{word}`: {err}"
+        );
+    }
+    let st0 = status_json(repo);
+    assert!(
+        st0["claims"].as_array().is_none_or(|a| a.is_empty()),
+        "rejected bare words must create 0 claims: {st0}"
+    );
+
+    // 2. Acquire real claims for alice and bob; inspect with `claim --list` and `claim --list --mine`.
+    let (c, _, err) = run_parley(
+        repo,
+        &[
+            "--agent",
+            "alice",
+            "claim",
+            "src/real.rs",
+            "--intent",
+            "Edit real file",
+        ],
+    );
+    assert_eq!(c, 0, "alice claim failed: {err}");
+    let (c, _, err) = run_parley(
+        repo,
+        &[
+            "--agent",
+            "bob",
+            "claim",
+            "lane:docs",
+            "--intent",
+            "Write docs",
+        ],
+    );
+    assert_eq!(c, 0, "bob claim failed: {err}");
+
+    let (c, list_all_s, err) = run_parley(repo, &["--format", "json", "claim", "--list"]);
+    assert_eq!(c, 0, "claim --list failed: {err}");
+    let list_all: Value = serde_json::from_str(&list_all_s).unwrap();
+    assert_eq!(list_all["claims"].as_array().unwrap().len(), 2);
+
+    let (c, list_mine_s, err) = run_parley(
+        repo,
+        &[
+            "--format", "json", "--agent", "alice", "claim", "--list", "--mine",
+        ],
+    );
+    assert_eq!(c, 0, "claim --list --mine failed: {err}");
+    let list_mine: Value = serde_json::from_str(&list_mine_s).unwrap();
+    assert_eq!(list_mine["claims"].as_array().unwrap().len(), 1);
+    assert_eq!(list_mine["claims"][0]["agent_id"], "alice");
+
+    let (c, list_md, err) = run_parley(repo, &["claim", "--list"]);
+    assert_eq!(c, 0, "claim --list md failed: {err}");
+    assert!(list_md.contains("Active Claims (2)"));
+    assert!(list_md.contains("src/real.rs"));
+
+    // 3. Exclusive glob matching no path in worktree emits non-blocking warning.
+    let (c, missing_s, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "claim",
+            "nonexistent/file.rs",
+        ],
+    );
+    assert_eq!(c, 0, "claim missing path should remain non-blocking: {err}");
+    let missing: Value = serde_json::from_str(&missing_s).unwrap();
+    assert!(
+        missing["warnings"].as_array().unwrap().iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("matched no existing path"))),
+        "expected unmatched path warning: {missing}"
+    );
+
+    // 4. `lane:` claim without --intent warns (non-blocking); with --intent does not warn.
+    let (c, no_intent_md, err) = run_parley(repo, &["--agent", "carol", "claim", "lane:pr-42"]);
+    assert_eq!(c, 0, "lane claim without --intent failed: {err}");
+    assert!(
+        no_intent_md.contains("WARNING:") && no_intent_md.contains("--intent"),
+        "expected --intent warning in md: {no_intent_md}"
+    );
+
+    let (c, with_intent_s, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "carol",
+            "claim",
+            "lane:pr-43",
+            "--intent",
+            "Review PR 43",
+        ],
+    );
+    assert_eq!(c, 0, "lane claim with --intent failed: {err}");
+    let with_intent: Value = serde_json::from_str(&with_intent_s).unwrap();
+    assert!(
+        with_intent.get("warnings").is_none(),
+        "expected no warnings when --intent is provided: {with_intent}"
+    );
+}

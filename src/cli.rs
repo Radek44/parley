@@ -439,6 +439,12 @@ pub struct ClaimArgs {
     /// Escalation timeout in seconds for `--request-release` (auto-promotes only if owner goes stale/expired/left)
     #[arg(long)]
     pub timeout: Option<i64>,
+    /// List active claims instead of acquiring a claim
+    #[arg(long)]
+    pub list: bool,
+    /// When used with `--list`, filter to claims held by the calling agent
+    #[arg(long)]
+    pub mine: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1127,6 +1133,42 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             }
         }
         Commands::Claim(args) => {
+            if args.list {
+                let mut claims = engine.store.list_claims(false)?;
+                if args.mine {
+                    let (aid, _) = engine.identity(agent, harness)?;
+                    claims.retain(|c| c.agent_id == aid);
+                }
+                let payload = serde_json::json!({ "claims": claims });
+                let rendered = format_output(cli.format, &payload, || {
+                    if claims.is_empty() {
+                        return "No active claims.\n".to_string();
+                    }
+                    let mut out = format!("## Active Claims ({})\n", claims.len());
+                    for c in &claims {
+                        let excl = if c.exclusions.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" excl=[{}]", c.exclusions.join(","))
+                        };
+                        let intent = c
+                            .intent
+                            .as_deref()
+                            .map(|i| format!(" — {i}"))
+                            .unwrap_or_default();
+                        out.push_str(&format!(
+                            "- `{}` [{}] `{}` by `{}`{excl} (expires `{}`){intent}\n",
+                            c.id,
+                            c.mode,
+                            c.globs.join(", "),
+                            c.agent_id,
+                            c.lease_expires_at
+                        ));
+                    }
+                    out
+                })?;
+                return Ok(rendered);
+            }
             if let Some(claim_id) = args.request_release {
                 let reason = args.reason.as_deref().ok_or_else(|| {
                     AppError::InvalidInput(
@@ -1308,6 +1350,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     out.push_str("Lane Ownership Warnings:\n");
                     for lw in &res.lane_warnings {
                         out.push_str(&format!("- {lw}\n"));
+                    }
+                }
+                if !res.warnings.is_empty() {
+                    out.push_str("Warnings:\n");
+                    for w in &res.warnings {
+                        out.push_str(&format!("- WARNING: {w}\n"));
                     }
                 }
                 if !res.conflicts.is_empty() {
