@@ -8486,3 +8486,106 @@ fn test_claude_hooks_partial_reporting_upgrade_and_hooks_only_setup() {
     let upg2: Value = serde_json::from_str(&upg2_s).unwrap();
     assert!(upg2.get("hooks_warning").is_none());
 }
+
+#[test]
+fn test_state_based_lost_claim_warnings_and_previous_holder_notice() {
+    use rusqlite::Connection;
+
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+
+    // 1. Agent A joins and takes a 4h lane claim.
+    let (c, _, err) = run_parley(repo, &["--agent", "agent-a", "brief"]);
+    assert_eq!(c, 0, "agent-a brief failed: {err}");
+    let (c, _, err) = run_parley(
+        repo,
+        &[
+            "--agent",
+            "agent-a",
+            "claim",
+            "lane:pr-42",
+            "--ttl",
+            "14400",
+            "--intent",
+            "Initial review",
+        ],
+    );
+    assert_eq!(c, 0, "agent-a claim failed: {err}");
+
+    // 2. Simulate an old server silently expiring the claim row with NO `claim.expired` event.
+    let db_path = repo.join(".parley").join("local").join("state.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE claims SET status = 'expired' WHERE agent_id = 'agent-a'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 3. Agent B claims the freed lane -> previous holder Agent A gets notified directly.
+    let (c, _, err) = run_parley(
+        repo,
+        &[
+            "--agent",
+            "agent-b",
+            "claim",
+            "lane:pr-42",
+            "--intent",
+            "Take over lane",
+        ],
+    );
+    assert_eq!(c, 0, "agent-b claim failed: {err}");
+
+    // 4. Agent A rejoins via brief and sees BOTH the state-based `claim_expired` warning
+    //    naming the current holder + intent AND the direct takeover message from Agent B.
+    let (c, brief1_s, err) = run_parley(repo, &["--format", "json", "--agent", "agent-a", "brief"]);
+    assert_eq!(c, 0, "agent-a rejoin brief failed: {err}");
+    let brief1: Value = serde_json::from_str(&brief1_s).unwrap();
+    assert!(
+        brief1["reality_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| {
+                w["kind"] == "claim_expired"
+                    && w["detail"]
+                        .as_str()
+                        .is_some_and(|d| d.contains("agent-b") && d.contains("Take over lane"))
+            }),
+        "expected state-based claim_expired warning naming new holder & intent: {brief1}"
+    );
+    assert!(
+        brief1["unread_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| {
+                m["kind"] == "warning"
+                    && m["to"].as_array().unwrap().iter().any(|t| t == "@agent-a")
+                    && m["body"]
+                        .as_str()
+                        .is_some_and(|b| b.contains("agent-b") && b.contains("Take over lane"))
+            }),
+        "expected direct @agent-a takeover notification: {brief1}"
+    );
+
+    // 5. Second delta brief does NOT repeat the same lost-claim warning.
+    let (c, brief2_s, err) = run_parley(
+        repo,
+        &[
+            "--format", "json", "--agent", "agent-a", "brief", "--mode", "delta",
+        ],
+    );
+    assert_eq!(c, 0, "agent-a second delta brief failed: {err}");
+    let brief2: Value = serde_json::from_str(&brief2_s).unwrap();
+    assert_eq!(brief2["no_change"], true, "expected no_change: {brief2}");
+    assert!(
+        !brief2["reality_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "claim_expired"),
+        "lost-claim warning should not repeat after ack: {brief2}"
+    );
+}

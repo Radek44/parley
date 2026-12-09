@@ -377,18 +377,7 @@ pub fn build_brief_with_meta(
     );
     if latest_seq > cursor {
         for (owner, globs, expired_at) in store.expired_claims_since(cursor)? {
-            if owner == req.agent_id {
-                let total_count = globs.len();
-                all_reality.push(RealityWarning {
-                    kind: "claim_expired".to_string(),
-                    worktree: None,
-                    paths: globs.into_iter().take(10).collect(),
-                    total_count,
-                    detail: Some(format!(
-                        "your claim expired at {expired_at}; re-claim if work is still active"
-                    )),
-                });
-            } else if !caller_globs.is_empty() {
+            if owner != req.agent_id && !caller_globs.is_empty() {
                 let overlapping: Vec<String> = globs
                     .into_iter()
                     .filter(|g| caller_globs.iter().any(|cg| globs_overlap(g, cg)))
@@ -409,6 +398,63 @@ pub fn build_brief_with_meta(
         }
     }
 
+    let mut lost_claim_ids: Vec<String> = Vec::new();
+    let mut lost_claim_warnings: Vec<RealityWarning> = Vec::new();
+    for (lost, ended_at) in store.list_unreported_lost_claims_for_agent(&req.agent_id)? {
+        let mut holders: Vec<String> = Vec::new();
+        for active in &claims {
+            if active.agent_id == req.agent_id
+                || (active.status != "active" && active.status != "stale")
+            {
+                continue;
+            }
+            let overlaps = !crate::util::globs_overlap_with_exclusions(
+                &lost.globs,
+                &lost.exclusions,
+                &active.globs,
+                &active.exclusions,
+            )
+            .is_empty();
+            if overlaps {
+                let desc = match active
+                    .intent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(intent) => format!("`{}` (intent: {intent})", active.agent_id),
+                    None => format!("`{}`", active.agent_id),
+                };
+                if !holders.contains(&desc) {
+                    holders.push(desc);
+                }
+            }
+        }
+        let detail = if holders.is_empty() {
+            format!(
+                "your claim on [{}] {} at {ended_at}; scope is free — re-claim if work is still active",
+                lost.globs.join(", "),
+                lost.status
+            )
+        } else {
+            format!(
+                "your claim on [{}] {} at {ended_at}; now held by {}",
+                lost.globs.join(", "),
+                lost.status,
+                holders.join(", ")
+            )
+        };
+        let total_count = lost.globs.len();
+        lost_claim_warnings.push(RealityWarning {
+            kind: "claim_expired".to_string(),
+            worktree: None,
+            paths: lost.globs.into_iter().take(10).collect(),
+            total_count,
+            detail: Some(detail),
+        });
+        lost_claim_ids.push(lost.id);
+    }
+
     // Token-budgeted assembly.
     let max_tokens = req.max_tokens.unwrap_or_else(|| {
         if mode == "delta" {
@@ -418,14 +464,15 @@ pub fn build_brief_with_meta(
         }
     });
 
-    let ws_warnings = workspace_warnings(
+    let mut ws_warnings = lost_claim_warnings;
+    ws_warnings.extend(workspace_warnings(
         store,
         &req.agent_id,
         &req.worktree,
         cursor,
         &sessions,
         git.is_some(),
-    )?;
+    )?);
 
     let mut delivered_msg_seqs: Vec<i64> = tier1_blockers.iter().map(|m| m.seq).collect();
     let mut omitted_msg_seqs: Vec<i64> = Vec::new();
@@ -734,6 +781,9 @@ pub fn build_brief_with_meta(
     };
 
     if req.ack {
+        if !lost_claim_ids.is_empty() {
+            store.mark_claim_losses_reported(&lost_claim_ids)?;
+        }
         if omitted_msg_seqs.is_empty() {
             if latest_seq > cursor {
                 store.advance_cursor(&req.agent_id, latest_seq)?;
