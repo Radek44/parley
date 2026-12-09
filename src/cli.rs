@@ -91,6 +91,9 @@ pub enum Commands {
     /// Promote a live fact, task, handoff, or proposal into durable .parley/ Markdown
     Promote(PromoteArgs),
 
+    /// Compact task board grouped by status with PR state, latest notes, and unattended flags
+    Board(BoardArgs),
+
     /// End session cleanly and release active claims
     Leave(LeaveArgs),
 
@@ -580,6 +583,14 @@ pub enum TaskSubcommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Append an audit-trailed progress note to a task
+    Note {
+        id: String,
+        #[arg(required = true)]
+        body: Vec<String>,
+        #[arg(long)]
+        allow_secret_like: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -779,12 +790,40 @@ pub struct PromoteArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct BoardArgs {
+    /// Filter board to tasks owned by the calling agent
+    #[arg(long)]
+    pub mine: bool,
+    /// Filter board to tasks owned by a specific agent
+    #[arg(long)]
+    pub owner: Option<String>,
+    /// Show only tasks updated or noted after this sequence number
+    #[arg(long)]
+    pub since: Option<i64>,
+    /// Include completed (`done` / `cancelled`) tasks
+    #[arg(long)]
+    pub all: bool,
+    /// Write rendered Markdown board to a generated tracker file
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 pub struct LeaveArgs {
     #[arg(long)]
     pub summary: Option<String>,
     /// Keep active claims alive when leaving (for remote writers or multi-turn continuations)
     #[arg(long)]
     pub keep_claims: bool,
+    /// Task ID to update and/or note as part of leaving
+    #[arg(long)]
+    pub task: Option<String>,
+    /// New status to set on `--task` before leaving (`open`, `in_progress`, `review`, `blocked`, `done`)
+    #[arg(long)]
+    pub status: Option<String>,
+    /// Progress note to append to `--task` before leaving
+    #[arg(long)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1686,6 +1725,30 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 );
                 Ok(rendered)
             }
+            TaskSubcommand::Note {
+                id,
+                body,
+                allow_secret_like,
+            } => {
+                let text = body.join(" ");
+                let note = engine.add_task_note(agent, harness, &id, &text, allow_secret_like)?;
+                let rendered = format_output(cli.format, &note, || {
+                    format!(
+                        "Note `{}` recorded on task `{}` (seq #{}).\n",
+                        note.id, note.task_id, note.seq
+                    )
+                })?;
+                record_cli_simple(
+                    &engine,
+                    agent,
+                    harness,
+                    "cli.task.note",
+                    &rendered,
+                    "ok",
+                    &[],
+                );
+                Ok(rendered)
+            }
         },
         Commands::Fact(args) => {
             if let Some(file) = args.file {
@@ -2140,21 +2203,50 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 format!("Promoted `{}` to {}\n", args.id, path.display())
             })
         }
+        Commands::Board(args) => {
+            let owner = if args.mine {
+                let (aid, _) = engine.identity(agent, harness)?;
+                Some(aid)
+            } else {
+                args.owner
+            };
+            let report = engine.board(owner.as_deref(), args.all, args.since)?;
+            let md = crate::format_board_markdown(&report);
+            if let Some(ref out_path) = args.out {
+                let resolved = if out_path.is_absolute() {
+                    out_path.clone()
+                } else {
+                    cwd.join(out_path)
+                };
+                crate::util::atomic_write(&resolved, md.as_bytes())?;
+            }
+            format_output(cli.format, &report, || md.clone())
+        }
         Commands::Leave(args) => {
-            let (agent_id, released) = engine.leave_with_options(
+            let (agent_id, released) = engine.leave_with_task(
                 agent,
                 harness,
                 args.summary.as_deref(),
                 args.keep_claims,
+                args.task.as_deref(),
+                args.status.as_deref(),
+                args.note.as_deref(),
             )?;
             let payload = serde_json::json!({
                 "agent_id": agent_id,
                 "released_claims": released,
                 "keep_claims": args.keep_claims,
+                "task_id": args.task,
+                "task_status": args.status,
                 "status": "left"
             });
             let rendered = format_output(cli.format, &payload, || {
-                format!("Session `{agent_id}` left ({released} claim(s) released).\n")
+                let task_note = args
+                    .task
+                    .as_deref()
+                    .map(|t| format!(", updated task `{t}`"))
+                    .unwrap_or_default();
+                format!("Session `{agent_id}` left ({released} claim(s) released{task_note}).\n")
             })?;
             record_cli_simple(&engine, agent, harness, "cli.leave", &rendered, "ok", &[]);
             Ok(rendered)

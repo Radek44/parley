@@ -24,8 +24,9 @@ use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
 use crate::identity::{detect_harness_from_env, normalize_harness, resolve_agent_id};
 use crate::model::{
-    BriefResponse, Claim, ClaimReleaseRequest, Event, Fact, Handoff, McpServerRecord, Message,
-    Proposal, ProposalVoteOutcome, ResourceQueueEntry, Session, Task, TaskSyncItem, TaskSyncReport,
+    BoardReport, BriefResponse, Claim, ClaimReleaseRequest, Event, Fact, Handoff, McpServerRecord,
+    Message, Proposal, ProposalVoteOutcome, ResourceQueueEntry, Session, Task, TaskNote,
+    TaskSyncItem, TaskSyncReport,
 };
 use crate::store::{
     derive_project_id, resolve_store_dir, ClaimAcquireRequest, ClaimAcquireResult,
@@ -1331,6 +1332,33 @@ impl Engine {
         Ok((agent_id, acked))
     }
 
+    pub fn add_task_note(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        task_id: &str,
+        body: &str,
+        allow_secret_like: bool,
+    ) -> Result<TaskNote, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let note = self
+            .store
+            .add_task_note(task_id, &agent_id, body, allow_secret_like)?;
+        self.touch_registry();
+        Ok(note)
+    }
+
+    pub fn board(
+        &self,
+        owner: Option<&str>,
+        include_done: bool,
+        since_seq: Option<i64>,
+    ) -> Result<BoardReport, AppError> {
+        self.store
+            .build_board(&self.project_id, owner, include_done, since_seq)
+    }
+
     pub fn leave(
         &self,
         agent_override: Option<&str>,
@@ -1347,7 +1375,49 @@ impl Engine {
         summary: Option<&str>,
         keep_claims: bool,
     ) -> Result<(String, usize), AppError> {
+        self.leave_with_task(
+            agent_override,
+            harness,
+            summary,
+            keep_claims,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn leave_with_task(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        summary: Option<&str>,
+        keep_claims: bool,
+        task_id: Option<&str>,
+        task_status: Option<&str>,
+        task_note: Option<&str>,
+    ) -> Result<(String, usize), AppError> {
         let (agent_id, _) = self.identity(agent_override, harness)?;
+        if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(st) = task_status.map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = self.store.upsert_task(
+                    TaskUpsertRequest {
+                        id: Some(tid.to_string()),
+                        status: Some(st.to_string()),
+                        updated_by: agent_id.clone(),
+                        ..Default::default()
+                    },
+                    self.repo_root(),
+                )?;
+            }
+            if let Some(note_body) = task_note.map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = self.store.add_task_note(tid, &agent_id, note_body, false)?;
+            }
+        } else if task_status.is_some() || task_note.is_some() {
+            return Err(AppError::InvalidInput(
+                "`--status` or `--note` on `parley leave` requires `--task <ID>`".into(),
+            ));
+        }
         let released = self
             .store
             .leave_session_with_options(&agent_id, summary, keep_claims)?;
@@ -1807,6 +1877,74 @@ fn claude_hooks_audit() -> (Vec<String>, Option<String>) {
         }
         None => (Vec::new(), None),
     }
+}
+
+pub fn format_board_age(secs: i64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
+    }
+}
+
+pub fn format_board_markdown(b: &BoardReport) -> String {
+    let counts_str: Vec<String> = b.counts.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+    let header_counts = if counts_str.is_empty() {
+        "none".to_string()
+    } else {
+        counts_str.join(", ")
+    };
+    let unattended_note = if b.unattended_count > 0 {
+        format!(" | {} unattended", b.unattended_count)
+    } else {
+        String::new()
+    };
+    let mut out = format!(
+        "## parley board (`{}` | {} open{unattended_note} | {header_counts})\n",
+        b.project_id, b.total_open
+    );
+    if b.columns.is_empty() {
+        out.push_str("\n(no matching tasks)\n");
+        return out;
+    }
+    for col in &b.columns {
+        out.push_str(&format!("\n### {} ({})\n", col.status, col.entries.len()));
+        for e in &col.entries {
+            let owner = e.task.owner.as_deref().unwrap_or("unassigned");
+            let unatt = if e.unattended { " [unattended]" } else { "" };
+            let mut meta = Vec::new();
+            if let Some(ref url) = e.task.url {
+                meta.push(url.clone());
+            }
+            if let Some(ref ci) = e.task.ci {
+                meta.push(format!("ci={ci}"));
+            }
+            if let Some(ref rev) = e.task.review {
+                meta.push(format!("review={rev}"));
+            }
+            let meta_str = if meta.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", meta.join(", "))
+            };
+            let note_str = e
+                .latest_note
+                .as_ref()
+                .map(|n| format!(" — {}: {}", n.author, n.body))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{}` **{}** (owner: {owner}{unatt}, {}){meta_str}{note_str}\n",
+                e.task.id,
+                e.task.title,
+                format_board_age(e.age_seconds)
+            ));
+        }
+    }
+    out
 }
 
 fn opt_json_str(v: &serde_json::Value, key: &str) -> Option<String> {

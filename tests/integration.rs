@@ -911,7 +911,7 @@ fn test_stdio_mcp_server_end_to_end() {
         }),
     );
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
 
     let brief_resp = send_and_recv(
         &mut stdin,
@@ -8987,4 +8987,293 @@ fn test_claim_list_guard_and_warnings() {
         with_intent.get("warnings").is_none(),
         "expected no warnings when --intent is provided: {with_intent}"
     );
+}
+
+#[test]
+fn test_board_task_notes_unattended_leave_task_and_mcp() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_plain_repo(&dir);
+    let (c, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(c, 0, "enable failed: {err}");
+
+    // Coordinator joins and advances cursor first.
+    let (c, coord_init_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "coordinator",
+            "brief",
+            "--mode",
+            "full",
+            "--ack",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(c, 0, "coordinator brief failed: {err}");
+    let coord_init: Value = serde_json::from_str(&coord_init_s).unwrap();
+    let start_seq = coord_init["next_cursor"].as_i64().unwrap();
+
+    // Worker joins, creates PR-backed task T-PR, appends note, then leaves updating task.
+    let (c, _, err) = run_parley(
+        &repo,
+        &["--agent", "worker-1", "join", "--summary", "PR worker"],
+    );
+    assert_eq!(c, 0, "worker join failed: {err}");
+
+    let (c, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "worker-1",
+            "task",
+            "add",
+            "--id",
+            "T-PR",
+            "--title",
+            "Ship board view",
+            "--status",
+            "in_progress",
+            "--owner",
+            "worker-1",
+            "--url",
+            "https://github.com/org/repo/pull/99",
+            "--ci",
+            "pending",
+        ],
+    );
+    assert_eq!(c, 0, "task upsert failed: {err}");
+
+    let (c, note_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "worker-1",
+            "task",
+            "note",
+            "T-PR",
+            "Running checks",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(c, 0, "task note failed: {err}");
+    let note_v: Value = serde_json::from_str(&note_s).unwrap();
+    assert_eq!(note_v["task_id"], "T-PR");
+    assert_eq!(note_v["body"], "Running checks");
+
+    let (c, leave_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "worker-1",
+            "leave",
+            "--task",
+            "T-PR",
+            "--status",
+            "review",
+            "--note",
+            "Tests green",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(c, 0, "leave with task failed: {err}");
+    let leave_v: Value = serde_json::from_str(&leave_s).unwrap();
+    assert_eq!(leave_v["task_id"], "T-PR");
+    assert_eq!(leave_v["task_status"], "review");
+
+    // Coordinator delta brief exposes board_summary with unattended T-PR and latest note.
+    let (c, delta_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "coordinator",
+            "brief",
+            "--mode",
+            "delta",
+            "--ack",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(c, 0, "coordinator delta brief failed: {err}");
+    let delta: Value = serde_json::from_str(&delta_s).unwrap();
+    let bs = &delta["board_summary"];
+    assert_eq!(bs["total_open"], 1);
+    assert_eq!(bs["unattended_count"], 1);
+    let changed = bs["changed_since_cursor"].as_array().unwrap();
+    let pr_entry = changed.iter().find(|t| t["id"] == "T-PR").unwrap();
+    assert_eq!(pr_entry["status"], "review");
+    assert_eq!(pr_entry["unattended"], true);
+    assert_eq!(pr_entry["latest_note"], "worker-1: Tests green");
+
+    // Board markdown output & --out tracker file + --since filtering.
+    let tracker = repo.join("tracker.md");
+    let (c, board_md, err) = run_parley(
+        &repo,
+        &[
+            "board",
+            "--format",
+            "md",
+            "--out",
+            tracker.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(c, 0, "board --out failed: {err}");
+    let written = std::fs::read_to_string(&tracker).unwrap();
+    assert_eq!(board_md, written);
+    assert!(written.contains("[unattended]"), "missing badge: {written}");
+    assert!(written.contains("Tests green"), "missing note: {written}");
+
+    let (c, board_since_s, err) = run_parley(
+        &repo,
+        &[
+            "board",
+            "--since",
+            &start_seq.to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(c, 0, "board --since failed: {err}");
+    let board_since: Value = serde_json::from_str(&board_since_s).unwrap();
+    assert_eq!(board_since["total_open"], 1);
+
+    let (c, board_future_s, err) =
+        run_parley(&repo, &["board", "--since", "999999", "--format", "json"]);
+    assert_eq!(c, 0, "board future --since failed: {err}");
+    let board_future: Value = serde_json::from_str(&board_future_s).unwrap();
+    assert_eq!(board_future["total_open"], 0);
+
+    // Recipientless handoff referencing T-PR emits soft warning nudging toward `parley task note`.
+    let (c, ho_s, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "coordinator",
+            "handoff",
+            "create",
+            "--task",
+            "T-PR",
+            "--summary",
+            "status ping",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(c, 0, "handoff create failed: {err}");
+    let ho: Value = serde_json::from_str(&ho_s).unwrap();
+    let ho_warnings = ho["warnings"].as_array().unwrap();
+    assert!(
+        ho_warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("parley task note")),
+        "expected task note suggestion in handoff warnings: {ho}"
+    );
+
+    // MCP parley_task(action="note") and parley_board over stdio JSON-RPC.
+    let mut child = Command::new(bin())
+        .current_dir(&repo)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .args(["--agent", "mcp-coord", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_task",
+                "arguments": {
+                    "action": "note",
+                    "id": "T-PR",
+                    "note": "MCP review comment"
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let note_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        note_resp["result"]["isError"], false,
+        "mcp note: {note_resp}"
+    );
+    assert_eq!(
+        note_resp["result"]["structuredContent"]["note"]["body"],
+        "MCP review comment"
+    );
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "parley_board",
+                "arguments": {
+                    "owner": "worker-1"
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let board_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        board_resp["result"]["isError"], false,
+        "mcp board: {board_resp}"
+    );
+    assert_eq!(board_resp["result"]["structuredContent"]["total_open"], 1);
+    assert_eq!(
+        board_resp["result"]["structuredContent"]["columns"][0]["entries"][0]["latest_note"]
+            ["body"],
+        "MCP review comment"
+    );
+    assert_eq!(
+        board_resp["result"]["structuredContent"]["columns"][0]["entries"][0]["latest_note"]
+            ["author"],
+        "mcp-coord"
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
 }

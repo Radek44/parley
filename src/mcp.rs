@@ -1130,8 +1130,27 @@ fn call_tool(
                         )?;
                         Ok(json!(report))
                     }
+                    "note" => {
+                        let id = opt_str(&args, "id")
+                            .ok_or_else(|| AppError::InvalidInput("`id` is required for note".into()))?;
+                        let body = opt_str(&args, "note")
+                            .or_else(|| opt_str(&args, "body"))
+                            .ok_or_else(|| AppError::InvalidInput("`note` (or `body`) is required".into()))?;
+                        let allow_secret_like = args
+                            .get("allow_secret_like")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let note = engine.add_task_note(
+                            agent_override,
+                            harness_override,
+                            &id,
+                            &body,
+                            allow_secret_like,
+                        )?;
+                        Ok(json!({ "note": note }))
+                    }
                     other => Err(AppError::InvalidInput(format!(
-                        "invalid parley_task action `{other}`; expected upsert|list|batch|sync_github"
+                        "invalid parley_task action `{other}`; expected upsert|list|batch|sync_github|note"
                     ))),
                 }
             }
@@ -1456,22 +1475,47 @@ fn call_tool(
                     ))),
                 }
             }
+            "parley_board" => {
+                let mine = args.get("mine").and_then(|v| v.as_bool()).unwrap_or(false);
+                let owner = if mine {
+                    Some(
+                        caller_identity
+                            .as_ref()
+                            .map(|(a, _)| a.clone())
+                            .unwrap_or_else(|| "unknown".to_string()),
+                    )
+                } else {
+                    opt_str(&args, "owner")
+                };
+                let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+                let since_seq = args.get("since_seq").and_then(|v| v.as_i64());
+                let report = engine.board(owner.as_deref(), all, since_seq)?;
+                Ok(json!(report))
+            }
             "parley_leave" => {
                 let summary = opt_str(&args, "summary");
                 let keep_claims = args
                     .get("keep_claims")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let (agent_id, released) = engine.leave_with_options(
+                let task_id = opt_str(&args, "task_id");
+                let task_status = opt_str(&args, "task_status");
+                let task_note = opt_str(&args, "task_note");
+                let (agent_id, released) = engine.leave_with_task(
                     agent_override,
                     harness_override,
                     summary.as_deref(),
                     keep_claims,
+                    task_id.as_deref(),
+                    task_status.as_deref(),
+                    task_note.as_deref(),
                 )?;
                 Ok(json!({
                     "agent_id": agent_id,
                     "released_claims": released,
                     "keep_claims": keep_claims,
+                    "task_id": task_id,
+                    "task_status": task_status,
                     "status": "left"
                 }))
             }
@@ -1830,6 +1874,59 @@ fn resource_definitions() -> Value {
     ])
 }
 
+fn task_tool_definition(ws_prop: Value) -> Value {
+    let mut props = json!({
+        "workspace": ws_prop,
+        "action": { "type": "string", "enum": ["upsert", "list", "batch", "sync_github", "note"] },
+        "agent_id": { "type": "string" },
+        "harness": { "type": "string" },
+        "id": { "type": "string" },
+        "note": { "type": "string", "description": "Append-only progress note body when action=note" },
+        "body": { "type": "string", "description": "Alias for note when action=note" },
+        "kind": { "type": "string", "enum": ["task", "request"] },
+        "title": { "type": "string" },
+        "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "review", "done", "cancelled"] },
+        "owner": { "type": "string", "description": "Task owner or list filter (leading @ optional)" },
+        "scope": { "type": "array", "items": { "type": "string" } },
+        "repro_cmd": { "type": "string" },
+        "depends_on": { "type": "array", "items": { "type": "string" } },
+        "acceptance": { "type": "string" }
+    });
+    let extra = json!({
+        "doc_refs": { "type": "array", "items": { "type": "string" } },
+        "durable": { "type": "boolean" },
+        "url": { "type": "string" },
+        "head": { "type": "string" },
+        "base": { "type": "string" },
+        "ci": { "type": "string" },
+        "review": { "type": "string" },
+        "reviewers": { "type": "array", "items": { "type": "string" } },
+        "writer": { "type": "string" },
+        "observed_at": { "type": "string", "description": "RFC3339 timestamp of last external observation" },
+        "owner_only": { "type": "boolean", "description": "Restrict edits to task owner (and system sync)" },
+        "dry_run": { "type": "boolean" },
+        "include_done": { "type": "boolean" },
+        "updated_since": { "type": "string", "description": "Filter tasks updated since window (e.g. 24h, 7d) or RFC3339 timestamp" },
+        "compact": { "type": "boolean", "description": "Return compact task summaries (id, kind, status, owner, title, updated_at)" },
+        "limit": { "type": "integer", "description": "Max tasks to return (default 25; pass 0 for unlimited)" },
+        "items": { "type": "array", "items": { "type": "object" }, "description": "Task objects for action=batch" }
+    });
+    if let (Some(dst), Some(src)) = (props.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    json!({
+        "name": "parley_task",
+        "description": "Create, update, batch-upsert, or list shared tasks and cross-lane change requests.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": props
+        }
+    })
+}
+
 fn tool_definitions() -> Value {
     let ws_prop = json!({
         "type": "string",
@@ -1883,46 +1980,7 @@ fn tool_definitions() -> Value {
                 }
             }
         }),
-        json!({
-            "name": "parley_task",
-            "description": "Create, update, batch-upsert, or list shared tasks and cross-lane change requests.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "workspace": ws_prop,
-                    "action": { "type": "string", "enum": ["upsert", "list", "batch", "sync_github"] },
-                    "agent_id": { "type": "string" },
-                    "harness": { "type": "string" },
-                    "id": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["task", "request"] },
-                    "title": { "type": "string" },
-                    "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "review", "done", "cancelled"] },
-                    "owner": { "type": "string", "description": "Task owner or list filter (leading @ optional)" },
-                    "scope": { "type": "array", "items": { "type": "string" } },
-                    "repro_cmd": { "type": "string" },
-                    "depends_on": { "type": "array", "items": { "type": "string" } },
-                    "acceptance": { "type": "string" },
-                    "doc_refs": { "type": "array", "items": { "type": "string" } },
-                    "durable": { "type": "boolean" },
-                    "url": { "type": "string" },
-                    "head": { "type": "string" },
-                    "base": { "type": "string" },
-                    "ci": { "type": "string" },
-                    "review": { "type": "string" },
-                    "reviewers": { "type": "array", "items": { "type": "string" } },
-                    "writer": { "type": "string" },
-                    "observed_at": { "type": "string", "description": "RFC3339 timestamp of last external observation" },
-                    "owner_only": { "type": "boolean", "description": "Restrict edits to task owner (and system sync)" },
-                    "dry_run": { "type": "boolean" },
-                    "include_done": { "type": "boolean" },
-                    "updated_since": { "type": "string", "description": "Filter tasks updated since window (e.g. 24h, 7d) or RFC3339 timestamp" },
-                    "compact": { "type": "boolean", "description": "Return compact task summaries (id, kind, status, owner, title, updated_at)" },
-                    "limit": { "type": "integer", "description": "Max tasks to return (default 25; pass 0 for unlimited)" },
-                    "items": { "type": "array", "items": { "type": "object" }, "description": "Task objects for action=batch" }
-                }
-            }
-        }),
+        task_tool_definition(ws_prop.clone()),
         json!({
             "name": "parley_fact",
             "description": "Record a keyed fact (or batch of facts with action='batch'), automatically superseding prior facts with the same key.",
@@ -2051,8 +2109,24 @@ fn tool_definitions() -> Value {
             }
         }),
         json!({
+            "name": "parley_board",
+            "description": "Compact column-grouped task board with PR/CI/review state, latest notes, age, and unattended flags.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": ws_prop,
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "mine": { "type": "boolean" },
+                    "owner": { "type": "string" },
+                    "since_seq": { "type": "integer" },
+                    "all": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
             "name": "parley_leave",
-            "description": "End the current agent session cleanly and release all active claims.",
+            "description": "End the current agent session cleanly, release active claims, and optionally update/note a task.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2060,7 +2134,10 @@ fn tool_definitions() -> Value {
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
                     "summary": { "type": "string" },
-                    "keep_claims": { "type": "boolean", "description": "Keep active claims alive on leave" }
+                    "keep_claims": { "type": "boolean", "description": "Keep active claims alive on leave" },
+                    "task_id": { "type": "string", "description": "Optional task ID to update/note before leaving" },
+                    "task_status": { "type": "string", "enum": ["open", "in_progress", "blocked", "review", "done", "cancelled"] },
+                    "task_note": { "type": "string", "description": "Progress note appended to task_id on leave" }
                 }
             }
         }),
