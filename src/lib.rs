@@ -24,18 +24,31 @@ use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
 use crate::identity::{detect_harness_from_env, normalize_harness, resolve_agent_id};
 use crate::model::{
-    BoardReport, BriefResponse, Claim, ClaimReleaseRequest, Event, Fact, Handoff, McpServerRecord,
-    Message, Proposal, ProposalVoteOutcome, ResourceQueueEntry, Session, Task, TaskNote,
-    TaskSyncItem, TaskSyncReport,
+    ActionRecord, ActionRecordResult, BoardReport, BriefResponse, Claim, ClaimReleaseRequest,
+    Event, Fact, Handoff, McpServerRecord, Message, Proposal, ProposalVoteOutcome,
+    ResourceQueueEntry, Session, Task, TaskNote, TaskSyncItem, TaskSyncReport,
 };
 use crate::store::{
-    derive_project_id, resolve_store_dir, ClaimAcquireRequest, ClaimAcquireResult,
-    FactRecordRequest, HandoffCreateRequest, MessageSendRequest, ProposalCreateRequest,
-    ProposalVoteRequest, Store, TaskUpsertRequest, WaitResult,
+    derive_project_id, resolve_store_dir, ActionRecordRequest, ClaimAcquireRequest,
+    ClaimAcquireResult, FactRecordRequest, HandoffCreateRequest, MessageSendRequest,
+    ProposalCreateRequest, ProposalVoteRequest, Store, TaskUpsertRequest, WaitResult,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// Parameters for recording or planning an external action via [`Engine::record_action`].
+#[derive(Debug, Clone)]
+pub struct RecordActionInput<'a> {
+    pub kind: &'a str,
+    pub target: &'a str,
+    pub sha: Option<&'a str>,
+    pub claim_id: Option<&'a str>,
+    pub note: Option<&'a str>,
+    pub by_request: Option<&'a str>,
+    pub planned: bool,
+    pub allow_secret_like: bool,
+}
 
 /// High-level coordination engine shared by the `parley` CLI and stdio MCP server.
 pub struct Engine {
@@ -141,6 +154,8 @@ pub struct StatusReport {
     pub proposals: Vec<Proposal>,
     pub handoffs: Vec<Handoff>,
     pub recent_messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_actions: Vec<ActionRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<McpServerRecord>,
     pub telemetry: crate::telemetry::TelemetrySummary,
@@ -1359,6 +1374,37 @@ impl Engine {
             .build_board(&self.project_id, owner, include_done, since_seq)
     }
 
+    pub fn record_action(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        input: RecordActionInput<'_>,
+    ) -> Result<ActionRecordResult, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let res = self.store.record_action(ActionRecordRequest {
+            kind: input.kind.to_string(),
+            target: input.target.to_string(),
+            actor: agent_id,
+            sha: input.sha.map(ToString::to_string),
+            claim_id: input.claim_id.map(ToString::to_string),
+            note: input.note.map(ToString::to_string),
+            by_request: input.by_request.map(ToString::to_string),
+            planned: input.planned,
+            allow_secret_like: input.allow_secret_like,
+        })?;
+        self.touch_registry();
+        Ok(res)
+    }
+
+    pub fn list_actions(
+        &self,
+        target: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ActionRecord>, AppError> {
+        self.store.list_actions(target, limit)
+    }
+
     pub fn leave(
         &self,
         agent_override: Option<&str>,
@@ -1522,6 +1568,10 @@ impl Engine {
     }
 
     pub fn status(&self) -> Result<StatusReport, AppError> {
+        self.status_for_target(None)
+    }
+
+    pub fn status_for_target(&self, target: Option<&str>) -> Result<StatusReport, AppError> {
         let _ = durable::ingest_durable(&self.store, self.durable_root());
         let latest_seq = self.store.latest_seq()?;
         let since = (latest_seq - 20).max(0);
@@ -1550,6 +1600,7 @@ impl Engine {
             proposals: self.store.list_proposals(false)?,
             handoffs: self.store.list_handoffs(false)?,
             recent_messages: self.store.list_messages_since(since)?,
+            recent_actions: self.store.list_actions(target, 20)?,
             mcp_servers: self.store.list_mcp_servers(since_24h.as_deref())?,
             telemetry: self.telemetry_summary(None),
         })

@@ -94,6 +94,9 @@ pub enum Commands {
     /// Compact task board grouped by status with PR state, latest notes, and unattended flags
     Board(BoardArgs),
 
+    /// Record or list external action receipts and planned intents (commits, pushes, PR edits/merges)
+    Act(ActArgs),
+
     /// End session cleanly and release active claims
     Leave(LeaveArgs),
 
@@ -834,6 +837,37 @@ pub struct PauseArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ActArgs {
+    /// Action kind (e.g. commit, push, pr-create, pr-merge, pr-edit, branch-delete)
+    pub kind: Option<String>,
+    /// External target identifier or URL (e.g. branch:main, pr:38, https://github.com/...)
+    pub target: Option<String>,
+    /// Commit SHA associated with the action
+    #[arg(long)]
+    pub sha: Option<String>,
+    /// Claim ID covering this work
+    #[arg(long)]
+    pub claim: Option<String>,
+    /// Brief context or explanation note
+    #[arg(long)]
+    pub note: Option<String>,
+    /// Requesting peer or human (e.g. @coord)
+    #[arg(long)]
+    pub by_request: Option<String>,
+    /// Record a planned intent before performing the action (auto-closed on completion)
+    #[arg(long)]
+    pub planned: bool,
+    /// List recent external action receipts instead of recording a new one
+    #[arg(long)]
+    pub list: bool,
+    /// Maximum actions to show when listing
+    #[arg(long, default_value_t = 20)]
+    pub limit: usize,
+    #[arg(long)]
+    pub allow_secret_like: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct StatusArgs {
     /// Mark the caller's session as `blocked` with a reason (keeps claims alive)
     #[arg(long)]
@@ -841,6 +875,9 @@ pub struct StatusArgs {
     /// Clear the caller's `blocked` status back to `active`
     #[arg(long)]
     pub unblocked: bool,
+    /// Filter recent_actions in status output to a specific target or PR/URL
+    #[arg(long)]
+    pub target: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -2222,6 +2259,88 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             }
             format_output(cli.format, &report, || md.clone())
         }
+        Commands::Act(args) => {
+            if args.list {
+                let target_filter = args.target.as_deref().or(args.kind.as_deref());
+                let actions = engine.list_actions(target_filter, args.limit)?;
+                let payload = serde_json::json!({ "actions": actions });
+                return format_output(cli.format, &payload, || {
+                    if actions.is_empty() {
+                        return "No recorded external actions.\n".to_string();
+                    }
+                    let mut out = format!("## External Actions ({})\n", actions.len());
+                    for a in &actions {
+                        let tag = if a.status == "planned" {
+                            " [planned]"
+                        } else {
+                            ""
+                        };
+                        let sha = a
+                            .sha
+                            .as_deref()
+                            .map(|s| format!(" sha={s}"))
+                            .unwrap_or_default();
+                        let note = a
+                            .note
+                            .as_deref()
+                            .map(|n| format!(" — {n}"))
+                            .unwrap_or_default();
+                        out.push_str(&format!(
+                            "- `#{}` `{}` on `{}` by `{}`{tag}{sha}{note}\n",
+                            a.seq, a.kind, a.target, a.actor
+                        ));
+                    }
+                    out
+                });
+            }
+            let kind = args.kind.as_deref().ok_or_else(|| {
+                AppError::InvalidInput("`<kind>` is required unless `--list` is passed".into())
+            })?;
+            let target = args.target.as_deref().ok_or_else(|| {
+                AppError::InvalidInput("`<target>` is required unless `--list` is passed".into())
+            })?;
+            let res = engine.record_action(
+                agent,
+                harness,
+                crate::RecordActionInput {
+                    kind,
+                    target,
+                    sha: args.sha.as_deref(),
+                    claim_id: args.claim.as_deref(),
+                    note: args.note.as_deref(),
+                    by_request: args.by_request.as_deref(),
+                    planned: args.planned,
+                    allow_secret_like: args.allow_secret_like,
+                },
+            )?;
+            let rendered = format_output(cli.format, &res, || {
+                let verb = if res.action.status == "planned" {
+                    "Planned"
+                } else {
+                    "Recorded"
+                };
+                let mut out = format!(
+                    "{verb} `{}` on `{}` by `{}` (id `{}`, seq #{})\n",
+                    res.action.kind,
+                    res.action.target,
+                    res.action.actor,
+                    res.action.id,
+                    res.action.seq
+                );
+                if !res.closed_planned_ids.is_empty() {
+                    out.push_str(&format!(
+                        "- Closed planned intent(s): {}\n",
+                        res.closed_planned_ids.join(", ")
+                    ));
+                }
+                for w in &res.warnings {
+                    out.push_str(&format!("- WARNING: {w}\n"));
+                }
+                out
+            })?;
+            record_cli_simple(&engine, agent, harness, "cli.act", &rendered, "ok", &[]);
+            Ok(rendered)
+        }
         Commands::Leave(args) => {
             let (agent_id, released) = engine.leave_with_task(
                 agent,
@@ -2270,7 +2389,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             } else if args.unblocked {
                 engine.clear_blocked(agent, harness)?;
             }
-            let report = engine.status()?;
+            let report = engine.status_for_target(args.target.as_deref())?;
             format_output(cli.format, &report, || format_status_md(&report))
         }
         Commands::Stats(args) => {
@@ -2581,6 +2700,33 @@ fn format_status_md(s: &StatusReport) -> String {
             "- `{}` [{}] from `{}`: {}\n",
             h.id, h.status, h.from, h.summary
         ));
+    }
+    if !s.recent_actions.is_empty() {
+        out.push_str(&format!(
+            "\n### Recent External Actions ({})\n",
+            s.recent_actions.len()
+        ));
+        for a in &s.recent_actions {
+            let tag = if a.status == "planned" {
+                " [planned]"
+            } else {
+                ""
+            };
+            let sha = a
+                .sha
+                .as_deref()
+                .map(|v| format!(" sha={v}"))
+                .unwrap_or_default();
+            let note = a
+                .note
+                .as_deref()
+                .map(|n| format!(" — {n}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `#{}` `{}` on `{}` by `{}`{tag}{sha}{note}\n",
+                a.seq, a.kind, a.target, a.actor
+            ));
+        }
     }
     if !s.mcp_servers.is_empty() {
         out.push_str(&format!(

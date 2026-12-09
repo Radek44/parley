@@ -1492,6 +1492,55 @@ fn call_tool(
                 let report = engine.board(owner.as_deref(), all, since_seq)?;
                 Ok(json!(report))
             }
+            "parley_act" => {
+                let action = opt_str(&args, "action").unwrap_or_else(|| "record".to_string());
+                match action.as_str() {
+                    "list" => {
+                        let target = opt_str(&args, "target");
+                        let limit =
+                            args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                        let actions = engine.list_actions(target.as_deref(), limit)?;
+                        Ok(json!({ "actions": actions }))
+                    }
+                    "record" => {
+                        let kind = opt_str(&args, "kind")
+                            .ok_or_else(|| AppError::InvalidInput("`kind` is required".into()))?;
+                        let target = opt_str(&args, "target")
+                            .ok_or_else(|| AppError::InvalidInput("`target` is required".into()))?;
+                        let sha = opt_str(&args, "sha");
+                        let claim_id =
+                            opt_str(&args, "claim_id").or_else(|| opt_str(&args, "claim"));
+                        let note = opt_str(&args, "note");
+                        let by_request = opt_str(&args, "by_request");
+                        let planned = args
+                            .get("planned")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let allow_secret_like = args
+                            .get("allow_secret_like")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let res = engine.record_action(
+                            agent_override,
+                            harness_override,
+                            crate::RecordActionInput {
+                                kind: &kind,
+                                target: &target,
+                                sha: sha.as_deref(),
+                                claim_id: claim_id.as_deref(),
+                                note: note.as_deref(),
+                                by_request: by_request.as_deref(),
+                                planned,
+                                allow_secret_like,
+                            },
+                        )?;
+                        Ok(json!(res))
+                    }
+                    other => Err(AppError::InvalidInput(format!(
+                        "invalid parley_act action `{other}`; expected record|list"
+                    ))),
+                }
+            }
             "parley_leave" => {
                 let summary = opt_str(&args, "summary");
                 let keep_claims = args
@@ -2121,6 +2170,28 @@ fn tool_definitions() -> Value {
                     "owner": { "type": "string" },
                     "since_seq": { "type": "integer" },
                     "all": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "parley_act",
+            "description": "Record or list external action receipts and planned intents (commit, push, pr-create, pr-merge, pr-edit, branch-delete).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": ws_prop,
+                    "action": { "type": "string", "enum": ["record", "list"] },
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "target": { "type": "string" },
+                    "sha": { "type": "string" },
+                    "claim_id": { "type": "string" },
+                    "note": { "type": "string" },
+                    "by_request": { "type": "string" },
+                    "planned": { "type": "boolean" },
+                    "limit": { "type": "integer" },
+                    "allow_secret_like": { "type": "boolean" }
                 }
             }
         }),

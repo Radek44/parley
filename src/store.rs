@@ -2,9 +2,10 @@ use crate::config::Config;
 use crate::error::AppError;
 use crate::git::GitContext;
 use crate::model::{
-    BoardColumn, BoardEntry, BoardReport, Claim, ClaimReleaseRequest, Conflict, Event, Fact,
-    FactEvidence, Handoff, Message, Proposal, ProposalVote, ProposalVoteOutcome,
-    ResourceQueueEntry, Session, Task, TaskNote, VerifiedCommand,
+    ActionRecord, ActionRecordResult, BoardColumn, BoardEntry, BoardReport, Claim,
+    ClaimReleaseRequest, Conflict, Event, Fact, FactEvidence, Handoff, Message, Proposal,
+    ProposalVote, ProposalVoteOutcome, ResourceQueueEntry, Session, Task, TaskNote,
+    VerifiedCommand,
 };
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
@@ -662,6 +663,24 @@ impl Store {
               created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_task_notes_task ON task_notes(task_id, seq DESC);
+
+            CREATE TABLE IF NOT EXISTS actions (
+              id           TEXT PRIMARY KEY,
+              seq          INTEGER NOT NULL,
+              kind         TEXT NOT NULL,
+              target       TEXT NOT NULL,
+              actor        TEXT NOT NULL,
+              sha          TEXT,
+              claim_id     TEXT,
+              note         TEXT,
+              by_request   TEXT,
+              status       TEXT NOT NULL,
+              planned_at   TEXT,
+              completed_at TEXT,
+              created_at   TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_actions_target_seq ON actions(target, seq DESC);
+            CREATE INDEX IF NOT EXISTS idx_actions_seq ON actions(seq DESC);
 
             CREATE TABLE IF NOT EXISTS facts (
               id            TEXT PRIMARY KEY,
@@ -6137,6 +6156,269 @@ impl Store {
         }
     }
 
+    pub fn record_action(&self, req: ActionRecordRequest) -> Result<ActionRecordResult, AppError> {
+        let kind = req.kind.trim().to_string();
+        if kind.is_empty() {
+            return Err(AppError::InvalidInput("action kind cannot be empty".into()));
+        }
+        let target = req.target.trim().to_string();
+        if target.is_empty() {
+            return Err(AppError::InvalidInput(
+                "action target cannot be empty".into(),
+            ));
+        }
+        let sha = req
+            .sha
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let claim_id = req
+            .claim_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let by_request = req
+            .by_request
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let note = guard_opt_text(
+            "note",
+            req.note,
+            &self.config.security,
+            req.allow_secret_like,
+        )?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+        let now = fmt_ts(now_utc());
+        let status = if req.planned { "planned" } else { "recorded" }.to_string();
+        let planned_at = if req.planned { Some(now.clone()) } else { None };
+        let completed_at = if req.planned { None } else { Some(now.clone()) };
+
+        let mut closed_planned_ids = Vec::new();
+        if !req.planned {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM actions WHERE actor = ?1 AND kind = ?2 AND target = ?3 AND status = 'planned' ORDER BY seq ASC",
+            )?;
+            let ids = stmt
+                .query_map(params![req.actor, kind, target], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !ids.is_empty() {
+                self.conn.execute(
+                    "UPDATE actions SET status = 'completed', completed_at = ?1 WHERE actor = ?2 AND kind = ?3 AND target = ?4 AND status = 'planned'",
+                    params![now, req.actor, kind, target],
+                )?;
+                closed_planned_ids = ids;
+            }
+        }
+
+        let id = new_ulid();
+        let event_type = if req.planned {
+            "action.planned"
+        } else {
+            "action.recorded"
+        };
+        let seq = self.append_event(
+            &req.actor,
+            event_type,
+            Some(&id),
+            &serde_json::json!({
+                "id": id,
+                "kind": kind,
+                "target": target,
+                "actor": req.actor,
+                "sha": sha,
+                "claim_id": claim_id,
+                "note": note,
+                "by_request": by_request,
+                "status": status,
+                "closed_planned_ids": closed_planned_ids,
+            }),
+        )?;
+
+        self.conn.execute(
+            "INSERT INTO actions (id, seq, kind, target, actor, sha, claim_id, note, by_request, status, planned_at, completed_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                id,
+                seq,
+                kind,
+                target,
+                req.actor,
+                sha,
+                claim_id,
+                note,
+                by_request,
+                status,
+                planned_at,
+                completed_at,
+                now
+            ],
+        )?;
+
+        // Warn when target overlaps active peer claims (directly or via a linked open task's url/scope).
+        let mut warnings = Vec::new();
+        let mut notified_holders: BTreeSet<String> = BTreeSet::new();
+        let active_claims = self.list_claims(false)?;
+        let open_tasks = self.list_tasks(false)?;
+        let matching_tasks: Vec<&Task> = open_tasks
+            .iter()
+            .filter(|t| {
+                t.url
+                    .as_deref()
+                    .is_some_and(|u| action_targets_match(u, &target))
+                    || t.scope.iter().any(|s| action_targets_match(s, &target))
+            })
+            .collect();
+
+        let norm_target = normalize_scope_target(&target, None).unwrap_or_else(|_| target.clone());
+        let target_globs = vec![norm_target];
+        for claim in active_claims {
+            if claim.agent_id == req.actor {
+                continue;
+            }
+            let direct_overlap =
+                !globs_overlap_with_exclusions(&target_globs, &[], &claim.globs, &claim.exclusions)
+                    .is_empty()
+                    || claim.globs.iter().any(|g| action_targets_match(g, &target));
+
+            let linked_task_ids: Vec<String> = matching_tasks
+                .iter()
+                .filter(|t| {
+                    t.owner.as_deref().map(|o| o.trim_start_matches('@')) == Some(&claim.agent_id)
+                        || (!t.scope.is_empty()
+                            && !globs_overlap_with_exclusions(
+                                &t.scope,
+                                &[],
+                                &claim.globs,
+                                &claim.exclusions,
+                            )
+                            .is_empty())
+                })
+                .map(|t| t.id.clone())
+                .collect();
+
+            if !direct_overlap && linked_task_ids.is_empty() {
+                continue;
+            }
+            let reason = if direct_overlap && !linked_task_ids.is_empty() {
+                format!(
+                    "scope overlap + linked task(s): {}",
+                    linked_task_ids.join(", ")
+                )
+            } else if direct_overlap {
+                format!("scope [{}]", claim.globs.join(", "))
+            } else {
+                format!("linked task(s): {}", linked_task_ids.join(", "))
+            };
+            warnings.push(format!(
+                "external action `{kind}` on `{target}` overlaps active claim `{}` held by `{}` ({reason})",
+                claim.id, claim.agent_id
+            ));
+            if notified_holders.insert(claim.agent_id.clone()) {
+                let verb = if req.planned {
+                    format!("planned `{kind}`")
+                } else {
+                    format!("recorded `{kind}`")
+                };
+                let note_suffix = note
+                    .as_deref()
+                    .map(|n| format!(" — {n}"))
+                    .unwrap_or_default();
+                let _ = self.send_message(MessageSendRequest {
+                    from: req.actor.clone(),
+                    to: vec![format!("@{}", claim.agent_id)],
+                    kind: "warning".to_string(),
+                    body: format!(
+                        "@{} `{}` {verb} on `{target}`{note_suffix}, which overlaps your active claim `{}` ({reason})",
+                        claim.agent_id, req.actor, claim.id
+                    ),
+                    refs: vec![target.clone()],
+                    thread_id: None,
+                    reply_to: None,
+                    allow_secret_like: true,
+                });
+            }
+        }
+
+        let action = ActionRecord {
+            id,
+            seq,
+            kind,
+            target,
+            actor: req.actor,
+            sha,
+            claim_id,
+            note,
+            by_request,
+            status,
+            planned_at,
+            completed_at,
+            created_at: now,
+        };
+        Ok(ActionRecordResult {
+            action,
+            closed_planned_ids,
+            warnings,
+        })
+    }
+
+    pub fn list_actions(
+        &self,
+        target: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ActionRecord>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, seq, kind, target, actor, sha, claim_id, note, by_request, status, planned_at, completed_at, created_at
+             FROM actions ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_action)?
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(t_filter) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut matched: Vec<ActionRecord> = rows
+                .into_iter()
+                .filter(|r| action_targets_match(&r.target, t_filter))
+                .collect();
+            if limit > 0 && matched.len() > limit {
+                matched = matched.split_off(matched.len() - limit);
+            }
+            Ok(matched)
+        } else {
+            let mut desc: Vec<ActionRecord> = rows.into_iter().rev().collect();
+            if limit > 0 && desc.len() > limit {
+                desc.truncate(limit);
+            }
+            Ok(desc)
+        }
+    }
+
+    pub fn list_actions_for_targets(
+        &self,
+        targets: &[String],
+        since_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<ActionRecord>, AppError> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, seq, kind, target, actor, sha, claim_id, note, by_request, status, planned_at, completed_at, created_at
+             FROM actions WHERE seq > ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![since_seq], row_to_action)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut matched: Vec<ActionRecord> = rows
+            .into_iter()
+            .filter(|r| targets.iter().any(|t| action_targets_match(&r.target, t)))
+            .collect();
+        if limit > 0 && matched.len() > limit {
+            matched = matched.split_off(matched.len() - limit);
+        }
+        Ok(matched)
+    }
+
     pub fn write_brief_md_projection(&self, md: &str) {
         let path = self.store_dir.join("brief.md");
         let _ = atomic_write(&path, md.as_bytes());
@@ -6279,4 +6561,73 @@ fn row_to_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
         created_at: row.get(13)?,
         updated_at: row.get(14)?,
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionRecordRequest {
+    pub kind: String,
+    pub target: String,
+    pub actor: String,
+    pub sha: Option<String>,
+    pub claim_id: Option<String>,
+    pub note: Option<String>,
+    pub by_request: Option<String>,
+    pub planned: bool,
+    pub allow_secret_like: bool,
+}
+
+fn row_to_action(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionRecord> {
+    Ok(ActionRecord {
+        id: row.get(0)?,
+        seq: row.get(1)?,
+        kind: row.get(2)?,
+        target: row.get(3)?,
+        actor: row.get(4)?,
+        sha: row.get(5)?,
+        claim_id: row.get(6)?,
+        note: row.get(7)?,
+        by_request: row.get(8)?,
+        status: row.get(9)?,
+        planned_at: row.get(10)?,
+        completed_at: row.get(11)?,
+        created_at: row.get(12)?,
+    })
+}
+
+fn extract_pr_number(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix("pr:") {
+        let num = rest.trim_start_matches('#');
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return Some(num);
+        }
+    }
+    if is_url(trimmed) {
+        if let Some((_, tail)) = trimmed.rsplit_once("/pull/") {
+            let num = tail.split(['?', '#', '/']).next().unwrap_or("");
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                return Some(num);
+            }
+        }
+    }
+    None
+}
+
+pub fn action_targets_match(a: &str, b: &str) -> bool {
+    let at = a.trim();
+    let bt = b.trim();
+    if at.is_empty() || bt.is_empty() {
+        return false;
+    }
+    if at == bt {
+        return true;
+    }
+    if let (Some(pa), Some(pb)) = (extract_pr_number(at), extract_pr_number(bt)) {
+        if pa == pb {
+            return true;
+        }
+    }
+    let na = normalize_scope_target(at, None).unwrap_or_else(|_| at.to_string());
+    let nb = normalize_scope_target(bt, None).unwrap_or_else(|_| bt.to_string());
+    na == nb || globs_overlap(&na, &nb)
 }

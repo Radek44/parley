@@ -194,6 +194,41 @@ pub struct BriefBoardSummary {
     pub changed_since_cursor: Vec<BriefTask>,
 }
 
+/// External action receipt or planned intent recorded by `parley act` / `parley_act`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionRecord {
+    pub id: String,
+    pub seq: i64,
+    pub kind: String,
+    pub target: String,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_request: Option<String>,
+    /// `"planned"` or `"recorded"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    pub created_at: String,
+}
+
+/// Outcome of recording or planning an external action.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionRecordResult {
+    pub action: ActionRecord,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_planned_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSyncItem {
     pub id: String,
@@ -564,6 +599,8 @@ pub struct BriefResponse {
     pub incoming_requests: Vec<BriefTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_summary: Option<BriefBoardSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_actions: Vec<ActionRecord>,
     pub tasks: Vec<BriefTask>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub done_tasks_count: usize,
