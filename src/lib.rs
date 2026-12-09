@@ -218,6 +218,17 @@ pub struct UpgradeSessionStatus {
     pub build_id: Option<String>,
     pub build_display: String,
     pub up_to_date: bool,
+    #[serde(default)]
+    pub notify_eligible: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpgradeOptions {
+    pub notify: bool,
+    pub dry_run: bool,
+    pub yes: bool,
+    pub limit: Option<usize>,
+    pub since: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -236,6 +247,12 @@ pub struct UpgradeReport {
     pub outdated_sessions: Vec<UpgradeSessionStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<McpServerRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untracked_mcp_servers: Vec<crate::util::UntrackedMcpProcess>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_notifications: Vec<String>,
     pub notified: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notified_agents: Vec<String>,
@@ -1576,24 +1593,48 @@ impl Engine {
         }
     }
 
-    pub fn upgrade_report(
-        &self,
-        notify: bool,
-        since: Option<&str>,
-    ) -> Result<UpgradeReport, AppError> {
+    pub fn upgrade_report(&self, opts: &UpgradeOptions) -> Result<UpgradeReport, AppError> {
+        const NOTIFY_CONFIRM_LIMIT: usize = 5;
+
         let current_build = build_version();
         let schema_version = self.store.get_meta("schema_version")?;
         let latest_build = self.store.get_meta("latest_build")?;
         let store_sweep_version = self.store.stored_sweep_rules_version()?;
-        let since_window = since
+        let since_window = opts
+            .since
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("24h");
         let since_iso = crate::telemetry::parse_since_window(Some(since_window))?;
 
+        let mcp_servers = self.store.list_mcp_servers(since_iso.as_deref())?;
+        let tracked_pids: std::collections::HashSet<u32> =
+            mcp_servers.iter().map(|srv| srv.pid).collect();
+        let bin_mtime = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        let untracked_mcp_servers = crate::util::find_untracked_parley_mcp_processes(
+            bin_mtime,
+            &tracked_pids,
+            &self.store_dir,
+        );
+
+        let outdated_server_by_agent: BTreeMap<String, McpServerRecord> = mcp_servers
+            .iter()
+            .filter(|srv| !srv.up_to_date)
+            .filter_map(|srv| {
+                srv.last_agent_id
+                    .as_ref()
+                    .map(|aid| (aid.clone(), srv.clone()))
+            })
+            .collect();
+
         let sessions = self.store.list_sessions(true)?;
         let mut up_to_date_sessions = Vec::new();
         let mut outdated_sessions = Vec::new();
+        let mut session_by_agent: BTreeMap<String, UpgradeSessionStatus> = BTreeMap::new();
         for s in sessions {
             let is_live = matches!(s.status.as_str(), "active" | "stale" | "blocked" | "away");
             let within_window = since_iso
@@ -1602,18 +1643,24 @@ impl Engine {
             if !is_live && !within_window {
                 continue;
             }
+            let has_outdated_server = outdated_server_by_agent.contains_key(&s.agent_id);
             let state = if is_live {
                 "live".to_string()
+            } else if s.status == "left" && s.build_id.is_some() && !has_outdated_server {
+                "finished".to_string()
             } else {
                 s.status.clone()
             };
-            let up_to_date = s.build_id.as_deref() == Some(current_build.as_str());
-            let build_display = s
-                .build_id
-                .clone()
+            let up_to_date =
+                s.build_id.as_deref() == Some(current_build.as_str()) && !has_outdated_server;
+            let notify_eligible = !up_to_date && (is_live || has_outdated_server);
+            let build_display = outdated_server_by_agent
+                .get(&s.agent_id)
+                .map(|srv| srv.build_id.clone())
+                .or_else(|| s.build_id.clone())
                 .unwrap_or_else(|| "pre-0.5.2 (untracked)".to_string());
             let entry = UpgradeSessionStatus {
-                agent_id: s.agent_id,
+                agent_id: s.agent_id.clone(),
                 harness: s.harness,
                 state,
                 status: s.status,
@@ -1621,7 +1668,9 @@ impl Engine {
                 build_id: s.build_id,
                 build_display,
                 up_to_date,
+                notify_eligible,
             };
+            session_by_agent.insert(s.agent_id, entry.clone());
             if up_to_date {
                 up_to_date_sessions.push(entry);
             } else {
@@ -1629,42 +1678,87 @@ impl Engine {
             }
         }
 
-        let mcp_servers = self.store.list_mcp_servers(since_iso.as_deref())?;
+        let mut planned_set: std::collections::BTreeSet<String> = outdated_sessions
+            .iter()
+            .filter(|s| s.notify_eligible)
+            .map(|s| s.agent_id.clone())
+            .collect();
+        for aid in outdated_server_by_agent.keys() {
+            planned_set.insert(aid.clone());
+        }
+        let mut planned_notifications: Vec<String> = planned_set.into_iter().collect();
+        if let Some(lim) = opts.limit {
+            planned_notifications.truncate(lim);
+        }
+
         let mut notified = false;
         let mut notified_agents = Vec::new();
-        if notify {
-            for s in &outdated_sessions {
+        if opts.notify && !opts.dry_run {
+            if planned_notifications.len() > NOTIFY_CONFIRM_LIMIT
+                && !opts.yes
+                && opts.limit.is_none()
+            {
+                return Err(AppError::InvalidInput(format!(
+                    "upgrade --notify would message {} recipients ({}); pass --yes to notify all, --limit N to cap recipients, or --dry-run to preview",
+                    planned_notifications.len(),
+                    planned_notifications.join(", "),
+                )));
+            }
+            for aid in &planned_notifications {
+                let (state_desc, last_seen, build_disp) =
+                    if let Some(sess) = session_by_agent.get(aid) {
+                        (
+                            sess.state.clone(),
+                            sess.last_seen_at.as_deref().unwrap_or("-").to_string(),
+                            sess.build_display.clone(),
+                        )
+                    } else if let Some(srv) = outdated_server_by_agent.get(aid) {
+                        (
+                            format!("mcp pid {}", srv.pid),
+                            srv.last_seen_at.clone(),
+                            srv.build_id.clone(),
+                        )
+                    } else {
+                        (
+                            "outdated".to_string(),
+                            "-".to_string(),
+                            "unknown".to_string(),
+                        )
+                    };
                 self.store.send_message(store::MessageSendRequest {
                     from: "system".to_string(),
-                    to: vec![format!("@{}", s.agent_id)],
+                    to: vec![format!("@{aid}")],
                     kind: "warning".to_string(),
                     body: format!(
-                        "Parley was upgraded to `{current_build}`. Session `{}` (state `{}`, last seen {}) is running build `{}`. Restart/reconnect your MCP server or client so new builds take effect.",
-                        s.agent_id,
-                        s.state,
-                        s.last_seen_at.as_deref().unwrap_or("-"),
-                        s.build_display,
+                        "Parley was upgraded to `{current_build}`. Session `{aid}` (state `{state_desc}`, last seen {last_seen}) is running build `{build_disp}`. Restart/reconnect your MCP server or client so new builds take effect.",
                     ),
                     refs: Vec::new(),
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
                 })?;
-                notified_agents.push(s.agent_id.clone());
+                notified_agents.push(aid.clone());
             }
 
-            let summary = if outdated_sessions.is_empty() {
+            let summary = if planned_notifications.is_empty() && untracked_mcp_servers.is_empty() {
                 format!(
-                    "Parley upgraded to `{current_build}`; all live/recent sessions (since {since_window}) are current."
+                    "Parley upgraded to `{current_build}`; no live outdated sessions or running servers require restart (window: {since_window})."
                 )
             } else {
-                let names: Vec<String> = outdated_sessions
-                    .iter()
-                    .map(|s| format!("{} [{}: {}]", s.agent_id, s.state, s.build_display))
-                    .collect();
+                let mut parts = Vec::new();
+                if !planned_notifications.is_empty() {
+                    parts.push(format!("notified: {}", planned_notifications.join(", ")));
+                }
+                if !untracked_mcp_servers.is_empty() {
+                    let pids: Vec<String> = untracked_mcp_servers
+                        .iter()
+                        .map(|p| format!("pid {} (pre-tracking)", p.pid))
+                        .collect();
+                    parts.push(format!("untracked MCP servers: {}", pids.join(", ")));
+                }
                 format!(
-                    "Parley upgraded to `{current_build}`. Outdated sessions needing restart/reconnect: {}.",
-                    names.join(", ")
+                    "Parley upgraded to `{current_build}`. Restart/reconnect recommended ({}).",
+                    parts.join("; ")
                 )
             };
             self.store.send_message(store::MessageSendRequest {
@@ -1691,6 +1785,9 @@ impl Engine {
             up_to_date_sessions,
             outdated_sessions,
             mcp_servers,
+            untracked_mcp_servers,
+            dry_run: opts.dry_run,
+            planned_notifications,
             notified,
             notified_agents,
             missing_claude_hooks,
@@ -1881,14 +1978,41 @@ mod tests {
             )
             .unwrap();
         engine.store.clear_session_build_id_for_test("legacy-agent");
+        engine
+            .join(
+                Some("live-legacy"),
+                Some("codex"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        engine.store.clear_session_build_id_for_test("live-legacy");
+        engine
+            .store
+            .set_session_status_for_test("live-legacy", "active");
 
-        let report = engine.upgrade_report(true, Some("24h")).unwrap();
-        assert_eq!(report.outdated_sessions.len(), 1);
-        let entry = &report.outdated_sessions[0];
-        assert_eq!(entry.agent_id, "legacy-agent");
+        let report = engine
+            .upgrade_report(&UpgradeOptions {
+                notify: true,
+                since: Some("24h".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(report.outdated_sessions.len(), 2);
+        let entry = report
+            .outdated_sessions
+            .iter()
+            .find(|s| s.agent_id == "legacy-agent")
+            .unwrap();
         assert_eq!(entry.state, "expired");
         assert_eq!(entry.build_id, None);
         assert_eq!(entry.build_display, "pre-0.5.2 (untracked)");
-        assert!(report.notified_agents.contains(&"legacy-agent".to_string()));
+        assert!(!entry.notify_eligible);
+        assert!(!report.notified_agents.contains(&"legacy-agent".to_string()));
+        assert!(report.notified_agents.contains(&"live-legacy".to_string()));
     }
 }
