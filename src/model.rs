@@ -149,6 +149,52 @@ pub struct Task {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskNote {
+    pub id: String,
+    pub task_id: String,
+    pub author: String,
+    pub body: String,
+    pub seq: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardEntry {
+    pub task: Task,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_note: Option<TaskNote>,
+    pub age_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardColumn {
+    pub status: String,
+    pub entries: Vec<BoardEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardReport {
+    pub project_id: String,
+    pub total_open: usize,
+    pub unattended_count: usize,
+    pub counts: BTreeMap<String, usize>,
+    pub columns: Vec<BoardColumn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BriefBoardSummary {
+    pub total_open: usize,
+    pub unattended_count: usize,
+    pub counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_since_cursor: Vec<BriefTask>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSyncItem {
     pub id: String,
     pub url: String,
@@ -437,6 +483,10 @@ pub struct BriefTask {
     pub observed_at: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_note: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,6 +562,8 @@ pub struct BriefResponse {
     pub superseded_handoffs_for_me: usize,
     #[serde(default)]
     pub incoming_requests: Vec<BriefTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_summary: Option<BriefBoardSummary>,
     pub tasks: Vec<BriefTask>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub done_tasks_count: usize,

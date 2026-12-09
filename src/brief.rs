@@ -3,9 +3,9 @@ use crate::durable;
 use crate::error::AppError;
 use crate::git::{changed_files_since_commit, worktree_dirty_paths, GitContext};
 use crate::model::{
-    BriefFact, BriefHandoff, BriefMessage, BriefProposal, BriefResponse, BriefTask, Claim,
-    ClaimSummary, Conflict, DocRef, Fact, Message, PeerSummary, Proposal, RealityWarning, Session,
-    Task,
+    BriefBoardSummary, BriefFact, BriefHandoff, BriefMessage, BriefProposal, BriefResponse,
+    BriefTask, Claim, ClaimSummary, Conflict, DocRef, Fact, Message, PeerSummary, Proposal,
+    RealityWarning, Session, Task,
 };
 use crate::store::Store;
 use crate::util::{
@@ -322,19 +322,52 @@ pub fn build_brief_with_meta(
         .collect();
 
     // Tier 2d, Tier 2e & Tier 4b: Partition incoming requests, caller's own tasks, other open tasks,
-    // and collapse completed/cancelled tasks to a count.
+    // collapse completed/cancelled tasks to a count, and build a compact board summary.
     let all_tasks_raw = store.list_tasks(true)?;
+    let all_sessions_for_board = store.list_sessions(true)?;
+    let owner_status_map: BTreeMap<String, String> = all_sessions_for_board
+        .into_iter()
+        .map(|s| (s.agent_id, s.status))
+        .collect();
+    let latest_notes_map = store.latest_task_notes_map()?;
+    let changed_task_ids: BTreeSet<String> = if cursor > 0 && latest_seq > cursor {
+        store.list_task_ids_changed_since(cursor)?
+    } else {
+        BTreeSet::new()
+    };
     let mut all_incoming_requests: Vec<BriefTask> = Vec::new();
     let mut my_tasks: Vec<BriefTask> = Vec::new();
     let mut other_tasks: Vec<BriefTask> = Vec::new();
     let mut done_tasks_count: usize = 0;
+    let mut board_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut board_total_open: usize = 0;
+    let mut board_unattended: usize = 0;
+    let mut changed_since_cursor: Vec<BriefTask> = Vec::new();
     for t in all_tasks_raw {
-        if t.status == "done" || t.status == "cancelled" {
+        let changed_recent = changed_task_ids.contains(&t.id);
+        let is_done = t.status == "done" || t.status == "cancelled";
+        if is_done {
             done_tasks_count += 1;
-            continue;
         }
-        let is_incoming = is_incoming_request_for(&t, &req.agent_id, &caller_globs);
-        let is_mine = t.owner.as_deref() == Some(req.agent_id.as_str());
+        let unattended = !is_done
+            && t.owner.as_ref().is_some_and(|o| {
+                !matches!(
+                    owner_status_map.get(o).map(String::as_str),
+                    Some("active" | "stale" | "blocked" | "away")
+                )
+            });
+        let latest_note = latest_notes_map
+            .get(&t.id)
+            .map(|n| format!("{}: {}", n.author, n.body));
+        if !is_done {
+            board_total_open += 1;
+            if unattended {
+                board_unattended += 1;
+            }
+            *board_counts.entry(t.status.clone()).or_insert(0) += 1;
+        }
+        let is_incoming = !is_done && is_incoming_request_for(&t, &req.agent_id, &caller_globs);
+        let is_mine = !is_done && t.owner.as_deref() == Some(req.agent_id.as_str());
         let bt = BriefTask {
             id: t.id,
             kind: t.kind,
@@ -349,7 +382,15 @@ pub fn build_brief_with_meta(
             writer: t.writer,
             observed_at: t.observed_at,
             owner_only: t.owner_only,
+            latest_note,
+            unattended,
         };
+        if changed_recent && changed_since_cursor.len() < 5 {
+            changed_since_cursor.push(bt.clone());
+        }
+        if is_done {
+            continue;
+        }
         if is_incoming {
             all_incoming_requests.push(bt);
         } else if mode == "full" || cursor == 0 {
@@ -360,6 +401,16 @@ pub fn build_brief_with_meta(
             }
         }
     }
+    let board_summary = if board_total_open > 0 || !changed_since_cursor.is_empty() {
+        Some(BriefBoardSummary {
+            total_open: board_total_open,
+            unattended_count: board_unattended,
+            counts: board_counts,
+            changed_since_cursor,
+        })
+    } else {
+        None
+    };
     let exposed_done_tasks_count = if mode == "full" || cursor == 0 {
         done_tasks_count
     } else {
@@ -556,6 +607,7 @@ pub fn build_brief_with_meta(
         other_pending_handoffs,
         superseded_handoffs_for_me,
         incoming_requests: Vec::new(),
+        board_summary,
         tasks: Vec::new(),
         done_tasks_count: exposed_done_tasks_count,
         facts: Vec::new(),
@@ -793,6 +845,10 @@ pub fn build_brief_with_meta(
         && resp.unread_messages.is_empty()
         && resp.pending_handoffs.is_empty()
         && resp.incoming_requests.is_empty()
+        && resp
+            .board_summary
+            .as_ref()
+            .is_none_or(|b| b.changed_since_cursor.is_empty())
         && resp.reality_warnings.is_empty();
     let is_no_change = empty_brief
         && cursor > 0
@@ -807,6 +863,7 @@ pub fn build_brief_with_meta(
     if is_no_change {
         resp.no_change = true;
         resp.pinned_facts.clear();
+        resp.board_summary = None;
         resp.estimated_tokens = estimate_json_tokens(&resp);
     }
 
@@ -1398,10 +1455,42 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         }
     }
 
+    if let Some(ref bs) = b.board_summary {
+        let cols: Vec<String> = bs.counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let unatt = if bs.unattended_count > 0 {
+            format!(", {} unattended", bs.unattended_count)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "\n### Task Board ({} open{unatt}: {})\n",
+            bs.total_open,
+            if cols.is_empty() {
+                "none".to_string()
+            } else {
+                cols.join(", ")
+            }
+        ));
+        for t in &bs.changed_since_cursor {
+            let owner = t.owner.as_deref().unwrap_or("unassigned");
+            let unatt_tag = if t.unattended { " [unattended]" } else { "" };
+            let note = t
+                .latest_note
+                .as_deref()
+                .map(|n| format!(" — {n}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- [changed] `{}` [{}] **{}** (owner: {owner}{unatt_tag}){note}\n",
+                t.id, t.status, t.title
+            ));
+        }
+    }
+
     if !b.tasks.is_empty() || b.done_tasks_count > 0 {
         out.push_str("\n### Open Tasks & Requests\n");
         for t in &b.tasks {
             let owner = t.owner.as_deref().unwrap_or("unassigned");
+            let unatt_tag = if t.unattended { " [unattended]" } else { "" };
             let tag = if t.kind == "request" { "[REQ] " } else { "" };
             let lock = if t.owner_only { " [owner-only]" } else { "" };
             let ci_note =
@@ -1418,9 +1507,14 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                 .as_deref()
                 .map(|c| format!(" | repro: `{c}`"))
                 .unwrap_or_default();
+            let note = t
+                .latest_note
+                .as_deref()
+                .map(|n| format!(" — {n}"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- `{}` {tag}[{}] **{}** (owner: {}{ci_note}{rev_note}){lock}{}\n",
-                t.id, t.status, t.title, owner, repro
+                "- `{}` {tag}[{}] **{}** (owner: {owner}{unatt_tag}{ci_note}{rev_note}){lock}{repro}{note}\n",
+                t.id, t.status, t.title
             ));
         }
         if b.done_tasks_count > 0 {

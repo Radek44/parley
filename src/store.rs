@@ -2,8 +2,9 @@ use crate::config::Config;
 use crate::error::AppError;
 use crate::git::GitContext;
 use crate::model::{
-    Claim, ClaimReleaseRequest, Conflict, Event, Fact, FactEvidence, Handoff, Message, Proposal,
-    ProposalVote, ProposalVoteOutcome, ResourceQueueEntry, Session, Task, VerifiedCommand,
+    BoardColumn, BoardEntry, BoardReport, Claim, ClaimReleaseRequest, Conflict, Event, Fact,
+    FactEvidence, Handoff, Message, Proposal, ProposalVote, ProposalVoteOutcome,
+    ResourceQueueEntry, Session, Task, TaskNote, VerifiedCommand,
 };
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
@@ -651,6 +652,16 @@ impl Store {
               updated_at      TEXT NOT NULL,
               updated_by      TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS task_notes (
+              id         TEXT PRIMARY KEY,
+              task_id    TEXT NOT NULL,
+              author     TEXT NOT NULL,
+              body       TEXT NOT NULL,
+              seq        INTEGER NOT NULL,
+              created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_task_notes_task ON task_notes(task_id, seq DESC);
 
             CREATE TABLE IF NOT EXISTS facts (
               id            TEXT PRIMARY KEY,
@@ -3363,6 +3374,264 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn add_task_note(
+        &self,
+        task_id: &str,
+        author: &str,
+        body: &str,
+        allow_secret_like: bool,
+    ) -> Result<TaskNote, AppError> {
+        let trimmed_id = task_id.trim();
+        let task = self.get_task(trimmed_id)?.ok_or_else(|| {
+            AppError::InvalidInput(format!(
+                "unknown task `{trimmed_id}`; list tasks with `parley task list` or `parley board`"
+            ))
+        })?;
+        if task.owner_only {
+            if let Some(ref owner) = task.owner {
+                if owner != author {
+                    return Err(AppError::InvalidInput(format!(
+                        "task `{}` is `owner_only` (owned by `{owner}`) and cannot be noted by `{author}`",
+                        task.id
+                    )));
+                }
+            }
+        }
+        let clean_body = guard_text(
+            "note",
+            body.trim(),
+            &self.config.security,
+            allow_secret_like,
+        )?;
+        if clean_body.is_empty() {
+            return Err(AppError::InvalidInput("task note cannot be empty".into()));
+        }
+        let id = new_ulid();
+        let created_at = fmt_ts(now_utc());
+        let seq = self.append_event(
+            author,
+            "task.noted",
+            Some(&task.id),
+            &serde_json::json!({ "note_id": id, "body": clean_body }),
+        )?;
+        self.conn.execute(
+            "INSERT INTO task_notes (id, task_id, author, body, seq, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, task.id, author, clean_body, seq, created_at],
+        )?;
+        self.conn.execute(
+            "UPDATE tasks SET updated_at = ?2, updated_by = ?3 WHERE id = ?1",
+            params![task.id, created_at, author],
+        )?;
+        Ok(TaskNote {
+            id,
+            task_id: task.id,
+            author: author.to_string(),
+            body: clean_body,
+            seq,
+            created_at,
+        })
+    }
+
+    pub fn list_task_notes(&self, task_id: &str, limit: usize) -> Result<Vec<TaskNote>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, task_id, author, body, seq, created_at FROM task_notes WHERE task_id = ?1 ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id, limit as i64], |row| {
+                Ok(TaskNote {
+                    id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    author: row.get(2)?,
+                    body: row.get(3)?,
+                    seq: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn all_task_notes_map(
+        &self,
+        limit_per_task: usize,
+    ) -> Result<BTreeMap<String, Vec<TaskNote>>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, task_id, author, body, seq, created_at FROM task_notes ORDER BY seq DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(TaskNote {
+                    id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    author: row.get(2)?,
+                    body: row.get(3)?,
+                    seq: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut map: BTreeMap<String, Vec<TaskNote>> = BTreeMap::new();
+        for note in rows {
+            let entry = map.entry(note.task_id.clone()).or_default();
+            if entry.len() < limit_per_task {
+                entry.push(note);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn latest_task_notes_map(&self) -> Result<BTreeMap<String, TaskNote>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, task_id, author, body, seq, created_at FROM task_notes ORDER BY seq DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(TaskNote {
+                    id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    author: row.get(2)?,
+                    body: row.get(3)?,
+                    seq: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut map = BTreeMap::new();
+        for note in rows {
+            map.entry(note.task_id.clone()).or_insert(note);
+        }
+        Ok(map)
+    }
+
+    pub fn list_task_ids_changed_since(
+        &self,
+        since_seq: i64,
+    ) -> Result<BTreeSet<String>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT entity_id FROM events WHERE seq > ?1 AND type IN ('task.upserted', 'task.noted') AND entity_id IS NOT NULL",
+        )?;
+        let ids = stmt
+            .query_map(params![since_seq], |row| row.get::<_, String>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        Ok(ids)
+    }
+
+    pub fn build_board(
+        &self,
+        project_id: &str,
+        owner: Option<&str>,
+        include_done: bool,
+        since_seq: Option<i64>,
+    ) -> Result<BoardReport, AppError> {
+        let now = now_utc();
+        let tasks = self.list_tasks(include_done)?;
+        let sessions = self.list_sessions(true)?;
+        let session_status: BTreeMap<String, String> = sessions
+            .into_iter()
+            .map(|s| (s.agent_id, s.status))
+            .collect();
+        let latest_notes = self.latest_task_notes_map()?;
+        let changed_ids = match since_seq {
+            Some(seq) => Some(self.list_task_ids_changed_since(seq)?),
+            None => None,
+        };
+        let owner_filter = owner
+            .map(|o| o.trim().trim_start_matches('@').to_string())
+            .filter(|o| !o.is_empty());
+
+        let column_order: Vec<&str> = if include_done {
+            vec![
+                "in_progress",
+                "review",
+                "blocked",
+                "open",
+                "done",
+                "cancelled",
+            ]
+        } else {
+            vec!["in_progress", "review", "blocked", "open"]
+        };
+        let mut by_col: BTreeMap<String, Vec<BoardEntry>> = BTreeMap::new();
+        for col in &column_order {
+            by_col.insert((*col).to_string(), Vec::new());
+        }
+
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut total_open = 0usize;
+        let mut unattended_count = 0usize;
+
+        for t in tasks {
+            if let Some(ref of) = owner_filter {
+                if t.owner.as_deref() != Some(of.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(ref cids) = changed_ids {
+                if !cids.contains(&t.id) {
+                    continue;
+                }
+            }
+            let is_open = t.status != "done" && t.status != "cancelled";
+            let owner_status = t
+                .owner
+                .as_ref()
+                .and_then(|o| session_status.get(o))
+                .cloned();
+            let unattended = is_open
+                && t.owner.is_some()
+                && !matches!(
+                    owner_status.as_deref(),
+                    Some("active" | "stale" | "blocked" | "away")
+                );
+            if is_open {
+                total_open += 1;
+                if unattended {
+                    unattended_count += 1;
+                }
+            }
+            *counts.entry(t.status.clone()).or_insert(0) += 1;
+            let age_seconds = parse_ts(&t.updated_at)
+                .map(|ts| (now - ts).num_seconds().max(0))
+                .unwrap_or(0);
+            let latest_note = latest_notes.get(&t.id).cloned();
+            by_col
+                .entry(t.status.clone())
+                .or_default()
+                .push(BoardEntry {
+                    task: t,
+                    unattended,
+                    owner_status,
+                    latest_note,
+                    age_seconds,
+                });
+        }
+
+        let mut columns = Vec::new();
+        for status in column_order {
+            if let Some(entries) = by_col.remove(status) {
+                if !entries.is_empty() {
+                    columns.push(BoardColumn {
+                        status: status.to_string(),
+                        entries,
+                    });
+                }
+            }
+        }
+        for (status, entries) in by_col {
+            if !entries.is_empty() {
+                columns.push(BoardColumn { status, entries });
+            }
+        }
+
+        Ok(BoardReport {
+            project_id: project_id.to_string(),
+            total_open,
+            unattended_count,
+            counts,
+            columns,
+        })
+    }
+
     pub fn list_tasks_filtered(&self, filter: &TaskListFilter) -> Result<TaskListResult, AppError> {
         let since_ts = crate::telemetry::parse_since_window(filter.updated_since.as_deref())?;
         let owner_filter = filter
@@ -4717,9 +4986,15 @@ impl Store {
 
         let mut warnings = Vec::new();
         if is_fresh && normalized_to.is_none() {
-            warnings.push(
-                "handoff created without `--to` (broadcast to all peers); pass `--to @agent` or use `parley brief --summary \"...\"` / `parley msg` for a status note".to_string(),
-            );
+            if let Some(ref tid) = task_id {
+                warnings.push(format!(
+                    "handoff created without `--to` for task `{tid}`; consider `parley task note {tid} \"...\"` for progress notes"
+                ));
+            } else {
+                warnings.push(
+                    "handoff created without `--to` (broadcast to all peers); pass `--to @agent` or use `parley brief --summary \"...\"` / `parley msg` for a status note".to_string(),
+                );
+            }
         }
 
         let mut handoff = Handoff {
