@@ -8764,3 +8764,107 @@ fn test_upgrade_notify_20_finished_workers_single_live_server_dry_run_and_cap() 
     assert_eq!(yes["notified"], true);
     assert_eq!(yes["notified_agents"].as_array().unwrap().len(), 6);
 }
+
+#[test]
+fn test_fresh_agent_broadcast_cap_newest_first_and_direct_fifo() {
+    let dir = TempDir::new().unwrap();
+    let repo_pb = init_plain_repo(&dir);
+    let repo = repo_pb.as_path();
+
+    // 1. Coordinator posts 50 #all broadcasts plus one direct @new-agent message early on.
+    assert_eq!(run_parley(repo, &["--agent", "coord", "join"]).0, 0);
+    for i in 1..=25 {
+        let body = format!("BROADCAST_{i:02}");
+        assert_eq!(
+            run_parley(repo, &["--agent", "coord", "msg", "--to", "#all", &body]).0,
+            0
+        );
+    }
+    assert_eq!(
+        run_parley(
+            repo,
+            &[
+                "--agent",
+                "coord",
+                "msg",
+                "--to",
+                "@new-agent",
+                "DIRECT_FOR_NEW_AGENT",
+            ]
+        )
+        .0,
+        0
+    );
+    for i in 26..=50 {
+        let body = format!("BROADCAST_{i:02}");
+        assert_eq!(
+            run_parley(repo, &["--agent", "coord", "msg", "--to", "#all", &body]).0,
+            0
+        );
+    }
+    assert_eq!(run_parley(repo, &["--agent", "coord", "leave"]).0, 0);
+
+    // 2. Check Markdown output (with --no-ack so cursor stays fresh) shows omitted older count.
+    let (c, md_out, err) = run_parley(repo, &["--agent", "new-agent", "brief", "--no-ack"]);
+    assert_eq!(c, 0, "brief --no-ack failed: {err}");
+    assert!(
+        md_out.contains("47 older broadcast(s) omitted; run `parley log` to read"),
+        "expected older broadcasts omitted note in markdown: {md_out}"
+    );
+
+    // 3. Brand-new agent joins via brief: gets direct @new-agent message AND only newest 3 broadcasts (48..=50).
+    let (c, b1_s, err) = run_parley(repo, &["--format", "json", "--agent", "new-agent", "brief"]);
+    assert_eq!(c, 0, "new-agent brief failed: {err}");
+    let b1: Value = serde_json::from_str(&b1_s).unwrap();
+    assert_eq!(b1["omitted"]["older_broadcasts"], 47, "{b1}");
+    let bodies: Vec<String> = b1["unread_messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        bodies.contains(&"DIRECT_FOR_NEW_AGENT".to_string()),
+        "expected direct message delivered FIFO: {bodies:?}"
+    );
+    assert!(bodies.contains(&"BROADCAST_48".to_string()), "{bodies:?}");
+    assert!(bodies.contains(&"BROADCAST_49".to_string()), "{bodies:?}");
+    assert!(bodies.contains(&"BROADCAST_50".to_string()), "{bodies:?}");
+    assert!(!bodies.contains(&"BROADCAST_01".to_string()), "{bodies:?}");
+
+    // 4. Subsequent delta brief returns no_change: true (cursor moved to latest_seq, not stuck at 1).
+    let (c, b2_s, err) = run_parley(
+        repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "new-agent",
+            "brief",
+            "--mode",
+            "delta",
+        ],
+    );
+    assert_eq!(c, 0, "new-agent second delta brief failed: {err}");
+    let b2: Value = serde_json::from_str(&b2_s).unwrap();
+    assert_eq!(b2["no_change"], true, "expected no_change: {b2}");
+
+    // 5. Configurable [brief] initial_broadcast_limit = 0 skips all 50 historical broadcasts on first join.
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    std::fs::write(
+        repo.join(".parley").join("config.toml"),
+        "[brief]\ninitial_broadcast_limit = 0\ninitial_broadcast_hours = 24\n",
+    )
+    .unwrap();
+    let (c, zero_s, err) = run_parley(
+        repo,
+        &["--format", "json", "--agent", "zero-agent", "brief"],
+    );
+    assert_eq!(c, 0, "zero-agent brief failed: {err}");
+    let zero: Value = serde_json::from_str(&zero_s).unwrap();
+    assert_eq!(zero["omitted"]["older_broadcasts"], 50, "{zero}");
+    assert!(
+        zero["unread_messages"].as_array().unwrap().is_empty(),
+        "expected 0 historical broadcasts with initial_broadcast_limit=0: {zero}"
+    );
+}

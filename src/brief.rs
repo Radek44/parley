@@ -10,7 +10,7 @@ use crate::model::{
 use crate::store::Store;
 use crate::util::{
     canonical_str, estimate_tokens, globs_overlap, normalize_claim_target, normalize_repo_path,
-    path_matches_any_glob, path_matches_globs_with_exclusions,
+    now_utc, parse_ts, path_matches_any_glob, path_matches_globs_with_exclusions,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -91,6 +91,7 @@ pub fn build_brief_with_meta(
         None,
     )?;
 
+    let is_fresh_cursor = req.since_seq.is_none() && store.get_cursor_opt(&req.agent_id)?.is_none();
     let cursor = match req.since_seq {
         Some(s) => s,
         None => store.get_cursor(&req.agent_id)?,
@@ -198,7 +199,7 @@ pub fn build_brief_with_meta(
 
     let mut tier1_blockers: Vec<BriefMessage> = Vec::new();
     let mut tier2_direct: Vec<BriefMessage> = Vec::new();
-    let mut tier4_broadcast: Vec<BriefMessage> = Vec::new();
+    let mut tier4_broadcast_raw: Vec<(BriefMessage, String)> = Vec::new();
 
     for m in relevant_msgs {
         let directed_to_me = m.to.iter().any(|t| is_direct_target(t, &req.agent_id));
@@ -216,9 +217,38 @@ pub fn build_brief_with_meta(
         } else if directed_to_me {
             tier2_direct.push(bm);
         } else {
-            tier4_broadcast.push(bm);
+            tier4_broadcast_raw.push((bm, m.created_at));
         }
     }
+
+    let mut older_broadcasts_omitted: usize = 0;
+    let mut skipped_broadcast_seqs: Vec<i64> = Vec::new();
+    if is_fresh_cursor && !tier4_broadcast_raw.is_empty() {
+        if config.brief.initial_broadcast_hours > 0 {
+            let cutoff = now_utc() - chrono::Duration::hours(config.brief.initial_broadcast_hours);
+            let mut kept = Vec::with_capacity(tier4_broadcast_raw.len());
+            for (bm, created_at) in tier4_broadcast_raw {
+                let recent = parse_ts(&created_at).is_ok_and(|ts| ts >= cutoff);
+                if recent {
+                    kept.push((bm, created_at));
+                } else {
+                    skipped_broadcast_seqs.push(bm.seq);
+                    older_broadcasts_omitted += 1;
+                }
+            }
+            tier4_broadcast_raw = kept;
+        }
+        let cap = config.brief.initial_broadcast_limit;
+        if tier4_broadcast_raw.len() > cap {
+            let drop_count = tier4_broadcast_raw.len() - cap;
+            for (bm, _) in tier4_broadcast_raw.drain(..drop_count) {
+                skipped_broadcast_seqs.push(bm.seq);
+                older_broadcasts_omitted += 1;
+            }
+        }
+    }
+    let tier4_broadcast: Vec<BriefMessage> =
+        tier4_broadcast_raw.into_iter().map(|(bm, _)| bm).collect();
 
     // Tier 2b: Pending handoffs.
     let mut pending_handoffs_raw = store.list_handoffs(true)?;
@@ -661,17 +691,31 @@ pub fn build_brief_with_meta(
         }
     }
 
-    // Tier 4a: Broadcast / topic messages.
-    for msg in tier4_broadcast {
+    // Tier 4a: Broadcast / topic messages (newest-first when constrained by budget).
+    let mut admitted_broadcasts: Vec<BriefMessage> = Vec::new();
+    for msg in tier4_broadcast.into_iter().rev() {
         let cost = estimate_json_tokens(&msg);
-        if used_tokens + cost <= max_tokens || resp.unread_messages.is_empty() {
-            delivered_msg_seqs.push(msg.seq);
-            resp.unread_messages.push(msg);
+        let allow_first = resp.unread_messages.is_empty()
+            && admitted_broadcasts.is_empty()
+            && (!is_fresh_cursor || config.brief.initial_broadcast_limit > 0);
+        if used_tokens + cost <= max_tokens || allow_first {
             used_tokens += cost;
+            admitted_broadcasts.push(msg);
         } else {
-            omitted_msg_seqs.push(msg.seq);
-            *resp.omitted.entry("messages".to_string()).or_insert(0) += 1;
+            skipped_broadcast_seqs.push(msg.seq);
+            older_broadcasts_omitted += 1;
         }
+    }
+    admitted_broadcasts.reverse();
+    for msg in admitted_broadcasts {
+        delivered_msg_seqs.push(msg.seq);
+        resp.unread_messages.push(msg);
+    }
+    if older_broadcasts_omitted > 0 {
+        *resp
+            .omitted
+            .entry("older_broadcasts".to_string())
+            .or_insert(0) += older_broadcasts_omitted;
     }
 
     // Tier 4b: Remaining open tasks.
@@ -790,8 +834,9 @@ pub fn build_brief_with_meta(
                 store.prune_message_reads(&req.agent_id, latest_seq)?;
             }
         } else {
-            let applied =
-                store.ack_delivered_messages(&req.agent_id, &delivered_msg_seqs, latest_seq)?;
+            let mut acked_seqs = delivered_msg_seqs;
+            acked_seqs.extend(skipped_broadcast_seqs);
+            let applied = store.ack_delivered_messages(&req.agent_id, &acked_seqs, latest_seq)?;
             resp.next_cursor = applied;
         }
     }
@@ -1237,7 +1282,8 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         }
     }
 
-    if !b.unread_messages.is_empty() {
+    let older_broadcasts = b.omitted.get("older_broadcasts").copied().unwrap_or(0);
+    if !b.unread_messages.is_empty() || older_broadcasts > 0 {
         out.push_str("\n### Unread Messages\n");
         for m in &b.unread_messages {
             let thread_note = m
@@ -1253,6 +1299,11 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                 m.from,
                 m.to.join(", "),
                 m.body
+            ));
+        }
+        if older_broadcasts > 0 {
+            out.push_str(&format!(
+                "- ({older_broadcasts} older broadcast(s) omitted; run `parley log` to read)\n"
             ));
         }
     }
