@@ -200,6 +200,10 @@ pub struct DoctorReport {
     pub mcp_json_exists: bool,
     pub agents_md_managed: bool,
     pub claude_hooks_configured: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_claude_hooks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -235,6 +239,10 @@ pub struct UpgradeReport {
     pub notified: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notified_agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_claude_hooks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks_warning: Option<String>,
 }
 
 impl Engine {
@@ -1537,6 +1545,7 @@ impl Engine {
             .into_iter()
             .filter(|m| !m.up_to_date)
             .collect();
+        let (missing_claude_hooks, hooks_warning) = claude_hooks_audit();
 
         DoctorReport {
             ok: self.store.db_path().is_file(),
@@ -1562,6 +1571,8 @@ impl Engine {
             mcp_json_exists,
             agents_md_managed,
             claude_hooks_configured,
+            missing_claude_hooks,
+            hooks_warning,
         }
     }
 
@@ -1668,6 +1679,7 @@ impl Engine {
             })?;
             notified = true;
         }
+        let (missing_claude_hooks, hooks_warning) = claude_hooks_audit();
         Ok(UpgradeReport {
             ok: true,
             current_build,
@@ -1681,7 +1693,22 @@ impl Engine {
             mcp_servers,
             notified,
             notified_agents,
+            missing_claude_hooks,
+            hooks_warning,
         })
+    }
+}
+
+fn claude_hooks_audit() -> (Vec<String>, Option<String>) {
+    match crate::setup::global_claude_missing_hooks(None) {
+        Some((status, missing)) => {
+            let warn = format!(
+                "Claude Code hooks are {status} (missing: {}). Run `parley setup --hooks-only` to add missing hooks.",
+                missing.join(", ")
+            );
+            (missing, Some(warn))
+        }
+        None => (Vec::new(), None),
     }
 }
 
