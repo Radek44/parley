@@ -123,6 +123,7 @@ Core tables:
 - `proposals(id, key, title, body, author, thread_id, scope_json, doc_refs_json, votes_json, round, max_rounds, status, durable, created_at, updated_at)`
 - `handoffs(id, sender, recipient, task_id, branch, summary, payload_json, status, durable, created_at, accepted_by)`
 - `cursors(agent_id, last_seq, updated_at)`
+- `hook_marks(agent_id, surface, shown_seq, fingerprint, updated_at)` — what a harness hook already showed an agent; never advances `cursors`
 - `durable_ingest(rel_path, sha256, ingested_at)`
 - `telemetry(id, ts, agent_id, harness, surface, op, request_tokens, response_tokens, unbounded_tokens, saved_tokens_exact, outcome, signals_json)`
 
@@ -164,6 +165,9 @@ section = "Test suites"
 summary = "Full gate stages, --quick flags, and timing budgets"
 scope = []
 
+[hooks]
+stop_continue = true   # Stop hook hands unread direct items to the agent once; false = note for the human only
+
 [telemetry]
 tokens_per_conflict = 2500
 tokens_per_handoff = 1500
@@ -191,7 +195,7 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | `parley init` | Bootstrap per-repo store, `AGENTS.md`/`CLAUDE.md`, `.mcp.json`, `--durable`, `--hooks`, `--skill`, `--dry-run`, `--uninstall`, `--purge`. |
 | `parley enable` / `disable` | Mark repo enabled or opted out of MCP/hook auto-join across all worktrees (`<store_dir>/enabled\|disabled`). |
 | `parley discover` | Discover Parley-coordinated repositories near a path and across `~/.parley/registry.json` (`--all`, `--home`) without initializing new stores. |
-| `parley hook` | Silent-when-solo harness lifecycle hooks (`session-start`, `pre-edit [--file <p>] [--block]`, `stop`, `session-end`). Exits `0` silently on solo repos. |
+| `parley hook` | Silent-when-solo harness lifecycle hooks (`session-start`, `pre-edit [--file <p>] [--block]`, `pre-tool`, `stop`, `notification`, `session-end`). Exits `0` silently on solo repos. Given a Claude Code payload on stdin, `pre-edit`, `pre-tool` and `stop` reply in Claude Code's JSON hook format so the text reaches the model (see [HARNESS_INTEGRATION.md §3.1](HARNESS_INTEGRATION.md)). |
 | `parley brief` | Join/renew session and print 6-tier bounded brief (`--mode full\|delta`, `--since-seq`, `--max-tokens`, `--scope`, `--model`, `--task`, `--summary`, `--ack`/`--no-ack`). |
 | `parley join` | Explicit session join/heartbeat. |
 | `parley claim <target>...` | Acquire/check claims for globs, `lane:<slug>`, or `resource:<slug>` (`--mode`, `--intent`, `--ttl`, `--force`, `--strict`, `--check-only`). |

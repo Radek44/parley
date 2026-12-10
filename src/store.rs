@@ -813,6 +813,17 @@ impl Store {
               acked_at TEXT NOT NULL,
               PRIMARY KEY (seq, agent_id)
             );
+
+            -- What a harness hook has already put in front of an agent, per surface.
+            -- Separate from `cursors`: showing an alert must not mark anything read.
+            CREATE TABLE IF NOT EXISTS hook_marks (
+              agent_id    TEXT NOT NULL,
+              surface     TEXT NOT NULL,
+              shown_seq   INTEGER NOT NULL DEFAULT 0,
+              fingerprint TEXT,
+              updated_at  TEXT NOT NULL,
+              PRIMARY KEY (agent_id, surface)
+            );
             "#,
         )?;
 
@@ -5743,7 +5754,18 @@ impl Store {
     /// `intent`/`request`/`blocker` messages, and newly acquired exclusive claims from other peers
     /// without advancing the caller's read cursor.
     pub fn compute_pre_tool_alert(&self, agent_id: &str) -> Result<Option<String>, AppError> {
-        let cursor = self.get_cursor(agent_id)?;
+        self.compute_pre_tool_alert_after(agent_id, 0)
+    }
+
+    /// Same as [`Self::compute_pre_tool_alert`], ignoring anything at or below `shown_seq`
+    /// (what an earlier hook call already surfaced). The read cursor is still the lower bound.
+    pub fn compute_pre_tool_alert_after(
+        &self,
+        agent_id: &str,
+        shown_seq: i64,
+    ) -> Result<Option<String>, AppError> {
+        let read_cursor = self.get_cursor(agent_id)?;
+        let cursor = read_cursor.max(shown_seq);
         let latest = self.latest_seq()?;
         if latest <= cursor {
             return Ok(None);
@@ -5821,6 +5843,145 @@ impl Store {
             parts.push(format!("new claims: {}{extra}", formatted.join("; ")));
         }
         Ok(Some(parts.join(" | ")))
+    }
+
+    /// What a Stop hook should hand back to an agent that is about to go idle: unread messages
+    /// addressed to it, unread blockers, and request tasks that landed on it, all newer than
+    /// both its read cursor and `shown_seq`. Returns `None` when nothing qualifies.
+    pub fn compute_stop_alert(
+        &self,
+        agent_id: &str,
+        shown_seq: i64,
+    ) -> Result<Option<String>, AppError> {
+        const MAX_ITEMS: usize = 5;
+        const MAX_BODY_CHARS: usize = 300;
+
+        let floor = self.get_cursor(agent_id)?.max(shown_seq);
+        if self.latest_seq()? <= floor {
+            return Ok(None);
+        }
+        let read_seqs = self.list_read_message_seqs(agent_id, floor)?;
+        let msgs: Vec<Message> = self
+            .list_messages_since(floor)?
+            .into_iter()
+            .filter(|m| !read_seqs.contains(&m.seq) && m.from != agent_id)
+            .filter(|m| m.retracted_by.is_none())
+            .filter(|m| {
+                let directed =
+                    m.to.iter()
+                        .any(|t| t == &format!("@{agent_id}") || t == agent_id);
+                directed || m.kind == "blocker"
+            })
+            .collect();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT entity_id FROM events WHERE seq > ?1 AND type = 'task.upserted' AND actor != ?2 AND entity_id IS NOT NULL",
+        )?;
+        let touched: std::collections::HashSet<String> = stmt
+            .query_map(params![floor, agent_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .collect();
+        let requests: Vec<Task> = if touched.is_empty() {
+            Vec::new()
+        } else {
+            let my_globs: Vec<String> = self
+                .list_claims(false)?
+                .into_iter()
+                .filter(|c| c.agent_id == agent_id)
+                .flat_map(|c| c.globs)
+                .collect();
+            self.list_tasks(false)?
+                .into_iter()
+                .filter(|t| t.kind == "request" && touched.contains(&t.id))
+                .filter(|t| {
+                    t.owner.as_deref() == Some(agent_id)
+                        || (t.owner.is_none()
+                            && t.updated_by != agent_id
+                            && t.scope
+                                .iter()
+                                .any(|s| my_globs.iter().any(|g| globs_overlap(s, g))))
+                })
+                .collect()
+        };
+
+        if msgs.is_empty() && requests.is_empty() {
+            return Ok(None);
+        }
+
+        let mut lines = Vec::new();
+        for m in msgs.iter().take(MAX_ITEMS) {
+            let body = m.body.trim();
+            let snip: String = body.chars().take(MAX_BODY_CHARS).collect();
+            let dots = if body.chars().count() > MAX_BODY_CHARS {
+                "..."
+            } else {
+                ""
+            };
+            let thread = m
+                .thread_id
+                .as_deref()
+                .map(|t| format!(" thread={t}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- message #{} from {} [{}{thread}]: {snip}{dots}",
+                m.seq, m.from, m.kind
+            ));
+        }
+        if msgs.len() > MAX_ITEMS {
+            lines.push(format!("- (+{} more message(s))", msgs.len() - MAX_ITEMS));
+        }
+        for t in requests.iter().take(MAX_ITEMS) {
+            lines.push(format!(
+                "- request {} from {} [{}]: {}",
+                t.id, t.updated_by, t.status, t.title
+            ));
+        }
+        if requests.len() > MAX_ITEMS {
+            lines.push(format!(
+                "- (+{} more request(s))",
+                requests.len() - MAX_ITEMS
+            ));
+        }
+        Ok(Some(lines.join("\n")))
+    }
+
+    /// `(shown_seq, fingerprint, updated_at)` last recorded for a hook surface, if any.
+    pub fn hook_mark(
+        &self,
+        agent_id: &str,
+        surface: &str,
+    ) -> Result<Option<(i64, Option<String>, String)>, AppError> {
+        self.conn
+            .query_row(
+                "SELECT shown_seq, fingerprint, updated_at FROM hook_marks WHERE agent_id = ?1 AND surface = ?2",
+                params![agent_id, surface],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(AppError::from)
+    }
+
+    /// Records what a hook surface has shown an agent. Never touches the read cursor.
+    pub fn set_hook_mark(
+        &self,
+        agent_id: &str,
+        surface: &str,
+        shown_seq: i64,
+        fingerprint: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.conn.execute(
+            r#"
+            INSERT INTO hook_marks (agent_id, surface, shown_seq, fingerprint, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(agent_id, surface) DO UPDATE SET
+              shown_seq = MAX(hook_marks.shown_seq, excluded.shown_seq),
+              fingerprint = excluded.fingerprint,
+              updated_at = excluded.updated_at
+            "#,
+            params![agent_id, surface, shown_seq, fingerprint, fmt_ts(now_utc())],
+        )?;
+        Ok(())
     }
 
     pub fn ack_messages(&self, agent_id: &str, seqs: &[i64]) -> Result<Vec<i64>, AppError> {

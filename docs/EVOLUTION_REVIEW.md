@@ -39,6 +39,12 @@ Sections 2–4 describe the code as reviewed at `a311085`. Changes made afterwar
 | A1 Compact text over MCP | **Done** | Markdown brief and board, one line per list item, a single text block, no `structuredContent`. JSON on request: `format: "json"` per call or `parley --format json mcp` |
 | A2 One-line acknowledgements | **Done** | `ok claim <id> [exclusive] src/auth/jwt.rs — lease 20m (to 22:43Z)` |
 | A8 Forgiving input (part) | **Done** | `parley_task` accepts `add` and `update`; claim acknowledgements print three `lane:` warnings plus a count |
+| B1 Hook output reaches the model | **Done** | `pre-edit` and `pre-tool` reply with `hookSpecificOutput.additionalContext`; `pre-edit --block` replies `permissionDecision: "deny"` (exit 3 never blocked in Claude Code) |
+| B2 Stop hook continues the turn | **Done** | `decision: "block"` for unread messages addressed to the agent, blockers and new incoming requests; honours `stop_hook_active`; `[hooks] stop_continue = false` turns it off |
+| B3 Show each item once | **Done** | Per-agent `hook_marks`, separate from the read cursor; the brief still lists everything |
+| B4 No alerts on parley's own calls | **Done** | Filtered inside the hook by `tool_name` and shell command, so existing installs need no settings change |
+
+The delivery gap in §4.B was confirmed live on Claude Code 2.1.341: with the old build a headless session reported no hook text at all and `pre-edit --block` did not stop the edit; with B1–B2 it quoted the edit conflict and the message handed back at Stop, and `--block` refused the edit **[M]**.
 
 Measured on one store with both builds, 14 representative calls **[M]**:
 
@@ -56,7 +62,7 @@ Measured on one store with both builds, 14 representative calls **[M]**:
 
 That is 70% fewer tokens than the old text block alone, and 82% fewer where a client forwarded both blocks. The result format is specified in [PROTOCOL.md §6.1](PROTOCOL.md).
 
-Still open from §4.A: A3 (budget on rendered text), A4 (short handles), A5 (tier order), A6 (handoff instruction text), A7 (system notices) and A9–A11.
+Still open from §4.A: A3 (budget on rendered text), A4 (short handles), A5 (tier order), A6 (handoff instruction text), A7 (system notices) and A9–A11. Still open from §4.B: B5 (channels), B6 (`asyncRewake` waiter), B7 (`session_id` identity), B8 (more hook events) and B9 (other harnesses).
 
 ---
 

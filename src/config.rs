@@ -22,6 +22,7 @@ pub struct Config {
     pub protected: ProtectedConfig,
     pub docs: Vec<DocRef>,
     pub telemetry: TelemetryConfig,
+    pub hooks: HooksConfig,
 }
 
 impl Default for Config {
@@ -40,6 +41,25 @@ impl Default for Config {
             protected: ProtectedConfig::default(),
             docs: Vec::new(),
             telemetry: TelemetryConfig::default(),
+            hooks: HooksConfig::default(),
+        }
+    }
+}
+
+/// Behaviour of the harness hooks (`parley hook ...`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HooksConfig {
+    /// When an agent is about to stop with unread messages addressed to it, unread blockers or
+    /// new incoming requests, hand them to the agent and let it continue once (default: true).
+    /// `false` only notes them for the human.
+    pub stop_continue: bool,
+}
+
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            stop_continue: true,
         }
     }
 }
