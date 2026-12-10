@@ -236,6 +236,8 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 
 - Acknowledgements omit fields the caller just sent. Identifiers the caller needs later (claim, handoff, proposal and fact IDs, message and note `seq`) are always present.
 - Accepting or dismissing a handoff prints its summary, remaining work, risks, changed files and verified commands; creating or amending one does not echo them.
+- A batch acknowledgement lists each written item's ID by input index (`ids: [0] T-1, [2] 01J…`) and one `fail` line per rejected item.
+- Delivered messages carry the same `(corrects #n)`, `(retracts #n)`, `[corrected by #n]` and `[retracted by #n]` tags as the brief.
 - A claim acknowledgement prints at most three `lane:` warnings and a count of the rest. JSON mode returns all of them.
 - Result keys without a dedicated text rendering are printed as `key: value` lines, so no field is dropped silently.
 - Errors set `isError: true`. Text mode returns `error: <message>` plus one `conflict:` line per strict conflict; JSON mode returns `{"error", "exit_code", "conflicts"?}`.
