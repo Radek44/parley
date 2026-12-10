@@ -282,6 +282,10 @@ parley ingest ./agent-drop --watch --interval-ms 1000
 
 # Serve JSON-RPC 2.0 MCP over HTTP (GET /health, POST /mcp):
 parley mcp --http 127.0.0.1:8787 --auth-token "$PARLEY_MCP_TOKEN"
+
+# MCP tool results are compact text by default (Markdown brief/board, one-line acks).
+# Programmatic clients can ask for compact JSON per call (`format: "json"`) or server-wide:
+parley --format json mcp
 ```
 
 ### Monitoring, Upgrades & Auditing
