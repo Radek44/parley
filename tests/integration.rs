@@ -857,7 +857,15 @@ fn test_stdio_mcp_server_end_to_end() {
         .current_dir(&main_repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
-        .args(["--agent", "mcp-agent", "--harness", "claude-code", "mcp"])
+        .args([
+            "--agent",
+            "mcp-agent",
+            "--harness",
+            "claude-code",
+            "--format",
+            "json",
+            "mcp",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -924,10 +932,7 @@ fn test_stdio_mcp_server_end_to_end() {
         }),
     );
     assert_eq!(brief_resp["result"]["isError"], false);
-    assert_eq!(
-        brief_resp["result"]["structuredContent"]["agent_id"],
-        "mcp-agent"
-    );
+    assert_eq!(mcp_json(&brief_resp)["agent_id"], "mcp-agent");
 
     let claim_resp = send_and_recv(
         &mut stdin,
@@ -1059,10 +1064,7 @@ fn test_stdio_mcp_server_end_to_end() {
             "params": { "name": "parley_leave", "arguments": {} }
         }),
     );
-    assert_eq!(
-        leave_resp["result"]["structuredContent"]["released_claims"],
-        1
-    );
+    assert_eq!(mcp_json(&leave_resp)["released_claims"], 1);
 
     drop(stdin);
     let status = child.wait().unwrap();
@@ -1191,7 +1193,15 @@ fn test_mcp_dynamic_workspace_routing() {
         .current_dir(&neutral_cwd)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
-        .args(["--agent", "global-agy", "--harness", "antigravity", "mcp"])
+        .args([
+            "--agent",
+            "global-agy",
+            "--harness",
+            "antigravity",
+            "--format",
+            "json",
+            "mcp",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1275,14 +1285,11 @@ fn test_mcp_dynamic_workspace_routing() {
             "params": { "name": "parley_brief", "arguments": {} }
         }),
     );
-    assert!(brief_a["result"]["structuredContent"]["project_id"]
+    assert!(mcp_json(&brief_a)["project_id"]
         .as_str()
         .unwrap()
         .starts_with("alpha-"));
-    assert_eq!(
-        brief_a["result"]["structuredContent"]["facts"][0]["statement"],
-        "Alpha repo"
-    );
+    assert_eq!(mcp_json(&brief_a)["facts"][0]["statement"], "Alpha repo");
 
     let brief_b = send_and_recv(
         &mut stdin,
@@ -1297,14 +1304,11 @@ fn test_mcp_dynamic_workspace_routing() {
             }
         }),
     );
-    assert!(brief_b["result"]["structuredContent"]["project_id"]
+    assert!(mcp_json(&brief_b)["project_id"]
         .as_str()
         .unwrap()
         .starts_with("beta-"));
-    assert_eq!(
-        brief_b["result"]["structuredContent"]["facts"][0]["statement"],
-        "Beta repo"
-    );
+    assert_eq!(mcp_json(&brief_b)["facts"][0]["statement"], "Beta repo");
 
     drop(stdin);
     let status = child.wait().unwrap();
@@ -2061,7 +2065,15 @@ fn test_claim_lane_owner_warning_and_inbox_hint() {
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
-        .args(["mcp", "--agent", "mcp-agent", "--harness", "codex"])
+        .args([
+            "--format",
+            "json",
+            "mcp",
+            "--agent",
+            "mcp-agent",
+            "--harness",
+            "codex",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -2105,9 +2117,8 @@ fn test_claim_lane_owner_warning_and_inbox_hint() {
     line.clear();
     reader.read_line(&mut line).unwrap();
     let mcp_claim: Value = serde_json::from_str(line.trim()).unwrap();
-    let hint = mcp_claim["result"]["structuredContent"]["inbox_hint"]
-        .as_str()
-        .unwrap();
+    let mcp_claim_json = mcp_json(&mcp_claim);
+    let hint = mcp_claim_json["inbox_hint"].as_str().unwrap();
     assert!(hint.contains("unread @you"));
 
     drop(stdin);
@@ -2542,6 +2553,20 @@ fn test_branch_switch_and_shared_worktree_warnings() {
 
 /// Spawns `parley mcp` in `dir` with no `--harness`, sends `initialize` carrying
 /// `clientInfo`, and returns the result object.
+/// Parses a `tools/call` response from a server started with `--format json` (or a call that
+/// passed `format: "json"`): the result object is compact JSON in the single text block.
+fn mcp_json(resp: &Value) -> Value {
+    let result = &resp["result"];
+    assert!(
+        result.get("structuredContent").is_none(),
+        "tool results carry one text block only: {resp}"
+    );
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing text content: {resp}"));
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("text is not JSON ({e}): {text}"))
+}
+
 fn mcp_initialize(dir: &Path, client_name: &str) -> Value {
     let mut child = Command::new(bin())
         .current_dir(dir)
@@ -2709,7 +2734,7 @@ fn test_registry_and_discover_child_repos() {
         .env_remove("PARLEY_DIR")
         .env_remove("PARLEY_HARNESS")
         .env("PARLEY_HOME", &home_str)
-        .arg("mcp")
+        .args(["--format", "json", "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2752,9 +2777,8 @@ fn test_registry_and_discover_child_repos() {
     line.clear();
     reader.read_line(&mut line).unwrap();
     let disc_resp: Value = serde_json::from_str(&line).unwrap();
-    let mcp_projects = disc_resp["result"]["structuredContent"]["projects"]
-        .as_array()
-        .unwrap();
+    let disc_json = mcp_json(&disc_resp);
+    let mcp_projects = disc_json["projects"].as_array().unwrap();
     assert!(mcp_projects.iter().any(|p| p["repo_root"] == canon_a));
     assert!(!parent.join(".parley").exists());
 
@@ -4953,7 +4977,7 @@ fn test_sticky_mcp_identity_whoami_export_and_same_worktree_takeover_hint() {
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
         .env_remove("PARLEY_HARNESS")
-        .args(["mcp"])
+        .args(["--format", "json", "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4993,10 +5017,7 @@ fn test_sticky_mcp_identity_whoami_export_and_same_worktree_takeover_hint() {
         }
     }));
     assert_eq!(b1["result"]["isError"], false);
-    assert_eq!(
-        b1["result"]["structuredContent"]["agent_id"],
-        "sticky-claude"
-    );
+    assert_eq!(mcp_json(&b1)["agent_id"], "sticky-claude");
 
     // Second call omits workspace, agent_id, and harness and must inherit all three.
     let b2 = send(json!({
@@ -5009,10 +5030,7 @@ fn test_sticky_mcp_identity_whoami_export_and_same_worktree_takeover_hint() {
         }
     }));
     assert_eq!(b2["result"]["isError"], false);
-    assert_eq!(
-        b2["result"]["structuredContent"]["agent_id"],
-        "sticky-claude"
-    );
+    assert_eq!(mcp_json(&b2)["agent_id"], "sticky-claude");
 
     drop(stdin);
     let _ = child.wait();
@@ -5491,7 +5509,7 @@ fn test_upgrade_notifications_schema_guard_operator_cmd_and_mcp_reexec() {
             .current_dir(&mcp_repo)
             .env_remove("PARLEY_AGENT_ID")
             .env_remove("PARLEY_DIR")
-            .args(["mcp"])
+            .args(["--format", "json", "mcp"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -5535,7 +5553,7 @@ fn test_upgrade_notifications_schema_guard_operator_cmd_and_mcp_reexec() {
             }),
         );
         assert_eq!(b1["result"]["isError"], false);
-        assert_eq!(b1["result"]["structuredContent"]["agent_id"], "reexec-peer");
+        assert_eq!(mcp_json(&b1)["agent_id"], "reexec-peer");
 
         // Atomically replace binary on disk (new inode).
         let tmp_bin2 = bin_dir.join("parley-live.tmp2");
@@ -5574,7 +5592,7 @@ fn test_upgrade_notifications_schema_guard_operator_cmd_and_mcp_reexec() {
             }),
         );
         assert_eq!(b2["result"]["isError"], false);
-        assert_eq!(b2["result"]["structuredContent"]["agent_id"], "reexec-peer");
+        assert_eq!(mcp_json(&b2)["agent_id"], "reexec-peer");
 
         drop(stdin);
         let _ = child.wait();
@@ -5893,7 +5911,15 @@ fn test_cheaper_polling_no_change_brief_done_count_and_own_tasks_first() {
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
-        .args(["--agent", "reader", "--harness", "claude-code", "mcp"])
+        .args([
+            "--agent",
+            "reader",
+            "--harness",
+            "claude-code",
+            "--format",
+            "json",
+            "mcp",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -5953,7 +5979,7 @@ fn test_cheaper_polling_no_change_brief_done_count_and_own_tasks_first() {
 
     let wait_resp: Value = serde_json::from_str(&wait_line).unwrap();
     assert_eq!(wait_resp["result"]["isError"], false);
-    assert_eq!(wait_resp["result"]["structuredContent"]["woke_up"], true);
+    assert_eq!(mcp_json(&wait_resp)["woke_up"], true);
 
     drop(stdin);
     let _ = child.wait();
@@ -6099,7 +6125,7 @@ fn test_task_list_filters_compact_mode_and_limit() {
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
         .env_remove("PARLEY_HARNESS")
-        .args(["--agent", "alice", "mcp"])
+        .args(["--agent", "alice", "--format", "json", "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -6151,7 +6177,7 @@ fn test_task_list_filters_compact_mode_and_limit() {
     reader.read_line(&mut line).unwrap();
     let resp: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(resp["result"]["isError"], false);
-    let sc = &resp["result"]["structuredContent"];
+    let sc = &mcp_json(&resp);
     assert_eq!(sc["total"], 3);
     assert_eq!(sc["remaining"], 1);
     let tasks = sc["tasks"].as_array().unwrap();
@@ -6832,7 +6858,7 @@ fn test_batch_task_and_fact_upserts_cli_and_mcp() {
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
         .env_remove("PARLEY_HARNESS")
-        .args(["--agent", "writer", "mcp"])
+        .args(["--agent", "writer", "--format", "json", "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -6885,7 +6911,7 @@ fn test_batch_task_and_fact_upserts_cli_and_mcp() {
     reader.read_line(&mut line).unwrap();
     let t_resp: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(t_resp["result"]["isError"], false);
-    assert_eq!(t_resp["result"]["structuredContent"]["succeeded"], 2);
+    assert_eq!(mcp_json(&t_resp)["succeeded"], 2);
 
     writeln!(
         stdin,
@@ -6911,7 +6937,7 @@ fn test_batch_task_and_fact_upserts_cli_and_mcp() {
     reader.read_line(&mut line).unwrap();
     let f_resp: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(f_resp["result"]["isError"], false);
-    assert_eq!(f_resp["result"]["structuredContent"]["succeeded"], 1);
+    assert_eq!(mcp_json(&f_resp)["succeeded"], 1);
 
     drop(stdin);
     let _ = child.wait();
@@ -7938,6 +7964,8 @@ fn test_parley_ingest_dedup_attribution_and_http_mcp_endpoint() {
             "http-client",
             "--harness",
             "other",
+            "--format",
+            "json",
             "mcp",
             "--http",
             "127.0.0.1:0",
@@ -8015,7 +8043,7 @@ fn test_parley_ingest_dedup_attribution_and_http_mcp_endpoint() {
     );
     assert_eq!(st_call, 200, "call={call_body}");
     let call_v: Value = serde_json::from_str(&call_body).unwrap();
-    let structured = &call_v["result"]["structuredContent"];
+    let structured = &mcp_json(&call_v);
     assert_eq!(structured["agent_id"], "http-client");
     assert!(
         structured["unread_messages"]
@@ -8339,7 +8367,7 @@ fn test_sweep_version_guard_outdated_mcp_warning_and_sweeper_build_events() {
 
     // Spawn MCP server on current binary (sweep v2 < store v99).
     let mut mcp_child = Command::new(bin())
-        .args(["mcp", "--no-auto-upgrade"])
+        .args(["--format", "json", "mcp", "--no-auto-upgrade"])
         .current_dir(repo)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -8366,7 +8394,7 @@ fn test_sweep_version_guard_outdated_mcp_warning_and_sweeper_build_events() {
     resp_line.clear();
     stdout.read_line(&mut resp_line).unwrap(); // tools/call
     let rpc_resp: Value = serde_json::from_str(&resp_line).unwrap();
-    let structured = &rpc_resp["result"]["structuredContent"];
+    let structured = &mcp_json(&rpc_resp);
     assert!(
         structured["upgrade_warning"]
             .as_str()
@@ -9242,7 +9270,7 @@ fn test_board_task_notes_unattended_leave_task_and_mcp() {
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
         .env_remove("PARLEY_HARNESS")
-        .args(["--agent", "mcp-coord", "mcp"])
+        .args(["--agent", "mcp-coord", "--format", "json", "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -9296,10 +9324,7 @@ fn test_board_task_notes_unattended_leave_task_and_mcp() {
         note_resp["result"]["isError"], false,
         "mcp note: {note_resp}"
     );
-    assert_eq!(
-        note_resp["result"]["structuredContent"]["note"]["body"],
-        "MCP review comment"
-    );
+    assert_eq!(mcp_json(&note_resp)["note"]["body"], "MCP review comment");
 
     writeln!(
         stdin,
@@ -9325,15 +9350,13 @@ fn test_board_task_notes_unattended_leave_task_and_mcp() {
         board_resp["result"]["isError"], false,
         "mcp board: {board_resp}"
     );
-    assert_eq!(board_resp["result"]["structuredContent"]["total_open"], 1);
+    assert_eq!(mcp_json(&board_resp)["total_open"], 1);
     assert_eq!(
-        board_resp["result"]["structuredContent"]["columns"][0]["entries"][0]["latest_note"]
-            ["body"],
+        mcp_json(&board_resp)["columns"][0]["entries"][0]["latest_note"]["body"],
         "MCP review comment"
     );
     assert_eq!(
-        board_resp["result"]["structuredContent"]["columns"][0]["entries"][0]["latest_note"]
-            ["author"],
+        mcp_json(&board_resp)["columns"][0]["entries"][0]["latest_note"]["author"],
         "mcp-coord"
     );
 
@@ -9497,7 +9520,7 @@ fn test_external_action_receipts_planned_overlap_warnings_and_timeline() {
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
         .env_remove("PARLEY_HARNESS")
-        .args(["--agent", "mcp-releaser", "mcp"])
+        .args(["--agent", "mcp-releaser", "--format", "json", "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -9550,10 +9573,7 @@ fn test_external_action_receipts_planned_overlap_warnings_and_timeline() {
     reader.read_line(&mut line).unwrap();
     let act_resp: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(act_resp["result"]["isError"], false, "mcp act: {act_resp}");
-    assert_eq!(
-        act_resp["result"]["structuredContent"]["action"]["kind"],
-        "pr-merge"
-    );
+    assert_eq!(mcp_json(&act_resp)["action"]["kind"], "pr-merge");
 
     writeln!(
         stdin,
@@ -9580,13 +9600,7 @@ fn test_external_action_receipts_planned_overlap_warnings_and_timeline() {
         list_resp["result"]["isError"], false,
         "mcp act list: {list_resp}"
     );
-    assert_eq!(
-        list_resp["result"]["structuredContent"]["actions"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
+    assert_eq!(mcp_json(&list_resp)["actions"].as_array().unwrap().len(), 3);
 
     drop(stdin);
     let status = child.wait().unwrap();
@@ -9823,7 +9837,7 @@ fn test_message_corrections_and_retractions_cli_brief_watch_and_mcp() {
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
         .env_remove("PARLEY_HARNESS")
-        .args(["--agent", "alice", "mcp"])
+        .args(["--agent", "alice", "--format", "json", "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -9873,12 +9887,174 @@ fn test_message_corrections_and_retractions_cli_brief_watch_and_mcp() {
     reader.read_line(&mut line).unwrap();
     let mcp_corr: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(mcp_corr["result"]["isError"], false, "mcp corr: {mcp_corr}");
-    assert_eq!(
-        mcp_corr["result"]["structuredContent"]["corrects"],
-        json!([corr_seq])
-    );
+    assert_eq!(mcp_json(&mcp_corr)["corrects"], json!([corr_seq]));
 
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
+}
+
+/// Sends newline-delimited JSON-RPC requests to a fresh stdio MCP server and returns the
+/// responses keyed by request id.
+fn mcp_session(dir: &Path, server_args: &[&str], requests: &[Value]) -> Vec<Value> {
+    let mut child = Command::new(bin())
+        .current_dir(dir)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .args(server_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn parley mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut responses = Vec::new();
+    for req in requests {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        responses.push(serde_json::from_str(&line).expect("valid json-rpc response"));
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    responses
+}
+
+fn mcp_call(id: u64, tool: &str, arguments: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments }
+    })
+}
+
+fn mcp_text(resp: &Value) -> &str {
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing text content: {resp}"))
+}
+
+#[test]
+fn test_mcp_tool_results_default_to_compact_text_with_json_opt_in() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let (code, _, err) = run_parley(
+        &repo,
+        &["--agent", "peer", "claim", "src/**", "--intent", "refactor"],
+    );
+    assert_eq!(code, 0, "peer claim: {err}");
+
+    let requests = [
+        mcp_call(1, "parley_brief", json!({})),
+        mcp_call(
+            2,
+            "parley_claim",
+            json!({ "action": "acquire", "globs": ["src/lib.rs"], "intent": "fix" }),
+        ),
+        mcp_call(
+            3,
+            "parley_task",
+            json!({ "action": "upsert", "id": "T-FMT", "title": "Compact results", "owner": "me" }),
+        ),
+        mcp_call(4, "parley_task", json!({ "action": "list" })),
+        mcp_call(5, "parley_board", json!({})),
+        mcp_call(
+            6,
+            "parley_claim",
+            json!({ "action": "acquire", "globs": ["src/lib.rs"], "strict": true }),
+        ),
+        mcp_call(
+            7,
+            "parley_task",
+            json!({ "action": "list", "format": "json" }),
+        ),
+        mcp_call(
+            8,
+            "parley_claim",
+            json!({ "action": "acquire", "globs": ["src/lib.rs"], "strict": true, "format": "json" }),
+        ),
+    ];
+    let text_mode = mcp_session(&repo, &["--agent", "me", "mcp"], &requests);
+    for resp in &text_mode {
+        assert!(
+            resp["result"].get("structuredContent").is_none(),
+            "one text block only: {resp}"
+        );
+    }
+
+    let brief = mcp_text(&text_mode[0]);
+    assert!(brief.starts_with("## parley brief (`me`"), "{brief}");
+
+    let claim = mcp_text(&text_mode[1]);
+    let first = claim.lines().next().unwrap();
+    assert!(first.starts_with("ok claim "), "{claim}");
+    assert!(
+        first.contains("[exclusive] src/lib.rs — lease 20m (to "),
+        "{claim}"
+    );
+    assert!(
+        claim.contains("conflict: peer (exclusive, active) holds src/** as claim "),
+        "advisory conflicts stay visible: {claim}"
+    );
+    assert!(
+        !claim.contains('{'),
+        "no JSON in the default rendering: {claim}"
+    );
+
+    assert_eq!(mcp_text(&text_mode[2]), "ok task T-FMT [open] me\n");
+    assert_eq!(
+        mcp_text(&text_mode[3]),
+        "tasks: 1 shown of 1\n- T-FMT [open] me — Compact results\n"
+    );
+    assert!(
+        mcp_text(&text_mode[4]).starts_with("## parley board ("),
+        "{}",
+        mcp_text(&text_mode[4])
+    );
+
+    assert_eq!(text_mode[5]["result"]["isError"], true);
+    let strict = mcp_text(&text_mode[5]);
+    assert!(strict.starts_with("error: "), "{strict}");
+    assert!(
+        strict.contains("\nconflict: peer (exclusive, active)"),
+        "{strict}"
+    );
+
+    // A per-call `format: "json"` returns the full object as compact JSON, errors included.
+    let listed = mcp_json(&text_mode[6]);
+    assert_eq!(listed["tasks"][0]["id"], "T-FMT");
+    assert_eq!(listed["total"], 1);
+    assert!(
+        !mcp_text(&text_mode[6]).contains('\n'),
+        "compact, not pretty"
+    );
+    let strict_json = mcp_json(&text_mode[7]);
+    assert_eq!(strict_json["conflicts"][0]["owner"], "peer");
+
+    // `--format json` flips the server default; `format: "text"` opts one call back out.
+    let json_mode = mcp_session(
+        &repo,
+        &["--agent", "me", "--format", "json", "mcp"],
+        &[
+            mcp_call(1, "parley_task", json!({ "action": "list" })),
+            mcp_call(
+                2,
+                "parley_task",
+                json!({ "action": "list", "format": "text" }),
+            ),
+        ],
+    );
+    assert_eq!(
+        mcp_json(&json_mode[0])["tasks"][0]["title"],
+        "Compact results"
+    );
+    assert!(mcp_text(&json_mode[1]).starts_with("tasks: 1 shown of 1\n"));
 }
