@@ -1036,7 +1036,8 @@ fn call_tool(
             "parley_task" => {
                 let action = opt_str(&args, "action").unwrap_or_else(|| "upsert".to_string());
                 match action.as_str() {
-                    "upsert" => {
+                    // `add`/`update` are what agents reach for first; both mean upsert.
+                    "upsert" | "add" | "update" => {
                         let depends_on = opt_str_array(&args, "depends_on");
                         let scope = opt_str_array(&args, "scope");
                         let doc_refs = opt_str_array(&args, "doc_refs");
@@ -1175,7 +1176,7 @@ fn call_tool(
                         Ok(json!({ "note": note }))
                     }
                     other => Err(AppError::InvalidInput(format!(
-                        "invalid parley_task action `{other}`; expected upsert|list|batch|sync_github|note"
+                        "invalid parley_task action `{other}`; expected upsert (aliases: add, update)|list|batch|sync_github|note"
                     ))),
                 }
             }
@@ -1993,7 +1994,7 @@ fn resource_definitions() -> Value {
 fn task_tool_definition(ws_prop: Value) -> Value {
     let mut props = json!({
         "workspace": ws_prop,
-        "action": { "type": "string", "enum": ["upsert", "list", "batch", "sync_github", "note"] },
+        "action": { "type": "string", "enum": ["upsert", "add", "update", "list", "batch", "sync_github", "note"] },
         "agent_id": { "type": "string" },
         "harness": { "type": "string" },
         "id": { "type": "string" },

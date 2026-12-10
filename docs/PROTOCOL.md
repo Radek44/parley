@@ -242,4 +242,5 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - Result keys without a dedicated text rendering are printed as `key: value` lines, so no field is dropped silently.
 - Errors set `isError: true`. Text mode returns `error: <message>` plus one `conflict:` line per strict conflict; JSON mode returns `{"error", "exit_code", "conflicts"?}`.
 - `format` is accepted on every tool and is deliberately left out of the tool schemas to keep `tools/list` small.
+- `parley_task` accepts `add` and `update` as aliases of `upsert`.
 - Resources with `mimeType: application/json` return compact JSON.

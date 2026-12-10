@@ -10058,3 +10058,72 @@ fn test_mcp_tool_results_default_to_compact_text_with_json_opt_in() {
     );
     assert!(mcp_text(&json_mode[1]).starts_with("tasks: 1 shown of 1\n"));
 }
+
+#[test]
+fn test_mcp_task_accepts_add_and_update_as_upsert_aliases() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "me", "--format", "json", "mcp"],
+        &[
+            mcp_call(
+                1,
+                "parley_task",
+                json!({ "action": "add", "id": "T-ALIAS", "title": "Created with add" }),
+            ),
+            mcp_call(
+                2,
+                "parley_task",
+                json!({ "action": "update", "id": "T-ALIAS", "title": "Renamed with update" }),
+            ),
+            mcp_call(3, "parley_task", json!({ "action": "list" })),
+            mcp_call(
+                4,
+                "parley_task",
+                json!({ "action": "create", "id": "T-NOPE", "title": "Not an alias" }),
+            ),
+        ],
+    );
+
+    for resp in &resps[..3] {
+        assert_ne!(resp["result"]["isError"], true, "unexpected error: {resp}");
+    }
+    let listed = mcp_json(&resps[2]);
+    assert_eq!(listed["total"], 1, "add and update address one task");
+    assert_eq!(listed["tasks"][0]["id"], "T-ALIAS");
+    assert_eq!(listed["tasks"][0]["title"], "Renamed with update");
+
+    assert_eq!(resps[3]["result"]["isError"], true);
+    assert!(
+        mcp_text(&resps[3]).contains("invalid parley_task action `create`"),
+        "unknown actions still fail: {}",
+        mcp_text(&resps[3])
+    );
+
+    // Clients that validate arguments against `tools/list` must see the aliases too.
+    let listed_tools = mcp_session(
+        &repo,
+        &["--agent", "me", "mcp"],
+        &[json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })],
+    );
+    let tools = listed_tools[0]["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let task_tool = tools
+        .iter()
+        .find(|t| t["name"] == "parley_task")
+        .expect("parley_task advertised");
+    let actions = task_tool["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .expect("action enum");
+    for alias in ["upsert", "add", "update"] {
+        assert!(
+            actions.iter().any(|a| a == alias),
+            "schema must allow `{alias}`: {actions:?}"
+        );
+    }
+}
