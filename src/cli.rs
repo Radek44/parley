@@ -1055,7 +1055,6 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             return Ok(String::new());
         }
         Commands::Mcp(args) => {
-            crate::mcp::set_json_results_default(cli.format == OutputFormat::Json);
             if let Some(bind_addr) = args.http.as_deref() {
                 run_mcp_http_server(
                     bind_addr,

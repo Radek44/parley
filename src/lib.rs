@@ -9,7 +9,6 @@ pub mod identity;
 pub mod ingest;
 pub mod init;
 pub mod mcp;
-pub mod mcp_text;
 pub mod model;
 pub mod registry;
 pub mod security;

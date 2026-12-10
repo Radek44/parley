@@ -20,25 +20,6 @@ struct JsonRpcRequest {
     params: Value,
 }
 
-/// When set, tool results default to compact JSON instead of compact text (`parley --format json mcp`).
-static JSON_RESULTS_DEFAULT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Sets the server-wide default for tool results; a per-call `format` argument overrides it.
-pub fn set_json_results_default(json: bool) {
-    JSON_RESULTS_DEFAULT.store(json, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Resolves whether one tool call wants JSON: an explicit `format` argument wins, otherwise the
-/// server default applies.
-fn wants_json_result(args: &Value) -> bool {
-    match args.get("format").and_then(|v| v.as_str()).map(str::trim) {
-        Some(f) if f.eq_ignore_ascii_case("json") => true,
-        Some(f) if !f.is_empty() => false,
-        _ => JSON_RESULTS_DEFAULT.load(std::sync::atomic::Ordering::Relaxed),
-    }
-}
-
 fn default_stdio_transport() -> String {
     "stdio".to_string()
 }
@@ -875,9 +856,6 @@ fn call_tool(
         std::collections::BTreeMap::new();
     let mut caller_identity: Option<(String, String)> = None;
     let mut opened_engine: Option<Engine> = None;
-    let want_json = wants_json_result(&args);
-    // Markdown already rendered from the typed result (brief, board); other tools render from the value.
-    let mut text_override: Option<String> = None;
 
     let res: Result<Value, AppError> = (|| {
         let target_cwd = resolve_target_cwd(&base_cwd, workspace_override.as_deref())?;
@@ -921,9 +899,6 @@ fn call_tool(
                     .map(|(_, h)| h.clone())
                     .unwrap_or_else(|| "-".to_string());
                 brief_meta = Some((mode, norm_h, meta));
-                if !want_json {
-                    text_override = Some(format_brief_markdown(&brief));
-                }
                 serde_json::to_value(&brief).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
             }
             "parley_claim" => {
@@ -1036,8 +1011,7 @@ fn call_tool(
             "parley_task" => {
                 let action = opt_str(&args, "action").unwrap_or_else(|| "upsert".to_string());
                 match action.as_str() {
-                    // `add`/`update` are what agents reach for first; both mean upsert.
-                    "upsert" | "add" | "update" => {
+                    "upsert" => {
                         let depends_on = opt_str_array(&args, "depends_on");
                         let scope = opt_str_array(&args, "scope");
                         let doc_refs = opt_str_array(&args, "doc_refs");
@@ -1531,9 +1505,6 @@ fn call_tool(
                 let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
                 let since_seq = args.get("since_seq").and_then(|v| v.as_i64());
                 let report = engine.board(owner.as_deref(), all, since_seq)?;
-                if !want_json {
-                    text_override = Some(crate::format_board_markdown(&report));
-                }
                 Ok(json!(report))
             }
             "parley_act" => {
@@ -1686,14 +1657,7 @@ fn call_tool(
 
     let out = match res {
         Ok(val) => {
-            let text = if want_json {
-                serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string())
-            } else if let Some(rendered) = text_override.take() {
-                crate::mcp_text::with_notices(rendered, &val)
-            } else {
-                let action = args.get("action").and_then(|v| v.as_str());
-                crate::mcp_text::render_ok(name, action, &val)
-            };
+            let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
             let resp_tokens = crate::util::estimate_tokens(&text);
             if let Some(ref engine) = opened_engine {
                 let rec = if let Some((mode, norm_h, meta)) = brief_meta {
@@ -1742,6 +1706,7 @@ fn call_tool(
             }
             json!({
                 "content": [{ "type": "text", "text": text }],
+                "structuredContent": val,
                 "isError": false
             })
         }
@@ -1757,11 +1722,8 @@ fn call_tool(
                     "exit_code": err.exit_code()
                 }),
             };
-            let text = if want_json {
-                serde_json::to_string(&err_payload).unwrap_or_else(|_| err.to_string())
-            } else {
-                crate::mcp_text::render_err(&err_payload)
-            };
+            let text =
+                serde_json::to_string_pretty(&err_payload).unwrap_or_else(|_| err.to_string());
             let resp_tokens = crate::util::estimate_tokens(&text);
             if name != "parley_discover" {
                 if let Ok(target_cwd) = resolve_target_cwd(&base_cwd, workspace_override.as_deref())
@@ -1793,6 +1755,7 @@ fn call_tool(
             }
             json!({
                 "content": [{ "type": "text", "text": text }],
+                "structuredContent": err_payload,
                 "isError": true
             })
         }
@@ -1862,7 +1825,7 @@ fn read_resource(
                 .store
                 .list_claims(false)
                 .map_err(|e| (-32000, e.to_string()))?;
-            let text = serde_json::to_string(&json!({
+            let text = serde_json::to_string_pretty(&json!({
                 "project_id": engine.project_id,
                 "sessions": sessions,
                 "claims": claims
@@ -1888,7 +1851,7 @@ fn read_resource(
                 .store
                 .list_messages_since(cursor)
                 .map_err(|e| (-32000, e.to_string()))?;
-            let text = serde_json::to_string(&msgs).unwrap_or_default();
+            let text = serde_json::to_string_pretty(&msgs).unwrap_or_default();
             Ok(json!({
                 "contents": [{
                     "uri": uri,
@@ -1902,7 +1865,7 @@ fn read_resource(
                 .store
                 .list_proposals(true)
                 .map_err(|e| (-32000, e.to_string()))?;
-            let text = serde_json::to_string(&props).unwrap_or_default();
+            let text = serde_json::to_string_pretty(&props).unwrap_or_default();
             Ok(json!({
                 "contents": [{
                     "uri": uri,
