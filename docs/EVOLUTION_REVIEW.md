@@ -38,7 +38,7 @@ Sections 2–4 describe the code as reviewed at `a311085`. Changes made afterwar
 | Decision 2: MCP result format | **Accepted** (2026-12-09); nothing parses the JSON text | Implemented, see below |
 | A1 Compact text over MCP | **Done** | Markdown brief and board, one line per list item, a single text block, no `structuredContent`. JSON on request: `format: "json"` per call or `parley --format json mcp` |
 | A2 One-line acknowledgements | **Done** | `ok claim <id> [exclusive] src/auth/jwt.rs — lease 20m (to 22:43Z)` |
-| A8 Forgiving input (part) | **Done** | Claim acknowledgements print three `lane:` warnings plus a count |
+| A8 Forgiving input (part) | **Done** | `parley_task` accepts `add` and `update`; claim acknowledgements print three `lane:` warnings plus a count |
 
 Measured on one store with both builds, 14 representative calls **[M]**:
 

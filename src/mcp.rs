@@ -1036,7 +1036,8 @@ fn call_tool(
             "parley_task" => {
                 let action = opt_str(&args, "action").unwrap_or_else(|| "upsert".to_string());
                 match action.as_str() {
-                    "upsert" => {
+                    // `add`/`update` are what agents reach for first; both mean upsert.
+                    "upsert" | "add" | "update" => {
                         let depends_on = opt_str_array(&args, "depends_on");
                         let scope = opt_str_array(&args, "scope");
                         let doc_refs = opt_str_array(&args, "doc_refs");
