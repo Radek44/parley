@@ -308,3 +308,4 @@ parley stats --all --since 24h          # Token spend vs. brief compression & av
 | [Protocol & Schema Specification](docs/PROTOCOL.md) | Identifiers, canonical JSON schemas, SQLite schema, durable Markdown formats, `parley` CLI contract, MCP tools/resources, and trace examples. |
 | [Harness Integration Guide](docs/HARNESS_INTEGRATION.md) | Agent identity across compaction, setups for Claude Code / Codex / Antigravity / generic harnesses, hooks, git hooks, and prompt guardrails. |
 | [Open Questions](docs/OPEN_QUESTIONS.md) | Design decisions and longer-horizon trade-offs. |
+| [Review & Evolution Proposals](docs/EVOLUTION_REVIEW.md) | December 2026 review of real-session issues with measured token/latency costs, and proposals for token efficiency, hook delivery, human UX, history, cross-machine sessions, and access control. |
