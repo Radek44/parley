@@ -10127,3 +10127,358 @@ fn test_mcp_task_accepts_add_and_update_as_upsert_aliases() {
         );
     }
 }
+
+/// Runs a hook the way Claude Code does: one JSON payload on stdin.
+fn run_hook_with_payload(dir: &Path, args: &[&str], payload: &Value) -> (i32, String, String) {
+    let mut child = Command::new(bin())
+        .current_dir(dir)
+        .env_remove("PARLEY_AGENT_ID")
+        .env_remove("PARLEY_DIR")
+        .env_remove("PARLEY_HARNESS")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parley hook");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Parses a hook's stdout as the single JSON object Claude Code expects.
+fn hook_reply(stdout: &str) -> Value {
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("hook stdout is not one JSON object ({e}): {stdout:?}"))
+}
+
+fn peer_msg(repo: &Path, args: &[&str]) {
+    let mut full = vec!["--agent", "peer", "msg"];
+    full.extend_from_slice(args);
+    let (code, _, err) = run_parley(repo, &full);
+    assert_eq!(code, 0, "peer msg {args:?}: {err}");
+}
+
+#[test]
+fn test_claude_pre_tool_hooks_reply_in_json_and_show_each_item_once() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "// lib\n").unwrap();
+    let target = repo.join("src/lib.rs").to_string_lossy().into_owned();
+
+    let (code, _, err) = run_parley(
+        &repo,
+        &["--agent", "peer", "claim", "src/**", "--intent", "refactor"],
+    );
+    assert_eq!(code, 0, "peer claim: {err}");
+
+    let me = ["--agent", "me", "--harness", "claude-code", "hook"];
+    let pre_edit = [&me[..], &["pre-edit"]].concat();
+    let pre_edit_block = [&me[..], &["pre-edit", "--block"]].concat();
+    let pre_tool = [&me[..], &["pre-tool"]].concat();
+    let edit = json!({
+        "hook_event_name": "PreToolUse", "session_id": "s1",
+        "tool_name": "Edit", "tool_input": { "file_path": target }
+    });
+    let bash = |command: &str| {
+        json!({
+            "hook_event_name": "PreToolUse", "session_id": "s1",
+            "tool_name": "Bash", "tool_input": { "command": command }
+        })
+    };
+
+    // A conflict reaches the model as additionalContext, without deciding the permission.
+    let (code, out, err) = run_hook_with_payload(&repo, &pre_edit, &edit);
+    assert_eq!(code, 0, "pre-edit: {err}");
+    let reply = hook_reply(&out);
+    let specific = &reply["hookSpecificOutput"];
+    assert_eq!(specific["hookEventName"], "PreToolUse");
+    let context = specific["additionalContext"].as_str().expect("context");
+    assert!(
+        context.contains("PARLEY CONFLICT")
+            && context.contains("peer")
+            && context.contains("src/lib.rs"),
+        "{context}"
+    );
+    assert!(specific.get("permissionDecision").is_none(), "{reply}");
+
+    // The same conflict is not repeated on the next edit of the same file.
+    let (code, out, err) = run_hook_with_payload(&repo, &pre_edit, &edit);
+    assert_eq!(code, 0, "pre-edit repeat: {err}");
+    assert!(out.trim().is_empty(), "repeat should be silent: {out}");
+
+    // `--block` refuses the edit in the form Claude Code enforces, every time, with exit 0.
+    for _ in 0..2 {
+        let (code, out, err) = run_hook_with_payload(&repo, &pre_edit_block, &edit);
+        assert_eq!(code, 0, "pre-edit --block: {err}");
+        let specific = &hook_reply(&out)["hookSpecificOutput"];
+        assert_eq!(specific["permissionDecision"], "deny");
+        assert!(
+            specific["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("peer"),
+            "{specific}"
+        );
+    }
+    // Called by hand (no payload) `--block` keeps its exit code and plain text.
+    let (code, out, err) = run_parley(
+        &repo,
+        &[&me[..], &["pre-edit", "--block", "--file", "src/lib.rs"]].concat(),
+    );
+    assert_eq!(code, 3, "manual --block: out={out} err={err}");
+
+    // The pre-tool alert reaches the model once: the peer's claim and a direct message.
+    peer_msg(&repo, &["--to", "me", "please rebase onto main"]);
+    let (code, out, err) = run_hook_with_payload(&repo, &pre_tool, &bash("cargo test"));
+    assert_eq!(code, 0, "pre-tool: {err}");
+    let reply = hook_reply(&out);
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("context");
+    assert!(
+        context.contains("PARLEY PRE-TOOL")
+            && context.contains("please rebase onto main")
+            && context.contains("src/**"),
+        "{context}"
+    );
+    let (code, out, _) = run_hook_with_payload(&repo, &pre_tool, &bash("cargo test"));
+    assert_eq!(code, 0);
+    assert!(out.trim().is_empty(), "already shown: {out}");
+
+    // parley's own calls are skipped, and skipping them does not use up the alert.
+    peer_msg(&repo, &["--to", "me", "second note"]);
+    let own_mcp = json!({
+        "hook_event_name": "PreToolUse", "tool_name": "mcp__parley__parley_brief", "tool_input": {}
+    });
+    for payload in [
+        &own_mcp,
+        &bash("parley brief --mode delta"),
+        &bash("/usr/local/bin/parley msg hi"),
+    ] {
+        let (code, out, err) = run_hook_with_payload(&repo, &pre_tool, payload);
+        assert_eq!(code, 0, "own call: {err}");
+        assert!(
+            out.trim().is_empty(),
+            "own call {payload} should be silent: {out}"
+        );
+    }
+    let other_mcp = json!({
+        "hook_event_name": "PreToolUse", "tool_name": "mcp__github__create_issue", "tool_input": {}
+    });
+    let (_, out, _) = run_hook_with_payload(&repo, &pre_tool, &other_mcp);
+    let reply = hook_reply(&out);
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("context");
+    assert!(context.contains("second note"), "{context}");
+    assert!(
+        !context.contains("please rebase onto main"),
+        "only what is new since the last alert: {context}"
+    );
+
+    // Showing an alert is not reading: the next brief still lists both messages in full.
+    let (code, brief, err) = run_parley(
+        &repo,
+        &["--agent", "me", "--harness", "claude-code", "brief"],
+    );
+    assert_eq!(code, 0, "brief: {err}");
+    assert!(
+        brief.contains("please rebase onto main") && brief.contains("second note"),
+        "{brief}"
+    );
+
+    // Without a Claude Code payload the hook prints plain text, as before.
+    peer_msg(&repo, &["--to", "me", "third note"]);
+    let (code, plain, err) = run_parley(&repo, &pre_tool);
+    assert_eq!(code, 0, "plain pre-tool: {err}");
+    assert!(plain.starts_with("PARLEY PRE-TOOL:"), "{plain}");
+}
+
+#[test]
+fn test_claude_stop_hook_continues_once_for_unread_direct_items() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+
+    let stop_args = ["--agent", "me", "--harness", "claude-code", "hook", "stop"];
+    let stop = |active: bool| {
+        let payload = json!({ "hook_event_name": "Stop", "stop_hook_active": active });
+        let (code, out, err) = run_hook_with_payload(&repo, &stop_args, &payload);
+        assert_eq!(code, 0, "stop hook: {err}");
+        out
+    };
+
+    // Nothing waiting: silent.
+    assert!(stop(false).trim().is_empty());
+
+    // A broadcast that is not a blocker does not keep the agent going.
+    peer_msg(&repo, &["fyi: CI is slow today"]);
+    let out = stop(false);
+    assert!(
+        out.trim().is_empty() || hook_reply(&out).get("decision").is_none(),
+        "plain broadcast must not block: {out}"
+    );
+
+    // A direct message does, once, with its text.
+    peer_msg(&repo, &["--to", "me", "can you review PR 7?"]);
+    let reply = hook_reply(&stop(false));
+    assert_eq!(reply["decision"], "block");
+    let reason = reply["reason"].as_str().expect("reason");
+    assert!(
+        reason.contains("can you review PR 7?") && reason.contains("peer"),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("CI is slow"),
+        "broadcast info is not urgent: {reason}"
+    );
+    let again = stop(false);
+    assert!(
+        again.trim().is_empty() || hook_reply(&again).get("decision").is_none(),
+        "the same message must not block twice: {again}"
+    );
+
+    // While the agent is already continuing from a Stop hook, never block again...
+    peer_msg(&repo, &["--kind", "blocker", "main is broken, hold merges"]);
+    let active = stop(true);
+    assert!(
+        active.trim().is_empty() || hook_reply(&active).get("decision").is_none(),
+        "stop_hook_active must not block: {active}"
+    );
+    // ...and the item is still raised on the next real stop. Broadcast blockers count.
+    let reply = hook_reply(&stop(false));
+    assert_eq!(reply["decision"], "block");
+    assert!(
+        reply["reason"]
+            .as_str()
+            .unwrap()
+            .contains("main is broken, hold merges"),
+        "{reply}"
+    );
+
+    // The read cursor is untouched: the brief still has the message.
+    let (code, brief, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "me",
+            "--harness",
+            "claude-code",
+            "brief",
+            "--no-ack",
+        ],
+    );
+    assert_eq!(code, 0, "brief: {err}");
+    assert!(brief.contains("can you review PR 7?"), "{brief}");
+
+    // `[hooks] stop_continue = false` turns the continuation into a note for the human.
+    let cfg = repo.join(".parley/config.toml");
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    let mut text = std::fs::read_to_string(&cfg).unwrap_or_default();
+    text.push_str("\n[hooks]\nstop_continue = false\n");
+    std::fs::write(&cfg, text).unwrap();
+    peer_msg(&repo, &["--to", "me", "one more thing"]);
+    let reply = hook_reply(&stop(false));
+    assert!(reply.get("decision").is_none(), "{reply}");
+    assert!(
+        reply["systemMessage"]
+            .as_str()
+            .expect("note for the human")
+            .contains("PARLEY INBOX"),
+        "{reply}"
+    );
+
+    // The note is keyed on the items, not the counts: unchanged inbox, no repeat...
+    assert!(stop(false).trim().is_empty(), "same items, no second note");
+    // ...but once those are read, a new message with the same count is announced again.
+    let (code, _, err) = run_parley(
+        &repo,
+        &["--agent", "me", "--harness", "claude-code", "brief"],
+    );
+    assert_eq!(code, 0, "brief: {err}");
+    peer_msg(&repo, &["--to", "me", "a different message"]);
+    let reply = hook_reply(&stop(false));
+    assert!(
+        reply["systemMessage"]
+            .as_str()
+            .expect("new item must be announced")
+            .contains("1 unread @you message(s)"),
+        "{reply}"
+    );
+
+    // Without a Claude Code payload the hook prints the plain inbox hint, as before.
+    let (code, plain, err) = run_parley(&repo, &stop_args);
+    assert_eq!(code, 0, "plain stop: {err}");
+    assert!(plain.starts_with("PARLEY INBOX:"), "{plain}");
+}
+
+#[test]
+fn test_claude_hook_alerts_fold_corrected_and_retracted_messages() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let send = |args: &[&str]| -> String {
+        let mut full = vec!["--format", "json", "--agent", "peer", "msg", "--to", "me"];
+        full.extend_from_slice(args);
+        let (code, out, err) = run_parley(&repo, &full);
+        assert_eq!(code, 0, "msg {args:?}: {err}");
+        let sent: Value = serde_json::from_str(&out).unwrap();
+        sent["seq"].as_i64().expect("seq").to_string()
+    };
+
+    let wrong = send(&["deploy to staging"]);
+    send(&["--corrects", &wrong, "deploy to prod"]);
+    let withdrawn = send(&["delete the cache"]);
+    send(&["--retracts", &withdrawn, "ignore the cache request"]);
+
+    let superseded_gone = |text: &str| {
+        assert!(text.contains("deploy to prod"), "{text}");
+        assert!(
+            text.contains(&format!("(corrects #{wrong})")),
+            "correction must say what it replaces: {text}"
+        );
+        assert!(!text.contains("deploy to staging"), "superseded: {text}");
+        assert!(!text.contains("delete the cache"), "retracted: {text}");
+        assert!(text.contains(&format!("(retracts #{withdrawn})")), "{text}");
+    };
+
+    let me = ["--agent", "me", "--harness", "claude-code", "hook"];
+    let payload = json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": { "command": "ls" }
+    });
+    let (code, out, err) =
+        run_hook_with_payload(&repo, &[&me[..], &["pre-tool"]].concat(), &payload);
+    assert_eq!(code, 0, "pre-tool: {err}");
+    superseded_gone(
+        hook_reply(&out)["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("context"),
+    );
+
+    let (code, out, err) = run_hook_with_payload(
+        &repo,
+        &[&me[..], &["stop"]].concat(),
+        &json!({ "hook_event_name": "Stop", "stop_hook_active": false }),
+    );
+    assert_eq!(code, 0, "stop: {err}");
+    let reply = hook_reply(&out);
+    assert_eq!(reply["decision"], "block");
+    superseded_gone(reply["reason"].as_str().expect("reason"));
+}

@@ -1015,18 +1015,31 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     let do_ack = ack && !no_ack;
                     crate::hook::run_hook_session_start(cwd, store, agent, harness, do_ack)?
                 }
-                HookSubcommand::PreEdit { file, block } => crate::hook::run_hook_pre_edit(
-                    cwd,
-                    store,
-                    agent,
-                    harness,
-                    file.as_deref(),
-                    block,
-                )?,
-                HookSubcommand::PreTool => {
-                    crate::hook::run_hook_pre_tool(cwd, store, agent, harness)?
+                HookSubcommand::PreEdit { file, block } => {
+                    // An explicit `--file` is a manual call: leave stdin alone.
+                    let input = if file.is_some() {
+                        crate::hook::HookInput::default()
+                    } else {
+                        crate::hook::HookInput::from_stdin()
+                    };
+                    crate::hook::run_hook_pre_edit(
+                        cwd,
+                        store,
+                        agent,
+                        harness,
+                        file.as_deref(),
+                        block,
+                        &input,
+                    )?
                 }
-                HookSubcommand::Stop => crate::hook::run_hook_stop(cwd, store, agent, harness)?,
+                HookSubcommand::PreTool => {
+                    let input = crate::hook::HookInput::from_stdin();
+                    crate::hook::run_hook_pre_tool(cwd, store, agent, harness, &input)?
+                }
+                HookSubcommand::Stop => {
+                    let input = crate::hook::HookInput::from_stdin();
+                    crate::hook::run_hook_stop(cwd, store, agent, harness, &input)?
+                }
                 HookSubcommand::SessionEnd => {
                     crate::hook::run_hook_session_end(cwd, store, agent, harness)?
                 }
