@@ -5684,6 +5684,17 @@ impl Store {
     /// Computes a lightweight notification string when unread `@me` messages, unvoted proposals,
     /// or incoming cross-lane requests have arrived since `agent_id`'s brief cursor.
     pub fn compute_inbox_hint(&self, agent_id: &str) -> Result<Option<String>, AppError> {
+        Ok(self
+            .compute_inbox_hint_with_identity(agent_id)?
+            .map(|(hint, _)| hint))
+    }
+
+    /// The inbox hint plus a fingerprint of the items behind it (message seqs, proposal and
+    /// request IDs), so a caller can tell "the same items again" from "new items, same counts".
+    pub fn compute_inbox_hint_with_identity(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<(String, String)>, AppError> {
         let cursor = self.get_cursor(agent_id)?;
         let latest = self.latest_seq()?;
         let direct_msgs = if latest > cursor {
@@ -5697,16 +5708,18 @@ impl Store {
                             .iter()
                             .any(|t| t == &format!("@{agent_id}") || t == agent_id)
                 })
-                .count()
+                .map(|m| m.seq.to_string())
+                .collect::<Vec<_>>()
         } else {
-            0
+            Vec::new()
         };
 
         let unvoted_props = self
             .list_proposals(true)?
             .into_iter()
             .filter(|p| !p.votes.iter().any(|v| v.agent_id == agent_id))
-            .count();
+            .map(|p| p.id)
+            .collect::<Vec<_>>();
 
         let my_globs: Vec<String> = self
             .list_claims(false)?
@@ -5726,7 +5739,16 @@ impl Store {
                                 .iter()
                                 .any(|s| my_globs.iter().any(|g| globs_overlap(s, g)))))
             })
-            .count();
+            .map(|t| t.id)
+            .collect::<Vec<_>>();
+        let identity = format!(
+            "m:{}|p:{}|r:{}",
+            direct_msgs.join(","),
+            unvoted_props.join(","),
+            incoming_reqs.join(",")
+        );
+        let (direct_msgs, unvoted_props, incoming_reqs) =
+            (direct_msgs.len(), unvoted_props.len(), incoming_reqs.len());
 
         let mut parts = Vec::new();
         if direct_msgs > 0 {
@@ -5743,9 +5765,12 @@ impl Store {
         if parts.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(format!(
-                "{} (cursor {cursor}/{latest}) — call parley_brief(mode='delta')",
-                parts.join(", ")
+            Ok(Some((
+                format!(
+                    "{} (cursor {cursor}/{latest}) — call parley_brief(mode='delta')",
+                    parts.join(", ")
+                ),
+                identity,
             )))
         }
     }
@@ -5782,6 +5807,7 @@ impl Store {
                 directed || matches!(m.kind.as_str(), "intent" | "request" | "blocker")
             })
             .collect();
+        let msgs = fold_superseded(msgs);
 
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT entity_id FROM events WHERE seq > ?1 AND type = 'claim.acquired' AND actor != ?2 AND entity_id IS NOT NULL",
@@ -5819,7 +5845,15 @@ impl Store {
                     } else {
                         ""
                     };
-                    format!("#{} {} [{}]: {}{}", m.seq, m.from, m.kind, snip, dots)
+                    format!(
+                        "#{} {} [{}]: {}{}{}",
+                        m.seq,
+                        m.from,
+                        m.kind,
+                        snip,
+                        dots,
+                        correction_tags(m)
+                    )
                 })
                 .collect();
             let extra = if msgs.len() > 4 {
@@ -5865,7 +5899,6 @@ impl Store {
             .list_messages_since(floor)?
             .into_iter()
             .filter(|m| !read_seqs.contains(&m.seq) && m.from != agent_id)
-            .filter(|m| m.retracted_by.is_none())
             .filter(|m| {
                 let directed =
                     m.to.iter()
@@ -5873,6 +5906,7 @@ impl Store {
                 directed || m.kind == "blocker"
             })
             .collect();
+        let msgs = fold_superseded(msgs);
 
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT entity_id FROM events WHERE seq > ?1 AND type = 'task.upserted' AND actor != ?2 AND entity_id IS NOT NULL",
@@ -5924,8 +5958,11 @@ impl Store {
                 .map(|t| format!(" thread={t}"))
                 .unwrap_or_default();
             lines.push(format!(
-                "- message #{} from {} [{}{thread}]: {snip}{dots}",
-                m.seq, m.from, m.kind
+                "- message #{} from {} [{}{thread}]: {snip}{dots}{}",
+                m.seq,
+                m.from,
+                m.kind,
+                correction_tags(m)
             ));
         }
         if msgs.len() > MAX_ITEMS {
@@ -6973,4 +7010,25 @@ pub fn action_targets_match(a: &str, b: &str) -> bool {
     let na = normalize_scope_target(at, None).unwrap_or_else(|_| at.to_string());
     let nb = normalize_scope_target(bt, None).unwrap_or_else(|_| bt.to_string());
     na == nb || globs_overlap(&na, &nb)
+}
+
+/// Drops messages a hook alert must not present as current: withdrawn ones, and ones replaced
+/// by a correction that is in the same alert. A message whose correction is not in `msgs`
+/// stays, and [`correction_tags`] marks it. Mirrors the folding the brief does.
+fn fold_superseded(msgs: Vec<Message>) -> Vec<Message> {
+    let present: std::collections::HashSet<i64> = msgs.iter().map(|m| m.seq).collect();
+    msgs.into_iter()
+        .filter(|m| {
+            m.retracted_by.is_none() && !m.corrected_by.is_some_and(|c| present.contains(&c))
+        })
+        .collect()
+}
+
+fn correction_tags(m: &Message) -> String {
+    crate::brief::format_msg_correction_tags(
+        &m.corrects,
+        &m.retracts,
+        m.corrected_by,
+        m.retracted_by,
+    )
 }

@@ -671,9 +671,11 @@ pub fn run_hook_stop(
         }
         if reply.keep_going.is_none() {
             // Nothing worth another turn: tell the human what is waiting, when it changes.
-            if let Some(hint) = engine.inbox_hint(agent, harness)? {
-                let stable = hint.split(" (cursor ").next().unwrap_or(&hint);
-                if first_sighting(&engine, &agent_id, MARK_STOP_NOTE, stable, None) {
+            // Keyed on the items themselves, so a new message with the same count still shows.
+            if let Some((hint, identity)) =
+                engine.store.compute_inbox_hint_with_identity(&agent_id)?
+            {
+                if first_sighting(&engine, &agent_id, MARK_STOP_NOTE, &identity, None) {
                     reply.note = Some(format!("PARLEY INBOX: {hint}"));
                 }
             }

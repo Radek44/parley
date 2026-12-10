@@ -10404,8 +10404,81 @@ fn test_claude_stop_hook_continues_once_for_unread_direct_items() {
         "{reply}"
     );
 
+    // The note is keyed on the items, not the counts: unchanged inbox, no repeat...
+    assert!(stop(false).trim().is_empty(), "same items, no second note");
+    // ...but once those are read, a new message with the same count is announced again.
+    let (code, _, err) = run_parley(
+        &repo,
+        &["--agent", "me", "--harness", "claude-code", "brief"],
+    );
+    assert_eq!(code, 0, "brief: {err}");
+    peer_msg(&repo, &["--to", "me", "a different message"]);
+    let reply = hook_reply(&stop(false));
+    assert!(
+        reply["systemMessage"]
+            .as_str()
+            .expect("new item must be announced")
+            .contains("1 unread @you message(s)"),
+        "{reply}"
+    );
+
     // Without a Claude Code payload the hook prints the plain inbox hint, as before.
     let (code, plain, err) = run_parley(&repo, &stop_args);
     assert_eq!(code, 0, "plain stop: {err}");
     assert!(plain.starts_with("PARLEY INBOX:"), "{plain}");
+}
+
+#[test]
+fn test_claude_hook_alerts_fold_corrected_and_retracted_messages() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let send = |args: &[&str]| -> String {
+        let mut full = vec!["--format", "json", "--agent", "peer", "msg", "--to", "me"];
+        full.extend_from_slice(args);
+        let (code, out, err) = run_parley(&repo, &full);
+        assert_eq!(code, 0, "msg {args:?}: {err}");
+        let sent: Value = serde_json::from_str(&out).unwrap();
+        sent["seq"].as_i64().expect("seq").to_string()
+    };
+
+    let wrong = send(&["deploy to staging"]);
+    send(&["--corrects", &wrong, "deploy to prod"]);
+    let withdrawn = send(&["delete the cache"]);
+    send(&["--retracts", &withdrawn, "ignore the cache request"]);
+
+    let superseded_gone = |text: &str| {
+        assert!(text.contains("deploy to prod"), "{text}");
+        assert!(
+            text.contains(&format!("(corrects #{wrong})")),
+            "correction must say what it replaces: {text}"
+        );
+        assert!(!text.contains("deploy to staging"), "superseded: {text}");
+        assert!(!text.contains("delete the cache"), "retracted: {text}");
+        assert!(text.contains(&format!("(retracts #{withdrawn})")), "{text}");
+    };
+
+    let me = ["--agent", "me", "--harness", "claude-code", "hook"];
+    let payload = json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": { "command": "ls" }
+    });
+    let (code, out, err) =
+        run_hook_with_payload(&repo, &[&me[..], &["pre-tool"]].concat(), &payload);
+    assert_eq!(code, 0, "pre-tool: {err}");
+    superseded_gone(
+        hook_reply(&out)["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("context"),
+    );
+
+    let (code, out, err) = run_hook_with_payload(
+        &repo,
+        &[&me[..], &["stop"]].concat(),
+        &json!({ "hook_event_name": "Stop", "stop_hook_active": false }),
+    );
+    assert_eq!(code, 0, "stop: {err}");
+    let reply = hook_reply(&out);
+    assert_eq!(reply["decision"], "block");
+    superseded_gone(reply["reason"].as_str().expect("reason"));
 }
