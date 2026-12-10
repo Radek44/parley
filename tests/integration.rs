@@ -10103,4 +10103,27 @@ fn test_mcp_task_accepts_add_and_update_as_upsert_aliases() {
         "unknown actions still fail: {}",
         mcp_text(&resps[3])
     );
+
+    // Clients that validate arguments against `tools/list` must see the aliases too.
+    let listed_tools = mcp_session(
+        &repo,
+        &["--agent", "me", "mcp"],
+        &[json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })],
+    );
+    let tools = listed_tools[0]["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let task_tool = tools
+        .iter()
+        .find(|t| t["name"] == "parley_task")
+        .expect("parley_task advertised");
+    let actions = task_tool["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .expect("action enum");
+    for alias in ["upsert", "add", "update"] {
+        assert!(
+            actions.iter().any(|a| a == alias),
+            "schema must allow `{alias}`: {actions:?}"
+        );
+    }
 }

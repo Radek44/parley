@@ -1176,7 +1176,7 @@ fn call_tool(
                         Ok(json!({ "note": note }))
                     }
                     other => Err(AppError::InvalidInput(format!(
-                        "invalid parley_task action `{other}`; expected upsert|list|batch|sync_github|note"
+                        "invalid parley_task action `{other}`; expected upsert (aliases: add, update)|list|batch|sync_github|note"
                     ))),
                 }
             }
@@ -1994,7 +1994,7 @@ fn resource_definitions() -> Value {
 fn task_tool_definition(ws_prop: Value) -> Value {
     let mut props = json!({
         "workspace": ws_prop,
-        "action": { "type": "string", "enum": ["upsert", "list", "batch", "sync_github", "note"] },
+        "action": { "type": "string", "enum": ["upsert", "add", "update", "list", "batch", "sync_github", "note"] },
         "agent_id": { "type": "string" },
         "harness": { "type": "string" },
         "id": { "type": "string" },
