@@ -6442,7 +6442,12 @@ fn test_blocked_session_notification_hook_preserves_claims_and_clears_on_progres
         .iter()
         .find(|s| s["agent_id"] == "peer-claude")
         .unwrap();
-    assert_eq!(claude_after["status"], "active");
+    // With the 1-second lease of this test a loaded machine can let the session lapse
+    // again before it is read back; what matters is that it is no longer blocked.
+    assert!(
+        matches!(claude_after["status"].as_str(), Some("active" | "stale")),
+        "unblocked by progress: {claude_after}"
+    );
     assert!(claude_after.get("blocked_reason").is_none());
 
     // CLI status --blocked / --unblocked works for non-Claude harnesses too.
@@ -6480,7 +6485,11 @@ fn test_blocked_session_notification_hook_preserves_claims_and_clears_on_progres
         .iter()
         .find(|s| s["agent_id"] == "coord")
         .unwrap();
-    assert_eq!(coord_sess["status"], "active");
+    assert!(
+        matches!(coord_sess["status"].as_str(), Some("active" | "stale")),
+        "unblocked: {coord_sess}"
+    );
+    assert!(coord_sess.get("blocked_reason").is_none());
 
     // Global setup installs the Notification hook in Claude settings and uninstall cleans it.
     let fake_home = dir.path().join("fake-home");
