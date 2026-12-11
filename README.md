@@ -283,8 +283,10 @@ parley ingest ./agent-drop --watch --interval-ms 1000
 # Serve JSON-RPC 2.0 MCP over HTTP (GET /health, POST /mcp):
 parley mcp --http 127.0.0.1:8787 --auth-token "$PARLEY_MCP_TOKEN"
 # Requests carrying a non-loopback `Origin` (browsers, including `null`) get 403, token or not.
-# Without a token, a `Host` that is not loopback also gets 403, so DNS rebinding or a tunnel
-# pointed at a tokenless server is refused. Use a token for any remote or tunnelled client.
+# Without a token, a `Host` that is not loopback also gets 403. That stops DNS rebinding and a
+# tunnel that forwards its public hostname, but not a proxy that rewrites `Host` to localhost,
+# and it also refuses loopback aliases such as host.docker.internal. The token is the access
+# control: use one for any client that is not on this machine.
 
 # MCP tool results are compact text by default (Markdown brief/board, one-line acks).
 # Programmatic clients can ask for compact JSON per call (`format: "json"`) or server-wide:
