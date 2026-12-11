@@ -119,24 +119,41 @@ pub fn build_brief_with_meta(
         .collect();
 
     let mut caller_globs = norm_scope.clone();
-    let mut exclusive_conflict_globs = norm_scope;
     for c in &my_claims {
         caller_globs.extend(c.globs.iter().cloned());
-        if c.mode != "shared" {
-            exclusive_conflict_globs.extend(c.globs.iter().cloned());
-        }
     }
     caller_globs.sort();
     caller_globs.dedup();
-    exclusive_conflict_globs.sort();
-    exclusive_conflict_globs.dedup();
 
     // Tier 1a: Active claim conflicts overlapping caller scope or held exclusive claims.
-    let conflicts: Vec<Conflict> = if !exclusive_conflict_globs.is_empty() {
-        store.find_conflicts_for_globs(&req.agent_id, &exclusive_conflict_globs, "exclusive")?
-    } else {
-        Vec::new()
+    // Each own claim is checked with its own carve-outs, so a path the caller released to
+    // a peer (accept-release, release-part) is not reported back as a conflict.
+    let mut conflicts: Vec<Conflict> = Vec::new();
+    let mut add_conflicts = |found: Vec<Conflict>| {
+        for c in found {
+            match conflicts.iter_mut().find(|k| k.claim_id == c.claim_id) {
+                Some(known) => {
+                    for g in c.overlapping_globs {
+                        if !known.overlapping_globs.contains(&g) {
+                            known.overlapping_globs.push(g);
+                        }
+                    }
+                }
+                None => conflicts.push(c),
+            }
+        }
     };
+    if !norm_scope.is_empty() {
+        add_conflicts(store.find_conflicts_for_globs(&req.agent_id, &norm_scope, "exclusive")?);
+    }
+    for c in my_claims.iter().filter(|c| c.mode != "shared") {
+        add_conflicts(store.find_conflicts_for_globs_excluding(
+            &req.agent_id,
+            &c.globs,
+            &c.exclusions,
+            "exclusive",
+        )?);
+    }
 
     // Tier 1b & Tier 5: Partition active facts into pinned invariants (Tier 1) and normal facts (Tier 5).
     let active_facts = store.list_active_facts()?;
@@ -237,6 +254,12 @@ pub fn build_brief_with_meta(
                 folded_superseded_seqs.push(m.seq);
                 continue;
             }
+        }
+        // Same for a release request: its own section carries it while it is pending, and
+        // once it is answered or expired the announcement has nothing left to ask.
+        if release_request_announcement_id(&m).is_some() {
+            folded_superseded_seqs.push(m.seq);
+            continue;
         }
         let directed_to_me = m.to.iter().any(|t| is_direct_target(t, &req.agent_id));
         let updates_already_read = m
@@ -668,6 +691,7 @@ pub fn build_brief_with_meta(
             store
                 .list_open_questions(Some(&req.agent_id))?
                 .into_iter()
+                .filter(|m| release_request_announcement_id(m).is_none())
                 .filter(|m| {
                     !is_proposal_announcement(m)
                         || (!proposals_listed
@@ -1064,6 +1088,17 @@ fn is_proposal_announcement(m: &Message) -> bool {
             .as_deref()
             .is_some_and(|t| t.starts_with("prop-"))
         && m.body.starts_with("Proposal `")
+}
+
+/// The direct `request` that `parley claim --request-release` sends to the claim owner;
+/// returns the release request id it announces.
+fn release_request_announcement_id(m: &Message) -> Option<&str> {
+    if m.kind != "request" {
+        return None;
+    }
+    let rest = m.body.strip_prefix("Release request `")?;
+    let (id, tail) = rest.split_once('`')?;
+    tail.starts_with(" for claim `").then_some(id)
 }
 
 fn to_brief_proposal(p: &Proposal) -> BriefProposal {

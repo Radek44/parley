@@ -1723,6 +1723,18 @@ impl Store {
         incoming_globs: &[String],
         incoming_mode: &str,
     ) -> Result<Vec<Conflict>, AppError> {
+        self.find_conflicts_for_globs_excluding(agent_id, incoming_globs, &[], incoming_mode)
+    }
+
+    /// Like [`Self::find_conflicts_for_globs`], for a scope that has parts carved out of it
+    /// (`incoming_exclusions`): another agent's claim on a carved-out path is not a conflict.
+    pub fn find_conflicts_for_globs_excluding(
+        &self,
+        agent_id: &str,
+        incoming_globs: &[String],
+        incoming_exclusions: &[String],
+        incoming_mode: &str,
+    ) -> Result<Vec<Conflict>, AppError> {
         let active_claims = self.list_claims(false)?;
         let sessions = self.list_sessions(false)?;
         let mut conflicts = Vec::new();
@@ -1734,8 +1746,12 @@ impl Store {
             if incoming_mode == "shared" && claim.mode == "shared" {
                 continue;
             }
-            let overlapping =
-                globs_overlap_with_exclusions(&claim.globs, &claim.exclusions, incoming_globs, &[]);
+            let overlapping = globs_overlap_with_exclusions(
+                &claim.globs,
+                &claim.exclusions,
+                incoming_globs,
+                incoming_exclusions,
+            );
             if !overlapping.is_empty() {
                 let branch = sessions
                     .iter()
@@ -4424,7 +4440,13 @@ impl Store {
         req: ProposalVoteRequest,
         repo_root: Option<&Path>,
     ) -> Result<ProposalVoteOutcome, AppError> {
-        let stance = req.stance.to_ascii_lowercase();
+        // Agents reach for everyday words; map them onto the three stances.
+        let stance = match req.stance.trim().to_ascii_lowercase().as_str() {
+            "yes" | "approve" | "accept" | "support" | "ok" | "+1" => "agree".to_string(),
+            "disagree" | "reject" | "no" | "oppose" | "against" | "-1" => "object".to_string(),
+            "amend" | "alternative" | "counterproposal" => "counter".to_string(),
+            other => other.to_string(),
+        };
         if !matches!(stance.as_str(), "agree" | "counter" | "object") {
             return Err(AppError::InvalidInput(format!(
                 "invalid stance `{stance}`; expected `agree`, `counter`, or `object`"
@@ -4463,7 +4485,8 @@ impl Store {
         }
 
         if stance == "counter" || stance == "object" {
-            p.round += 1;
+            // The last round ends in escalation, not in a round past the limit.
+            p.round = (p.round + 1).min(p.max_rounds.max(1));
         }
 
         let has_disagreement = p

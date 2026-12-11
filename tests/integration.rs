@@ -10921,3 +10921,115 @@ fn test_human_is_not_a_worktree_sharer_and_strict_refusal_names_mcp_options() {
         "strict refusal names MCP-usable options: {text}"
     );
 }
+
+/// A release request is shown once while pending, and accepting it leaves neither a
+/// stale open question nor a conflict with the path the owner just gave away.
+#[test]
+fn test_release_request_is_listed_once_and_accepting_it_leaves_no_residue() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let run = |agent: &str, rest: &[&str]| {
+        let mut args = vec!["--agent", agent];
+        args.extend_from_slice(rest);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{agent} {rest:?}: {err}");
+        out
+    };
+    run("owner", &["claim", "src/**", "--intent", "refactor"]);
+    let claim_id = status_json(&repo)["claims"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(
+        "asker",
+        &[
+            "claim",
+            "--request-release",
+            &claim_id,
+            "--reason",
+            "one-line fix",
+            "src/a.rs",
+        ],
+    );
+
+    let pending = run("owner", &["brief"]);
+    assert!(
+        pending.contains("Pending Claim Release Requests"),
+        "{pending}"
+    );
+    assert_eq!(
+        pending.matches("one-line fix").count(),
+        1,
+        "the request is shown once:\n{pending}"
+    );
+    let req_id = pending
+        .split("--accept-release ")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .expect("accept hint names the request id")
+        .to_string();
+
+    run("owner", &["claim", "--accept-release", &req_id]);
+    run("asker", &["claim", "src/a.rs", "--intent", "one-line fix"]);
+
+    let after = run("owner", &["brief"]);
+    assert!(
+        !after.contains("### Conflicts"),
+        "a carved-out path is not a conflict:\n{after}"
+    );
+    assert!(
+        !after.contains("Open Questions") && !after.contains("Release request `"),
+        "an answered release request asks nothing more:\n{after}"
+    );
+}
+
+/// Everyday vote words map onto the three stances, and a proposal that runs out of
+/// rounds escalates without counting a round past its limit.
+#[test]
+fn test_vote_accepts_everyday_stance_words_and_caps_the_round() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "a",
+            "propose",
+            "create",
+            "--title",
+            "Use tabs",
+            "--body",
+            "Tabs everywhere.",
+            "--max-rounds",
+            "1",
+        ],
+    );
+    assert_eq!(code, 0, "create: {err}");
+    let pid = status_json(&repo)["proposals"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (code, out, err) = run_parley(
+        &repo,
+        &[
+            "--agent", "b", "propose", "vote", &pid, "--stance", "disagree",
+        ],
+    );
+    assert_eq!(code, 0, "`disagree` is read as `object`: {err}");
+    assert!(
+        out.contains("[needs_human]") && out.contains("round 1/1"),
+        "escalates at the last round without counting past it: {out}"
+    );
+    let st = status_json(&repo);
+    let votes = st["proposals"][0]["votes"].as_array().unwrap();
+    assert!(
+        votes
+            .iter()
+            .any(|v| v["agent_id"] == "b" && v["stance"] == "object"),
+        "{votes:?}"
+    );
+}

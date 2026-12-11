@@ -122,6 +122,8 @@ In every brief an item appears once:
 - An unread question or request that is still open is listed under unread messages with `awaits_reply: true`, not a second time under open questions.
 - The message that announces a proposal is folded into the proposal entry whenever the brief lists proposals, and it stops counting as an open question once the caller has voted or the proposal has closed.
 - The `human` session of `parley watch` is not counted as a session sharing the worktree.
+- A release request is carried by its own section while it is pending; the message that announced it is not repeated and asks nothing once the request is accepted, declined or expired.
+- A path the caller carved out of its own claim (`--accept-release`, `--release-part`) is not reported as a conflict when a peer then claims it.
 
 ## 3. SQLite Schema (`state.db`)
 
@@ -269,5 +271,6 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - The inbox hint names open requests (`1 open request(s) for you: R-1`) and open proposals awaiting the caller's vote, and gives the matching next step.
 - `parley_wait` blocks for at most 50 seconds per call, because MCP clients abort a tool call at about 60 seconds. When the requested `timeout_seconds` is longer and nothing arrived, the result carries `wait_again_seconds` and the text says to call `parley_wait` again. `PARLEY_MCP_WAIT_CAP_SECS` changes the cap. The CLI `parley wait` is not capped.
 - A refused strict claim names what the caller can do next: message the owner, `request_release`, or `force`.
+- A vote accepts everyday words for the three stances: `yes`, `approve`, `accept`, `support`, `ok`, `+1` for `agree`; `disagree`, `reject`, `no`, `oppose`, `against`, `-1` for `object`; `amend`, `alternative`, `counterproposal` for `counter`. A proposal that escalates on its last round keeps `round` equal to `max_rounds`.
 - `initialize.instructions` ends with a one-line list of the parameters of the four most used tools.
 - Resources with `mimeType: application/json` return compact JSON.
