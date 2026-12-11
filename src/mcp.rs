@@ -235,6 +235,60 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// True when a bare hostname or IP literal (no port, IPv6 without brackets) names loopback.
+fn is_loopback_hostname(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// Strip an optional `:port` from an HTTP authority (`host`, `host:port`, `[v6]`, `[v6]:port`)
+/// and return the hostname. Returns `None` for malformed authorities.
+fn authority_hostname(authority: &str) -> Option<&str> {
+    let authority = authority.trim();
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (inner, after) = rest.split_once(']')?;
+        if after.is_empty() || after.strip_prefix(':').is_some_and(is_port) {
+            return Some(inner);
+        }
+        return None;
+    }
+    match authority.rsplit_once(':') {
+        // A bare IPv6 literal (`::1`) has several colons and no brackets; treat it whole.
+        Some((host, port)) if !host.contains(':') => is_port(port).then_some(host),
+        Some(_) => Some(authority),
+        None => Some(authority),
+    }
+}
+
+fn is_port(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// True when a `Host` header value names loopback.
+fn is_loopback_host_header(value: &str) -> bool {
+    authority_hostname(value).is_some_and(is_loopback_hostname)
+}
+
+/// True when an `Origin` header value is an `http(s)` origin on loopback. `null` is rejected.
+fn is_loopback_origin(value: &str) -> bool {
+    let Some((scheme, rest)) = value.trim().split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    // Userinfo is not valid in an origin; refuse it rather than parse around it.
+    if authority.contains('@') {
+        return false;
+    }
+    authority_hostname(authority).is_some_and(is_loopback_hostname)
+}
+
 fn write_http_response(
     stream: &mut TcpStream,
     status: &str,
@@ -296,6 +350,8 @@ fn handle_http_connection(
     let mut content_length: usize = 0;
     let mut auth_header: Option<String> = None;
     let mut mcp_session_id: Option<String> = None;
+    let mut host_headers: Vec<String> = Vec::new();
+    let mut origin_headers: Vec<String> = Vec::new();
     let mut header_bytes = 0usize;
 
     loop {
@@ -331,9 +387,41 @@ fn handle_http_connection(
                 "mcp-session-id" if !v.is_empty() => {
                     mcp_session_id = Some(v);
                 }
+                "host" => host_headers.push(v),
+                "origin" => origin_headers.push(v),
                 _ => {}
             }
         }
+    }
+
+    // Browsers send `Origin` on cross-site requests; no legitimate non-browser MCP client does.
+    // Reject any non-loopback origin (including `null`) whether or not a token is configured.
+    if !origin_headers.iter().all(|o| is_loopback_origin(o)) {
+        let body =
+            serde_json::to_vec(&json!({ "error": "origin not allowed" })).unwrap_or_default();
+        let _ = write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "application/json",
+            None,
+            &body,
+        );
+        return;
+    }
+
+    // Without a token the loopback bind is the only access control, so the `Host` header must
+    // name loopback too. This blocks DNS rebinding and a tunnel or proxy that forwards a public
+    // hostname to the tokenless server. With a token, any `Host` is accepted.
+    if auth_token.is_none() && !host_headers.iter().all(|h| is_loopback_host_header(h)) {
+        let body = serde_json::to_vec(&json!({ "error": "host not allowed" })).unwrap_or_default();
+        let _ = write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "application/json",
+            None,
+            &body,
+        );
+        return;
     }
 
     if method == "GET" && raw_path == "/health" {
@@ -2299,6 +2387,67 @@ fn tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_http_host_and_origin_loopback_checks() {
+        for ok in [
+            "localhost",
+            "LOCALHOST:8787",
+            "localhost.",
+            "127.0.0.1",
+            "127.0.0.1:8787",
+            "127.1.2.3:1",
+            "[::1]",
+            "[::1]:8787",
+            "::1",
+        ] {
+            assert!(is_loopback_host_header(ok), "expected loopback host: {ok}");
+        }
+        for bad in [
+            "",
+            "evil.example",
+            "evil.example:8787",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "0.0.0.0:8787",
+            "192.168.1.10:8787",
+            "[::1]evil",
+            "[2001:db8::1]:8787",
+            "localhost:notaport",
+            "localhost:123456",
+        ] {
+            assert!(
+                !is_loopback_host_header(bad),
+                "expected non-loopback host: {bad}"
+            );
+        }
+
+        for ok in [
+            "http://localhost",
+            "http://localhost:3000",
+            "https://127.0.0.1:8443",
+            "http://[::1]:8787",
+            "HTTP://LOCALHOST:3000",
+        ] {
+            assert!(is_loopback_origin(ok), "expected loopback origin: {ok}");
+        }
+        for bad in [
+            "null",
+            "",
+            "https://evil.example",
+            "http://localhost.evil.example",
+            "http://evil.example@localhost",
+            "http://localhost@evil.example",
+            "file://localhost",
+            "chrome-extension://abcdef",
+            "localhost:3000",
+        ] {
+            assert!(
+                !is_loopback_origin(bad),
+                "expected non-loopback origin: {bad}"
+            );
+        }
+    }
 
     #[test]
     fn test_http_mcp_routes_and_auth() {

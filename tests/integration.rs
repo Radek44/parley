@@ -8056,6 +8056,174 @@ fn test_parley_ingest_dedup_attribution_and_http_mcp_endpoint() {
 }
 
 #[test]
+fn test_http_mcp_origin_and_host_guard() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_http(repo: &Path, token: Option<&str>) -> (KillOnDrop, String) {
+        let mut args = vec![
+            "--agent",
+            "guard-client",
+            "--harness",
+            "other",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+        ];
+        if let Some(tok) = token {
+            args.extend(["--auth-token", tok]);
+        }
+        let mut child = std::process::Command::new(bin())
+            .current_dir(repo)
+            .env_remove("PARLEY_MCP_TOKEN")
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn http mcp");
+        let stderr = child.stderr.take().unwrap();
+        let guard = KillOnDrop(child);
+        let mut line = String::new();
+        BufReader::new(stderr).read_line(&mut line).unwrap();
+        let addr = line
+            .trim()
+            .strip_prefix("parley mcp http listening on http://")
+            .and_then(|s| s.strip_suffix("/mcp"))
+            .unwrap_or_else(|| panic!("unexpected listen line: {line:?}"))
+            .to_string();
+        (guard, addr)
+    }
+
+    /// Send one POST /mcp tools/list (or GET /health) with explicit headers; return the status.
+    fn status(addr: &str, health: bool, headers: &[(&str, &str)]) -> u16 {
+        let body = if health {
+            ""
+        } else {
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+        };
+        let line = if health {
+            "GET /health HTTP/1.1"
+        } else {
+            "POST /mcp HTTP/1.1"
+        };
+        let mut req = format!("{line}\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let mut stream = TcpStream::connect(addr).expect("connect to http mcp");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        String::from_utf8_lossy(&raw)
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&dir);
+    let repo = repo.as_path();
+    let (c, _, err) = run_parley(repo, &["init", "--agent", "lead", "--harness", "codex"]);
+    assert_eq!(c, 0, "init failed: {err}");
+
+    // Tokenless loopback server: the Host header must name loopback.
+    let (_open, open_addr) = spawn_http(repo, None);
+    let port = open_addr.rsplit_once(':').unwrap().1.to_string();
+    let localhost = format!("localhost:{port}");
+    assert_eq!(status(&open_addr, false, &[("Host", &open_addr)]), 200);
+    assert_eq!(status(&open_addr, false, &[("Host", &localhost)]), 200);
+    assert_eq!(status(&open_addr, false, &[]), 200, "no Host is allowed");
+    assert_eq!(
+        status(&open_addr, false, &[("Host", "parley.example.ts.net")]),
+        403,
+        "tokenless server must refuse a public Host (tunnel / DNS rebinding)"
+    );
+    assert_eq!(
+        status(&open_addr, true, &[("Host", "rebind.example:80")]),
+        403,
+        "the guard also covers /health"
+    );
+    assert_eq!(
+        status(
+            &open_addr,
+            false,
+            &[("Host", &open_addr), ("Host", "evil.example")]
+        ),
+        403,
+        "every Host header must be loopback"
+    );
+
+    // Browser origins: loopback is allowed, anything else (including `null`) is refused.
+    let local_origin = format!("http://localhost:{port}");
+    assert_eq!(
+        status(
+            &open_addr,
+            false,
+            &[("Host", &open_addr), ("Origin", &local_origin)]
+        ),
+        200
+    );
+    for origin in ["https://evil.example", "null"] {
+        assert_eq!(
+            status(
+                &open_addr,
+                false,
+                &[("Host", &open_addr), ("Origin", origin)]
+            ),
+            403,
+            "origin {origin} must be refused"
+        );
+    }
+
+    // With a token, any Host is accepted (remote and tunnelled clients), but a foreign
+    // Origin is still refused even with a valid token.
+    let (_authed, authed_addr) = spawn_http(repo, Some("guard-secret"));
+    let bearer = "Bearer guard-secret";
+    assert_eq!(
+        status(
+            &authed_addr,
+            false,
+            &[("Host", "parley.example.ts.net"), ("Authorization", bearer)]
+        ),
+        200
+    );
+    assert_eq!(
+        status(&authed_addr, false, &[("Host", "parley.example.ts.net")]),
+        401
+    );
+    assert_eq!(
+        status(
+            &authed_addr,
+            false,
+            &[
+                ("Host", "parley.example.ts.net"),
+                ("Origin", "https://evil.example"),
+                ("Authorization", bearer),
+            ]
+        ),
+        403
+    );
+}
+
+#[test]
 fn test_upgrade_notify_reaches_left_and_expired_sessions_directly() {
     let dir = tempfile::tempdir().unwrap();
     let repo = init_plain_repo(&dir);
