@@ -11137,3 +11137,75 @@ fn test_leave_reports_unread_and_stays_quiet_afterwards() {
         "a voluntary release is not reported as a loss: {msgs:?}"
     );
 }
+
+/// Two owners of one file in two worktrees will meet in a git merge; both are told to
+/// take turns. Owners sharing a worktree are not given that advice.
+#[test]
+fn test_contested_claim_across_worktrees_advises_taking_turns() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    std::fs::write(repo.join("README.md"), "demo\n").unwrap();
+    for args in [
+        vec!["add", "-A"],
+        vec![
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+        vec!["worktree", "add", "-q", "-b", "side", "../side"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+    let side = repo.parent().unwrap().join("side");
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+
+    let (code, _, err) = run_parley(&repo, &["--agent", "first", "claim", "docs/API.md"]);
+    assert_eq!(code, 0, "first claim: {err}");
+    // Same worktree: contested, without the merge advice.
+    let same = mcp_session(
+        &repo,
+        &["--agent", "second", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_claim",
+            json!({ "globs": ["docs/API.md"] }),
+        )],
+    );
+    let same_text = mcp_text(&same[0]);
+    assert!(same_text.starts_with("CONTESTED claim"), "{same_text}");
+    assert!(!same_text.contains("git merge"), "{same_text}");
+
+    // Another worktree: both the claimer and the first owner are told to take turns.
+    let other = mcp_session(
+        &side,
+        &["--agent", "third", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_claim",
+            json!({ "globs": ["docs/API.md"] }),
+        )],
+    );
+    let other_text = mcp_text(&other[0]);
+    assert!(
+        other_text.starts_with("CONTESTED claim") && other_text.contains("git merge"),
+        "{other_text}"
+    );
+    let (code, brief, err) = run_parley(&repo, &["--agent", "first", "brief"]);
+    assert_eq!(code, 0, "brief: {err}");
+    assert_eq!(
+        brief.matches("whoever edits second merges").count(),
+        1,
+        "only the claim from the other worktree carries the advice:\n{brief}"
+    );
+}

@@ -2228,12 +2228,22 @@ impl Store {
                     .collect();
                 overlap.sort();
                 overlap.dedup();
+                // In separate worktrees "we each edit our own part" still ends in a git
+                // merge, and adjacent edits conflict there. Say so, with the way out.
+                let other_worktree = remaining_conflicts
+                    .iter()
+                    .any(|c| &c.owner == owner && c.worktree != claim.worktree);
+                let merge_note = if other_worktree {
+                    " You work in different worktrees, so both edits meet in a git merge: take turns, and whoever edits second merges the first one's branch before editing."
+                } else {
+                    ""
+                };
                 let _ = self.send_message(MessageSendRequest {
                     from: claim.agent_id.clone(),
                     to: vec![format!("@{owner}")],
                     kind: "warning".to_string(),
                     body: format!(
-                        "`{}` claimed [{}] while you hold an active claim on it{intent_note}. You both own it now: agree who keeps it, then the other releases.",
+                        "`{}` claimed [{}] while you hold an active claim on it{intent_note}. You both own it now: agree who keeps it, then the other releases.{merge_note}",
                         claim.agent_id,
                         overlap.join(", "),
                     ),

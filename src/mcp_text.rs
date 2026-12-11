@@ -83,7 +83,9 @@ fn claim(out: &mut String, rest: &mut Map<String, Value>) {
         .get("conflicts")
         .and_then(Value::as_array)
         .is_some_and(|c| !c.is_empty());
+    let mut my_worktree = String::new();
     if let Some(c) = rest.remove("claim").filter(|v| !v.is_null()) {
+        my_worktree = str_of(&c, "worktree");
         // A claim granted over someone else's is not "ok": say so before anything else.
         let verdict = if contested {
             "CONTESTED claim"
@@ -141,6 +143,17 @@ fn claim(out: &mut String, rest: &mut Map<String, Value>) {
                 out,
                 "next: the owner was told; do not edit the overlap until one of you releases (parley_claim action=release) or pass strict=true to be refused instead",
             );
+            let other_worktree = !my_worktree.is_empty()
+                && conflicts.iter().any(|c| {
+                    let w = str_of(c, "worktree");
+                    !w.is_empty() && w != my_worktree
+                });
+            if other_worktree {
+                push_line(
+                    out,
+                    "note: the owner works in another worktree, so both edits meet in a git merge; take turns, and whoever edits second merges the first one's branch before editing",
+                );
+            }
         }
     }
     for (key, label) in [

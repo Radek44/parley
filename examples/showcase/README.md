@@ -82,18 +82,27 @@ sequenceDiagram
 
 ## What we measured
 
-One run on 2026-12-11 with three Claude Code sessions, started within two seconds of each
-other:
+Two runs on 2026-12-11, each with three Claude Code sessions started within two seconds
+of each other.
 
-| | |
-|---|---|
-| Wall-clock time, first join to last leave | 5 min 35 s |
-| Result | Branches `main`, `web` and `qa` merged without a conflict; 9 tests pass |
-| `docs/API.md` | Edited by all three agents, in three different sections |
-| Field name and format | Agreed before any code was written; recorded as a ratified fact |
-| Messages between agents | 6 |
-| Test runs through the shared lock | 8 |
-| Coordination cost | 15.7k tokens in total for the three agents, of which 8.6k is the tool list each one loads once |
+| | Run 1 | Run 2 |
+|---|---|---|
+| First prompt to last agent done | 5 min 35 s | about 1 min 30 s |
+| Field name and format | Agreed before any code was written; ratified by the human | Same |
+| Messages between agents | 6 | 6 |
+| Tests after merging the branches | 9 pass | 7 pass |
+| Merging the three branches | Clean | One conflict in `docs/API.md`, resolved by keeping both sections |
+| Coordination cost, all three agents | 15.7k tokens | 16.2k tokens |
+
+About 8.6k of the coordination cost is the tool list each agent loads once.
+
+The conflict in run 2 is worth reading closely. All three agents claimed `docs/API.md`,
+were told about each other, and agreed to edit one section each. Two of them then added
+their section at the end of the file, in different worktrees, and git cannot tell which
+comes first. In run 1 the QA agent merged the other branches before adding its section,
+and there was nothing to resolve. parley now gives that advice when a file is claimed
+from two worktrees: take turns, and whoever edits second merges the first one's branch
+before editing.
 
 Your run will differ in order and wording. The parts that repeat are the ones parley
 supplies: the overlap warning on `docs/API.md`, the question answered across worktrees,
