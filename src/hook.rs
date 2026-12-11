@@ -637,6 +637,15 @@ pub fn run_hook_stop(
     }
     let engine = Engine::open_for_cli(cwd, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    // An agent that has left is done with this project: holding its turn open for new
+    // messages would pull it back in after it said goodbye.
+    if engine
+        .store
+        .get_session(&agent_id)?
+        .is_some_and(|s| s.status == "left")
+    {
+        return Ok(String::new());
+    }
     let _ = engine.store.clear_session_blocked(&agent_id);
     let upgrade_warn = engine
         .store

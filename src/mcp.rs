@@ -1634,6 +1634,11 @@ fn call_tool(
                 let task_id = opt_str(&args, "task_id");
                 let task_status = opt_str(&args, "task_status");
                 let task_note = opt_str(&args, "task_note");
+                // Read before leaving: what the agent walks away from without having read.
+                let unread_at_leave = engine
+                    .inbox_hint(agent_override, harness_override)
+                    .ok()
+                    .flatten();
                 let (agent_id, released) = engine.leave_with_task(
                     agent_override,
                     harness_override,
@@ -1643,14 +1648,18 @@ fn call_tool(
                     task_status.as_deref(),
                     task_note.as_deref(),
                 )?;
-                Ok(json!({
+                let mut left = json!({
                     "agent_id": agent_id,
                     "released_claims": released,
                     "keep_claims": keep_claims,
                     "task_id": task_id,
                     "task_status": task_status,
                     "status": "left"
-                }))
+                });
+                if let Some(hint) = unread_at_leave {
+                    left["unread_at_leave"] = json!(hint);
+                }
+                Ok(left)
             }
             other => Err(AppError::InvalidInput(format!("unknown tool `{other}`"))),
         }?;

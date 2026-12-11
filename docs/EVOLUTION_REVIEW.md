@@ -50,6 +50,8 @@ Sections 2–4 describe the code as reviewed at `a311085`. Changes made afterwar
 | Each item once per brief | **Done** | An open question that is also unread is listed once; a proposal announcement is folded into the proposal entry and closes with the caller's vote; the human is not a worktree sharer |
 | Release requests leave no residue | **Done** | Shown once while pending; after the owner accepts, no stale open question and no conflict with the path just given away |
 | Forgiving votes | **Done** | `disagree`, `reject`, `approve`, `+1` and similar map onto the three stances; escalation shows `round 1/1`, not `2/1` |
+| Leaving is final | **Done** | `parley_leave` names what was left unread; the Stop hook no longer holds a departed agent's turn open; releasing a claim yourself no longer earns a takeover warning |
+| `watch` reads at a glance | **Done** | Agents in named worktrees are shown by worktree (`claude·web`), contested paths appear under Needs Attention, a path is listed once per agent, recipients are shortened like senders |
 | Human actions counted | **Done** | Ratify and handoff accept done in `watch` show up in `parley stats` |
 | B1 Hook output reaches the model | **Done** | `pre-edit` and `pre-tool` reply with `hookSpecificOutput.additionalContext`; `pre-edit --block` replies `permissionDecision: "deny"` (exit 3 never blocked in Claude Code) |
 | B2 Stop hook continues the turn | **Done** | `decision: "block"` for unread messages addressed to the agent, blockers and new incoming requests; honours `stop_hook_active`; `[hooks] stop_continue = false` turns it off |

@@ -11033,3 +11033,98 @@ fn test_vote_accepts_everyday_stance_words_and_caps_the_round() {
         "{votes:?}"
     );
 }
+
+/// Leaving is final for the hooks: the leave result names what was left unread, the
+/// Stop hook does not hold the turn open afterwards, and a path the agent released
+/// itself does not come back as "your ended claim was claimed".
+#[test]
+fn test_leave_reports_unread_and_stays_quiet_afterwards() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let run = |agent: &str, rest: &[&str]| {
+        let mut args = vec!["--agent", agent, "--harness", "claude-code"];
+        args.extend_from_slice(rest);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{agent} {rest:?}: {err}");
+        out
+    };
+    run("me", &["brief"]);
+    run("me", &["claim", "docs/API.md", "--intent", "my section"]);
+    run("peer", &["brief"]);
+    run(
+        "peer",
+        &[
+            "msg",
+            "--to",
+            "me",
+            "--kind",
+            "question",
+            "which field name?",
+        ],
+    );
+
+    // The Stop hook raises the unread question while the agent is in the project.
+    let stop = json!({ "hook_event_name": "Stop", "stop_hook_active": false });
+    let stop_args = ["--agent", "me", "--harness", "claude-code", "hook", "stop"];
+    let (_, before, _) = run_hook_with_payload(&repo, &stop_args, &stop);
+    assert!(
+        before.contains("which field name?"),
+        "live agent is told: {before}"
+    );
+
+    // A second question arrives; the agent leaves without reading it.
+    run(
+        "peer",
+        &[
+            "msg",
+            "--to",
+            "me",
+            "--kind",
+            "question",
+            "and which format?",
+        ],
+    );
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "me", "--harness", "claude-code", "mcp"],
+        &[mcp_call(1, "parley_leave", json!({ "summary": "done" }))],
+    );
+    let left = mcp_text(&resps[0]);
+    assert!(
+        left.starts_with("ok left") && left.contains("you left without reading"),
+        "leave names what was not read: {left}"
+    );
+
+    // After leaving: a third message does not hold the turn open.
+    run(
+        "peer",
+        &["msg", "--to", "me", "--kind", "question", "still there?"],
+    );
+    let (code, after, err) = run_hook_with_payload(&repo, &stop_args, &stop);
+    assert_eq!(code, 0, "stop hook: {err}");
+    assert!(
+        after.trim().is_empty(),
+        "left agent is not pulled back: {after}"
+    );
+
+    // The peer takes the path the agent released by leaving: no takeover warning.
+    run("peer", &["claim", "docs/API.md", "--intent", "my turn"]);
+    let st = status_json(&repo);
+    let msgs = st["recent_messages"]
+        .as_array()
+        .expect("status lists recent messages");
+    assert!(
+        msgs.iter()
+            .any(|m| m["body"].as_str().unwrap_or("").contains("still there?")),
+        "the message list is the real one: {msgs:?}"
+    );
+    assert!(
+        !msgs.iter().any(|m| m["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Your ended claim")),
+        "a voluntary release is not reported as a loss: {msgs:?}"
+    );
+}

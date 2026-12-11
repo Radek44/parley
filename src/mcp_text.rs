@@ -458,6 +458,9 @@ fn leave(out: &mut String, rest: &mut Map<String, Value>) {
         }
     }
     push_line(out, &line);
+    if let Some(unread) = take_str(rest, "unread_at_leave") {
+        push_line(out, &format!("note: you left without reading: {unread}"));
+    }
 }
 
 fn discover(out: &mut String, rest: &mut Map<String, Value>) {

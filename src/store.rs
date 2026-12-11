@@ -4963,7 +4963,8 @@ impl Store {
             "SELECT id, agent_id, globs_json, exclusions_json, ttl_seconds, created_at, lease_expires_at, ended_at \
              FROM claims \
              WHERE agent_id != ?1 \
-               AND status IN ('expired', 'stolen', 'released') \
+               AND (status IN ('expired', 'stolen') \
+                    OR (status = 'released' AND COALESCE(ended_by, '') != agent_id)) \
                AND takeover_notified_at IS NULL \
                AND COALESCE(ended_at, CASE WHEN created_at >= ?2 THEN created_at ELSE lease_expires_at END) >= ?2",
         )?;

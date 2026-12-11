@@ -271,6 +271,8 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - The inbox hint names open requests (`1 open request(s) for you: R-1`) and open proposals awaiting the caller's vote, and gives the matching next step.
 - `parley_wait` blocks for at most 50 seconds per call, because MCP clients abort a tool call at about 60 seconds. When the requested `timeout_seconds` is longer and nothing arrived, the result carries `wait_again_seconds` and the text says to call `parley_wait` again. `PARLEY_MCP_WAIT_CAP_SECS` changes the cap. The CLI `parley wait` is not capped.
 - A refused strict claim names what the caller can do next: message the owner, `request_release`, or `force`.
+- `parley_leave` adds `unread_at_leave` (text: `note: you left without reading: …`) when messages, votes or requests for the caller are still unread. After a leave the Stop and Notification hooks stay silent for that session until it joins again.
+- The "your ended claim was claimed" warning is sent for a claim that expired or was taken, not for one its owner released (`release`, `leave`, the end of `with-lock`).
 - A vote accepts everyday words for the three stances: `yes`, `approve`, `accept`, `support`, `ok`, `+1` for `agree`; `disagree`, `reject`, `no`, `oppose`, `against`, `-1` for `object`; `amend`, `alternative`, `counterproposal` for `counter`. A proposal that escalates on its last round keeps `round` equal to `max_rounds`.
 - `initialize.instructions` ends with a one-line list of the parameters of the four most used tools.
 - Resources with `mimeType: application/json` return compact JSON.
