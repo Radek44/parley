@@ -1723,6 +1723,18 @@ impl Store {
         incoming_globs: &[String],
         incoming_mode: &str,
     ) -> Result<Vec<Conflict>, AppError> {
+        self.find_conflicts_for_globs_excluding(agent_id, incoming_globs, &[], incoming_mode)
+    }
+
+    /// Like [`Self::find_conflicts_for_globs`], for a scope that has parts carved out of it
+    /// (`incoming_exclusions`): another agent's claim on a carved-out path is not a conflict.
+    pub fn find_conflicts_for_globs_excluding(
+        &self,
+        agent_id: &str,
+        incoming_globs: &[String],
+        incoming_exclusions: &[String],
+        incoming_mode: &str,
+    ) -> Result<Vec<Conflict>, AppError> {
         let active_claims = self.list_claims(false)?;
         let sessions = self.list_sessions(false)?;
         let mut conflicts = Vec::new();
@@ -1734,8 +1746,12 @@ impl Store {
             if incoming_mode == "shared" && claim.mode == "shared" {
                 continue;
             }
-            let overlapping =
-                globs_overlap_with_exclusions(&claim.globs, &claim.exclusions, incoming_globs, &[]);
+            let overlapping = globs_overlap_with_exclusions(
+                &claim.globs,
+                &claim.exclusions,
+                incoming_globs,
+                incoming_exclusions,
+            );
             if !overlapping.is_empty() {
                 let branch = sessions
                     .iter()
@@ -1995,7 +2011,7 @@ impl Store {
         if strict && !req.force && has_blocking {
             return Err(AppError::StrictConflict {
                 message: format!(
-                    "strict claim rejected: overlaps with {} active claim(s); pass --force to override",
+                    "strict claim rejected: overlaps with {} active claim(s); message the owner, ask with request_release, or force to take over",
                     conflicts.len()
                 ),
                 conflicts,
@@ -2119,6 +2135,7 @@ impl Store {
         });
         let cap_db: Option<i64> = resolved_capacity.map(i64::from);
 
+        let is_new_claim = existing_same.is_none();
         let claim = if let Some(prev) = existing_same {
             let ttl = req
                 .ttl_seconds
@@ -2187,11 +2204,63 @@ impl Store {
         };
 
         let remaining_conflicts = if req.force { Vec::new() } else { conflicts };
+        // A claim granted over a live one leaves two owners. Tell the one who was there
+        // first, once, when the overlapping claim is created (not on every renewal).
+        let mut contested_owners: Vec<String> = Vec::new();
+        for c in &remaining_conflicts {
+            if c.owner != claim.agent_id && !contested_owners.contains(&c.owner) {
+                contested_owners.push(c.owner.clone());
+            }
+        }
+        if is_new_claim {
+            let intent_note = claim
+                .intent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|i| format!(" (intent: {i})"))
+                .unwrap_or_default();
+            for owner in &contested_owners {
+                let mut overlap: Vec<String> = remaining_conflicts
+                    .iter()
+                    .filter(|c| &c.owner == owner)
+                    .flat_map(|c| c.overlapping_globs.iter().cloned())
+                    .collect();
+                overlap.sort();
+                overlap.dedup();
+                // In separate worktrees "we each edit our own part" still ends in a git
+                // merge, and adjacent edits conflict there. Say so, with the way out.
+                let other_worktree = remaining_conflicts
+                    .iter()
+                    .any(|c| &c.owner == owner && c.worktree != claim.worktree);
+                let merge_note = if other_worktree {
+                    " You work in different worktrees, so both edits meet in a git merge: take turns, and whoever edits second merges the first one's branch before editing."
+                } else {
+                    ""
+                };
+                let _ = self.send_message(MessageSendRequest {
+                    from: claim.agent_id.clone(),
+                    to: vec![format!("@{owner}")],
+                    kind: "warning".to_string(),
+                    body: format!(
+                        "`{}` claimed [{}] while you hold an active claim on it{intent_note}. You both own it now: agree who keeps it, then the other releases.{merge_note}",
+                        claim.agent_id,
+                        overlap.join(", "),
+                    ),
+                    refs: overlap,
+                    thread_id: None,
+                    reply_to: None,
+                    allow_secret_like: true,
+                    ..Default::default()
+                });
+            }
+        }
         let _ = self.notify_previous_holders_of_ended_claims(
             &claim.agent_id,
             &claim.globs,
             claim.intent.as_deref(),
             &stolen_ids,
+            &contested_owners,
             now,
         );
         Ok(ClaimAcquireResult {
@@ -2353,6 +2422,35 @@ impl Store {
         }
         let _ = self.notify_next_resource_waiters(&released_globs);
         Ok(released_ids)
+    }
+
+    /// Releases exactly one active claim of `agent_id`, named by its id. Other claims of
+    /// the same agent stay, including ones that overlap it (`src/**` next to `src/a.rs`).
+    pub fn release_claim_by_id(
+        &self,
+        agent_id: &str,
+        claim_id: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let claim = self
+            .get_claim(claim_id)?
+            .filter(|c| c.agent_id == agent_id && matches!(c.status.as_str(), "active" | "stale"))
+            .ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "claim `{claim_id}` is not an active claim of yours"
+                ))
+            })?;
+        self.conn.execute(
+            "UPDATE claims SET status = 'released', ended_at = ?2, ended_by = ?3 WHERE id = ?1",
+            params![claim.id, fmt_ts(now_utc()), agent_id],
+        )?;
+        self.append_event(
+            agent_id,
+            "claim.released",
+            Some(&claim.id),
+            &serde_json::json!({ "globs": claim.globs }),
+        )?;
+        let _ = self.notify_next_resource_waiters(&claim.globs);
+        Ok(vec![claim.id])
     }
 
     fn enqueue_resource_waiter(
@@ -4381,7 +4479,13 @@ impl Store {
         req: ProposalVoteRequest,
         repo_root: Option<&Path>,
     ) -> Result<ProposalVoteOutcome, AppError> {
-        let stance = req.stance.to_ascii_lowercase();
+        // Agents reach for everyday words; map them onto the three stances.
+        let stance = match req.stance.trim().to_ascii_lowercase().as_str() {
+            "yes" | "approve" | "accept" | "support" | "ok" | "+1" => "agree".to_string(),
+            "disagree" | "reject" | "no" | "oppose" | "against" | "-1" => "object".to_string(),
+            "amend" | "alternative" | "counterproposal" => "counter".to_string(),
+            other => other.to_string(),
+        };
         if !matches!(stance.as_str(), "agree" | "counter" | "object") {
             return Err(AppError::InvalidInput(format!(
                 "invalid stance `{stance}`; expected `agree`, `counter`, or `object`"
@@ -4420,7 +4524,8 @@ impl Store {
         }
 
         if stance == "counter" || stance == "object" {
-            p.round += 1;
+            // The last round ends in escalation, not in a round past the limit.
+            p.round = (p.round + 1).min(p.max_rounds.max(1));
         }
 
         let has_disagreement = p
@@ -4888,6 +4993,7 @@ impl Store {
         new_globs: &[String],
         new_intent: Option<&str>,
         stolen_ids: &[String],
+        live_owners: &[String],
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
         let default_ttl = self.config.leases.claim_ttl_seconds.max(1);
@@ -4896,7 +5002,8 @@ impl Store {
             "SELECT id, agent_id, globs_json, exclusions_json, ttl_seconds, created_at, lease_expires_at, ended_at \
              FROM claims \
              WHERE agent_id != ?1 \
-               AND status IN ('expired', 'stolen', 'released') \
+               AND (status IN ('expired', 'stolen') \
+                    OR (status = 'released' AND COALESCE(ended_by, '') != agent_id)) \
                AND takeover_notified_at IS NULL \
                AND COALESCE(ended_at, CASE WHEN created_at >= ?2 THEN created_at ELSE lease_expires_at END) >= ?2",
         )?;
@@ -4923,6 +5030,11 @@ impl Store {
 
         for (cid, owner, globs_json, excl_json, ttl_opt, created_at, lease_exp, ended_opt) in rows {
             if stolen_set.contains(cid.as_str()) {
+                continue;
+            }
+            // An owner who holds the paths again has already been told about the overlap;
+            // "your ended claim was claimed" would read as if they had lost them.
+            if live_owners.contains(&owner) {
                 continue;
             }
             let window_secs = ttl_opt.unwrap_or(default_ttl).max(1800);
@@ -5747,6 +5859,22 @@ impl Store {
             unvoted_props.join(","),
             incoming_reqs.join(",")
         );
+        // Name the requests: a bare count sends the agent looking for something a delta
+        // brief will not show again.
+        let req_names = {
+            let mut shown: Vec<String> = incoming_reqs.iter().take(3).cloned().collect();
+            if incoming_reqs.len() > shown.len() {
+                shown.push(format!("+{} more", incoming_reqs.len() - shown.len()));
+            }
+            shown.join(", ")
+        };
+        let prop_names = {
+            let mut shown: Vec<String> = unvoted_props.iter().take(2).cloned().collect();
+            if unvoted_props.len() > shown.len() {
+                shown.push(format!("+{} more", unvoted_props.len() - shown.len()));
+            }
+            shown.join(", ")
+        };
         let (direct_msgs, unvoted_props, incoming_reqs) =
             (direct_msgs.len(), unvoted_props.len(), incoming_reqs.len());
 
@@ -5756,20 +5884,28 @@ impl Store {
         }
         if unvoted_props > 0 {
             parts.push(format!(
-                "{unvoted_props} open proposal(s) awaiting your vote"
+                "{unvoted_props} open proposal(s) awaiting your vote: {prop_names}"
             ));
         }
+        let only_requests = incoming_reqs > 0 && parts.is_empty();
+        let only_votes = unvoted_props > 0 && direct_msgs == 0;
         if incoming_reqs > 0 {
-            parts.push(format!("{incoming_reqs} incoming request(s)"));
+            parts.push(format!(
+                "{incoming_reqs} open request(s) for you: {req_names}"
+            ));
         }
         if parts.is_empty() {
             Ok(None)
         } else {
+            let next = if only_requests {
+                "do them or close them with parley_task(id, status)"
+            } else if only_votes {
+                "vote with parley_propose(action='vote', proposal_id, stance); parley_brief(mode='full') shows the text"
+            } else {
+                "call parley_brief(mode='delta')"
+            };
             Ok(Some((
-                format!(
-                    "{} (cursor {cursor}/{latest}) — call parley_brief(mode='delta')",
-                    parts.join(", ")
-                ),
+                format!("{} (cursor {cursor}/{latest}) — {next}", parts.join(", ")),
                 identity,
             )))
         }

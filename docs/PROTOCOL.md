@@ -104,11 +104,26 @@ This document specifies the data formats, SQLite schema, durable Markdown format
 
 ### 2.5 `BriefResponse`
 
-Includes `agent_id`, `mode`, `cursor`, `next_cursor`, `estimated_tokens`, `truncated`, `omitted`, `conflicts`, `pinned_facts`, `open_proposals`, `peers`, `unread_messages`, `pending_handoffs`, `incoming_requests`, `tasks`, `facts`, `relevant_docs`, and `reality_warnings` (kinds: `unclaimed_dirty`, `foreign_dirty`, `stale_evidence`, `branch_changed`, `shared_worktree`).
+Includes `agent_id`, `mode`, `cursor`, `next_cursor`, `estimated_tokens`, `truncated`, `omitted`, `conflicts`, `pinned_facts`, `pinned_unchanged`, `open_proposals`, `peers`, `unread_messages`, `pending_handoffs`, `incoming_requests`, `tasks`, `facts`, `relevant_docs`, and `reality_warnings` (kinds: `unclaimed_dirty`, `foreign_dirty`, `stale_evidence`, `branch_changed`, `shared_worktree`).
 
 Live enablement uses marker files `<store_dir>/enabled` or `<store_dir>/disabled`, and branch transitions emit `session.branch_changed` events.
 
 ---
+
+Delta briefs (`mode: "delta"` after the first brief of a session) carry what changed:
+
+- Pinned invariants are listed only when the pinned set differs from what the session was last shown; otherwise `pinned_unchanged` holds their count and the text says they are still in force. A newly pinned fact is a change, so such a brief is never `no_change`.
+- The `shared_worktree` warning is shown once per session and again when the set of sharers changes.
+- Broadcast `request` messages (a proposal waiting for votes, an ask to everyone) travel with the direct messages.
+- Direct messages are placed first and have their own allowance of `delta_max_tokens`, so fixed sections cannot push one to the next call.
+
+In every brief an item appears once:
+
+- An unread question or request that is still open is listed under unread messages with `awaits_reply: true`, not a second time under open questions.
+- The message that announces a proposal is folded into the proposal entry whenever the brief lists proposals, and it stops counting as an open question once the caller has voted or the proposal has closed.
+- The `human` session of `parley watch` is not counted as a session sharing the worktree.
+- A release request is carried by its own section while it is pending; the message that announced it is not repeated and asks nothing once the request is accepted, declined or expired.
+- A path the caller carved out of its own claim (`--accept-release`, `--release-part`) is not reported as a conflict when a peer then claims it.
 
 ## 3. SQLite Schema (`state.db`)
 
@@ -247,4 +262,19 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - Errors set `isError: true`. Text mode returns `error: <message>` plus one `conflict:` line per strict conflict; JSON mode returns `{"error", "exit_code", "conflicts"?}`.
 - `format` is accepted on every tool and is deliberately left out of the tool schemas to keep `tools/list` small.
 - `parley_task` accepts `add` and `update` as aliases of `upsert`.
+- Guessed parameter names are accepted, because harnesses that load schemas on demand let a model call a tool before it has seen the schema: `parley_claim` takes `paths`, `path`, `files`, `file`, `glob` or `patterns` for `globs`; `parley_message` takes `message`, `text` or `content` for `body` and maps the kinds `answer`, `reply`, `response`, `note`, `status` and `update` to `info`; `parley_fact` takes `evidence` as a plain string (a commit hash becomes `kind: "commit"`, anything else `kind: "inspection"` plus a `doc_refs` entry).
+- Every list parameter also accepts a single string or a JSON array serialized into a string.
+- `parley_claim` with `action: "release"` and `claim_id` releases that one claim of the caller; its other claims stay, including ones that overlap it.
+- A proposal waiting for the caller's vote is never omitted from a brief for budget.
+- `parley_message` with `answers` or `reply_to` naming a task id records the id in `refs` instead of failing.
+- A claim granted over a live exclusive claim answers `CONTESTED claim …` instead of `ok claim …`, and the first owner receives one direct `warning` message naming the overlap. Renewals do not repeat it.
+- A proposal the caller has not voted on carries its text (`body`, up to 600 characters) in the brief.
+- The inbox hint names open requests (`1 open request(s) for you: R-1`) and open proposals awaiting the caller's vote, and gives the matching next step.
+- `parley_wait` blocks for at most 50 seconds per call, because MCP clients abort a tool call at about 60 seconds. When the requested `timeout_seconds` is longer and nothing arrived, the result carries `wait_again_seconds` and the text says to call `parley_wait` again. `PARLEY_MCP_WAIT_CAP_SECS` changes the cap. The CLI `parley wait` is not capped.
+- A refused strict claim names what the caller can do next: message the owner, `request_release`, or `force`.
+- `parley_leave` adds `unread_at_leave` (text: `note: you left without reading: …`) when messages, votes or requests for the caller are still unread. After a leave the Stop and Notification hooks stay silent for that session until it joins again.
+- When the two owners of a contested claim work in different worktrees, the warning and the claim result add that the edits will meet in a git merge and advise taking turns.
+- The "your ended claim was claimed" warning is sent for a claim that expired or was taken, not for one its owner released (`release`, `leave`, the end of `with-lock`).
+- A vote accepts everyday words for the three stances: `yes`, `approve`, `accept`, `support`, `ok`, `+1` for `agree`; `disagree`, `reject`, `no`, `oppose`, `against`, `-1` for `object`; `amend`, `alternative`, `counterproposal` for `counter`. A proposal that escalates on its last round keeps `round` equal to `max_rounds`.
+- `initialize.instructions` ends with a one-line list of the parameters of the four most used tools.
 - Resources with `mimeType: application/json` return compact JSON.

@@ -694,7 +694,10 @@ fn auto_join_instructions(
     let instructions = format!(
         "This repository is coordinated with parley and you are registered as `{}`. \
          Call `parley_brief` before exploring or editing, claim files/lanes with `parley_claim` \
-         before editing, and finish with `parley_handoff` + `parley_leave`. {peers_line}{child_line}",
+         before editing, and finish with `parley_handoff` + `parley_leave`. \
+         Parameters: parley_claim(globs:[..], intent); parley_message(body, to, kind, reply_to); \
+         parley_task(id, title, status, owner); parley_handoff(action:\"create\", summary, to, remaining:[..]). \
+         {peers_line}{child_line}",
         me.agent_id
     );
     engine.record_telemetry(crate::telemetry::TelemetryRecord::simple(
@@ -856,8 +859,9 @@ fn call_tool(
     state: &mut McpSessionState,
     store_override: Option<&Path>,
     name: &str,
-    args: Value,
+    mut args: Value,
 ) -> Value {
+    normalize_args(name, &mut args);
     let explicit_agent = opt_str(&args, "agent_id");
     let explicit_harness = opt_str(&args, "harness");
     let workspace_override = opt_str(&args, "workspace");
@@ -970,12 +974,20 @@ fn call_tool(
                     }
                     "release" => {
                         let globs = str_array(&args, "globs");
-                        let ids = engine.release(
-                            agent_override,
-                            harness_override,
-                            if globs.is_empty() { None } else { Some(globs) },
-                            false,
-                        )?;
+                        // `release` + `claim_id` releases that one claim. It does not go
+                        // through the glob match, which would also end the caller's other
+                        // claims that overlap it.
+                        let ids = match opt_str(&args, "claim_id") {
+                            Some(claim_id) if globs.is_empty() => {
+                                engine.release_claim(agent_override, harness_override, &claim_id)?
+                            }
+                            _ => engine.release(
+                                agent_override,
+                                harness_override,
+                                if globs.is_empty() { None } else { Some(globs) },
+                                false,
+                            )?,
+                        };
                         Ok(json!({ "released_ids": ids }))
                     }
                     "release_all" => {
@@ -1270,7 +1282,19 @@ fn call_tool(
                         "cannot pass differing `reply_to` and `answers`".into(),
                     ));
                 }
-                let reply_to = reply_to_arg.or(answers_arg);
+                let mut refs = refs;
+                let mut reply_to = reply_to_arg.or(answers_arg);
+                // Agents answer a request task with `answers: "<task id>"`; that is a
+                // reference to the task, not a reply to a message.
+                if let Some(target) = reply_to.clone() {
+                    let looks_like_seq = target.trim_start_matches('#').parse::<i64>().is_ok();
+                    if !looks_like_seq && engine.store.get_task(&target)?.is_some() {
+                        if !refs.contains(&target) {
+                            refs.push(target);
+                        }
+                        reply_to = None;
+                    }
+                }
                 let msg = engine.send_message_with_corrections(
                     agent_override,
                     harness_override,
@@ -1395,11 +1419,14 @@ fn call_tool(
                     .get("on_handoff")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let timeout = args
+                // MCP clients cut a tool call off at about 60 seconds and the agent then
+                // gets an error instead of the wait result. Answer inside that window and
+                // let the agent call again; the cursor makes consecutive waits seamless.
+                let requested = args
                     .get("timeout_seconds")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(30)
-                    .min(600);
+                    .unwrap_or(30);
+                let timeout = requested.min(mcp_wait_cap_secs());
                 let res = engine.wait(
                     agent_override,
                     harness_override,
@@ -1412,7 +1439,12 @@ fn call_tool(
                 if !res.woke_up {
                     op_signals.insert("wait_timeout".into(), 1);
                 }
-                serde_json::to_value(&res).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
+                let mut val = serde_json::to_value(&res)
+                    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+                if !res.woke_up && requested > timeout {
+                    val["wait_again_seconds"] = json!(requested - timeout);
+                }
+                Ok(val)
             }
             "parley_handoff" => {
                 let action = opt_str(&args, "action").unwrap_or_else(|| "create".to_string());
@@ -1594,6 +1626,11 @@ fn call_tool(
                 let task_id = opt_str(&args, "task_id");
                 let task_status = opt_str(&args, "task_status");
                 let task_note = opt_str(&args, "task_note");
+                // Read before leaving: what the agent walks away from without having read.
+                let unread_at_leave = engine
+                    .inbox_hint(agent_override, harness_override)
+                    .ok()
+                    .flatten();
                 let (agent_id, released) = engine.leave_with_task(
                     agent_override,
                     harness_override,
@@ -1603,14 +1640,18 @@ fn call_tool(
                     task_status.as_deref(),
                     task_note.as_deref(),
                 )?;
-                Ok(json!({
+                let mut left = json!({
                     "agent_id": agent_id,
                     "released_claims": released,
                     "keep_claims": keep_claims,
                     "task_id": task_id,
                     "task_status": task_status,
                     "status": "left"
-                }))
+                });
+                if let Some(hint) = unread_at_leave {
+                    left["unread_at_leave"] = json!(hint);
+                }
+                Ok(left)
             }
             other => Err(AppError::InvalidInput(format!("unknown tool `{other}`"))),
         }?;
@@ -1927,15 +1968,136 @@ fn req_str(v: &Value, key: &str) -> Result<String, AppError> {
     opt_str(v, key).ok_or_else(|| AppError::InvalidInput(format!("missing required `{key}`")))
 }
 
+/// Longest a single `parley_wait` call blocks over MCP (see the handler).
+const MCP_WAIT_CAP_SECS: u64 = 50;
+
+/// The cap in force: `PARLEY_MCP_WAIT_CAP_SECS` overrides it for clients whose tool-call
+/// timeout is not the usual 60 seconds.
+fn mcp_wait_cap_secs() -> u64 {
+    std::env::var("PARLEY_MCP_WAIT_CAP_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(MCP_WAIT_CAP_SECS)
+}
+
 fn str_array(v: &Value, key: &str) -> Vec<String> {
-    v.get(key)
-        .and_then(|x| x.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    v.get(key).map(lenient_str_list).unwrap_or_default()
+}
+
+/// Reads a list of strings the way agents actually send one: a JSON array, a single
+/// string, or an array that was serialized into a string (`"[\"a\",\"b\"]"`).
+fn lenient_str_list(v: &Value) -> Vec<String> {
+    match v {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.starts_with('[') {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(t) {
+                    return arr
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect();
+                }
+            }
+            if t.is_empty() {
+                Vec::new()
+            } else {
+                vec![t.to_string()]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Moves the first alias that is present into `canonical` when `canonical` is absent.
+fn adopt_alias(args: &mut Value, canonical: &str, aliases: &[&str]) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if obj.get(canonical).is_some_and(|v| !v.is_null()) {
+        return;
+    }
+    for alias in aliases {
+        if let Some(v) = obj.remove(*alias) {
+            if !v.is_null() {
+                obj.insert(canonical.to_string(), v);
+                return;
+            }
+        }
+    }
+}
+
+/// Harnesses that load tool schemas on demand let the model make its first call from the
+/// tool name alone, so it guesses parameter names. Rewrite the guesses seen in real
+/// sessions to the canonical parameters instead of failing the call and paying for a retry.
+fn normalize_args(name: &str, args: &mut Value) {
+    match name {
+        "parley_claim" => {
+            adopt_alias(
+                args,
+                "globs",
+                &["paths", "path", "files", "file", "glob", "patterns"],
+            );
+        }
+        "parley_message" => {
+            adopt_alias(args, "body", &["message", "text", "content"]);
+            if let Some(kind) = opt_str(args, "kind") {
+                let canonical = match kind.to_ascii_lowercase().as_str() {
+                    "answer" | "reply" | "response" | "note" | "status" | "update" | "fyi" => {
+                        Some("info")
+                    }
+                    "ask" => Some("question"),
+                    "warn" => Some("warning"),
+                    "block" | "blocked" => Some("blocker"),
+                    _ => None,
+                };
+                if let Some(k) = canonical {
+                    args["kind"] = Value::String(k.to_string());
+                }
+            }
+        }
+        "parley_fact" => {
+            adopt_alias(args, "statement", &["value", "text", "fact"]);
+            // `evidence: "docs/DEV.md"` is a pointer to what was inspected; a bare hash is a commit.
+            if let Some(Value::String(src)) = args.get("evidence").cloned() {
+                let src = src.trim().to_string();
+                let is_sha =
+                    (7..=40).contains(&src.len()) && src.chars().all(|c| c.is_ascii_hexdigit());
+                if is_sha {
+                    args["evidence"] = json!({ "kind": "commit", "commit": src });
+                } else {
+                    args["evidence"] = json!({ "kind": "inspection" });
+                    if !src.is_empty() {
+                        let mut refs = args
+                            .get("doc_refs")
+                            .map(lenient_str_list)
+                            .unwrap_or_default();
+                        if !refs.contains(&src) {
+                            refs.push(src);
+                        }
+                        args["doc_refs"] = json!(refs);
+                    }
+                }
+            }
+        }
+        "parley_task" => {
+            adopt_alias(args, "id", &["task_id"]);
+            adopt_alias(args, "title", &["name", "summary"]);
+        }
+        "parley_handoff" => {
+            adopt_alias(args, "handoff_id", &["id"]);
+            adopt_alias(args, "summary", &["body", "message"]);
+        }
+        "parley_propose" => {
+            adopt_alias(args, "proposal_id", &["id"]);
+            adopt_alias(args, "stance", &["vote"]);
+        }
+        _ => {}
+    }
 }
 
 fn str_or_int_array(v: &Value, key: &str) -> Vec<String> {
@@ -2178,7 +2340,7 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "parley_wait",
-            "description": "Block up to timeout_seconds waiting for a peer reply, proposal update, matching claim release (`watch_globs`), or incoming handoff (`on_handoff`).",
+            "description": "Block up to timeout_seconds (at most 50 per call; call again to keep waiting) for a peer reply, proposal update, matching claim release (`watch_globs`), or incoming handoff (`on_handoff`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

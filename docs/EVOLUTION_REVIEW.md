@@ -39,6 +39,20 @@ Sections 2–4 describe the code as reviewed at `a311085`. Changes made afterwar
 | A1 Compact text over MCP | **Done** | Markdown brief and board, one line per list item, a single text block, no `structuredContent`. JSON on request: `format: "json"` per call or `parley --format json mcp` |
 | A2 One-line acknowledgements | **Done** | `ok claim <id> [exclusive] src/auth/jwt.rs — lease 20m (to 22:43Z)` |
 | A8 Forgiving input (part) | **Done** | `parley_task` accepts `add` and `update`; claim acknowledgements print three `lane:` warnings plus a count |
+| A8 Forgiving input (rest) | **Done** | Guessed parameter names (`paths`, `message`, `kind: "answer"`, string `evidence`), string-encoded lists, release by `claim_id`; a parameter line in `initialize.instructions` |
+| A3 Delta brief carries only changes | **Done** | Unchanged pins and the shared-worktree notice are shown once per session; direct messages come first with their own allowance; a new pin is no longer reported as "no change" |
+| B Leave survives idle notifications | **Done** | The Notification hook ignores a session that has left |
+| Contested claims are loud | **Done** | The claimer reads `CONTESTED claim`, the first owner gets one direct warning; no more "your ended claim" note to an owner who holds the path again |
+| Proposals readable by voters | **Done** | A pending voter gets the proposal text in the brief; broadcast requests are no longer dropped as old broadcasts |
+| `watch` attention | **Done** | Blocked agents lead the peer table and the Needs Attention panel; the human is not listed as a peer and leaves on quit |
+| `doctor` hooks check | **Done** | Recognises user-level hooks from `parley setup` |
+| `parley_wait` fits the MCP timeout | **Done** | One call blocks at most 50 seconds and says how long is left; Claude Code used to abort a longer wait with a tool error |
+| Each item once per brief | **Done** | An open question that is also unread is listed once; a proposal announcement is folded into the proposal entry and closes with the caller's vote; the human is not a worktree sharer |
+| Release requests leave no residue | **Done** | Shown once while pending; after the owner accepts, no stale open question and no conflict with the path just given away |
+| Forgiving votes | **Done** | `disagree`, `reject`, `approve`, `+1` and similar map onto the three stances; escalation shows `round 1/1`, not `2/1` |
+| Leaving is final | **Done** | `parley_leave` names what was left unread; the Stop hook no longer holds a departed agent's turn open; releasing a claim yourself no longer earns a takeover warning |
+| `watch` reads at a glance | **Done** | Agents in named worktrees are shown by worktree (`claude·web`), contested paths appear under Needs Attention, a path is listed once per agent, recipients are shortened like senders |
+| Human actions counted | **Done** | Ratify and handoff accept done in `watch` show up in `parley stats` |
 | B1 Hook output reaches the model | **Done** | `pre-edit` and `pre-tool` reply with `hookSpecificOutput.additionalContext`; `pre-edit --block` replies `permissionDecision: "deny"` (exit 3 never blocked in Claude Code) |
 | B2 Stop hook continues the turn | **Done** | `decision: "block"` for unread messages addressed to the agent, blockers and new incoming requests; honours `stop_hook_active`; `[hooks] stop_continue = false` turns it off |
 | B3 Show each item once | **Done** | Per-agent `hook_marks`, separate from the read cursor; the brief still lists everything |

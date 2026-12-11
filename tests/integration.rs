@@ -6442,7 +6442,12 @@ fn test_blocked_session_notification_hook_preserves_claims_and_clears_on_progres
         .iter()
         .find(|s| s["agent_id"] == "peer-claude")
         .unwrap();
-    assert_eq!(claude_after["status"], "active");
+    // With the 1-second lease of this test a loaded machine can let the session lapse
+    // again before it is read back; what matters is that it is no longer blocked.
+    assert!(
+        matches!(claude_after["status"].as_str(), Some("active" | "stale")),
+        "unblocked by progress: {claude_after}"
+    );
     assert!(claude_after.get("blocked_reason").is_none());
 
     // CLI status --blocked / --unblocked works for non-Claude harnesses too.
@@ -6480,7 +6485,11 @@ fn test_blocked_session_notification_hook_preserves_claims_and_clears_on_progres
         .iter()
         .find(|s| s["agent_id"] == "coord")
         .unwrap();
-    assert_eq!(coord_sess["status"], "active");
+    assert!(
+        matches!(coord_sess["status"].as_str(), Some("active" | "stale")),
+        "unblocked: {coord_sess}"
+    );
+    assert!(coord_sess.get("blocked_reason").is_none());
 
     // Global setup installs the Notification hook in Claude settings and uninstall cleans it.
     let fake_home = dir.path().join("fake-home");
@@ -6707,11 +6716,19 @@ fn test_open_questions_tracked_until_answered_or_acked() {
         .as_i64()
         .unwrap();
 
-    // Even after worker reads & advances cursor via `brief`, both remain tracked in open_questions!
+    // The first brief carries both once: as unread messages flagged `awaits_reply`, not
+    // repeated under open_questions.
     let (c, brief1_s, err) = run_parley(&repo, &["--format", "json", "--agent", "worker", "brief"]);
     assert_eq!(c, 0, "worker brief 1 failed: {err}");
     let brief1: Value = serde_json::from_str(&brief1_s).unwrap();
-    assert_eq!(brief1["open_questions"].as_array().unwrap().len(), 2);
+    let awaiting = brief1["unread_messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["awaits_reply"] == json!(true))
+        .count();
+    assert_eq!(awaiting, 2, "{brief1_s}");
+    assert!(brief1.get("open_questions").is_none(), "{brief1_s}");
 
     // Subsequent full brief STILL shows both open_questions (no longer unread_messages).
     let (c, brief2_md, err) = run_parley(&repo, &["--agent", "worker", "brief"]);
@@ -9690,8 +9707,16 @@ fn test_message_corrections_and_retractions_cli_brief_watch_and_mcp() {
     );
     assert_eq!(c, 0, "bob initial brief failed: {err}");
     let bob_b1: Value = serde_json::from_str(&bob_b1_s).unwrap();
-    assert_eq!(bob_b1["unread_messages"].as_array().unwrap().len(), 3);
-    assert_eq!(bob_b1["open_questions"].as_array().unwrap().len(), 1);
+    let unread = bob_b1["unread_messages"].as_array().unwrap();
+    assert_eq!(unread.len(), 3);
+    assert_eq!(
+        unread
+            .iter()
+            .filter(|m| m["awaits_reply"] == json!(true))
+            .count(),
+        1,
+        "the open question is flagged where it is listed: {bob_b1_s}"
+    );
 
     // Ownership enforcement: Bob cannot correct or retract Alice's messages.
     let (c_bad, _, err_bad) = run_parley(
@@ -9897,6 +9922,15 @@ fn test_message_corrections_and_retractions_cli_brief_watch_and_mcp() {
 /// Sends newline-delimited JSON-RPC requests to a fresh stdio MCP server and returns the
 /// responses keyed by request id.
 fn mcp_session(dir: &Path, server_args: &[&str], requests: &[Value]) -> Vec<Value> {
+    mcp_session_env(dir, server_args, &[], requests)
+}
+
+fn mcp_session_env(
+    dir: &Path,
+    server_args: &[&str],
+    envs: &[(&str, &str)],
+    requests: &[Value],
+) -> Vec<Value> {
     let mut child = Command::new(bin())
         .current_dir(dir)
         .env_remove("PARLEY_AGENT_ID")
@@ -9904,6 +9938,7 @@ fn mcp_session(dir: &Path, server_args: &[&str], requests: &[Value]) -> Vec<Valu
         .env_remove("PARLEY_HARNESS")
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .envs(envs.iter().copied())
         .args(server_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -9995,7 +10030,10 @@ fn test_mcp_tool_results_default_to_compact_text_with_json_opt_in() {
 
     let claim = mcp_text(&text_mode[1]);
     let first = claim.lines().next().unwrap();
-    assert!(first.starts_with("ok claim "), "{claim}");
+    assert!(
+        first.starts_with("CONTESTED claim "),
+        "a claim over a live one must not read as ok: {claim}"
+    );
     assert!(
         first.contains("[exclusive] src/lib.rs — lease 20m (to "),
         "{claim}"
@@ -10481,4 +10519,783 @@ fn test_claude_hook_alerts_fold_corrected_and_retracted_messages() {
     let reply = hook_reply(&out);
     assert_eq!(reply["decision"], "block");
     superseded_gone(reply["reason"].as_str().expect("reason"));
+}
+
+/// Agents whose harness loads tool schemas on demand make the first call from the tool
+/// name alone. The parameter names they guess must work instead of costing a retry.
+#[test]
+fn test_mcp_accepts_guessed_parameter_names() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+
+    let server = ["--agent", "me", "--format", "json", "mcp"];
+    let resps = mcp_session(
+        &repo,
+        &server,
+        &[
+            // `paths` instead of `globs`, sent as a JSON array inside a string.
+            mcp_call(
+                1,
+                "parley_claim",
+                json!({ "paths": "[\"docs/a.md\"]", "reason": "edit" }),
+            ),
+            // `message` instead of `body`, and a kind that is not in the enum.
+            mcp_call(
+                2,
+                "parley_message",
+                json!({ "message": "the answer is 4.7", "kind": "answer" }),
+            ),
+            // Evidence given as a plain pointer.
+            mcp_call(
+                3,
+                "parley_fact",
+                json!({ "key": "k.one", "statement": "s", "evidence": "docs/a.md" }),
+            ),
+            mcp_call(
+                4,
+                "parley_task",
+                json!({ "action": "upsert", "kind": "request", "id": "R-1", "title": "review" }),
+            ),
+            // Answering a request task by its id.
+            mcp_call(
+                5,
+                "parley_message",
+                json!({ "body": "cannot review yet", "answers": "R-1" }),
+            ),
+            mcp_call(6, "parley_claim", json!({ "file": "docs/b.md" })),
+        ],
+    );
+    for resp in &resps {
+        assert_ne!(resp["result"]["isError"], true, "guess rejected: {resp}");
+    }
+    let claim = mcp_json(&resps[0]);
+    assert_eq!(claim["claim"]["globs"][0], "docs/a.md", "{claim}");
+    let fact = mcp_json(&resps[2]);
+    assert_eq!(fact["fact"]["evidence"]["kind"], "inspection", "{fact}");
+    assert_eq!(fact["fact"]["doc_refs"][0], "docs/a.md", "{fact}");
+
+    let (code, log, err) = run_parley(&repo, &["--format", "json", "log"]);
+    assert_eq!(code, 0, "log: {err}");
+    assert!(log.contains("R-1"), "task id kept as a reference: {log}");
+
+    // `release` + `claim_id` releases exactly that claim.
+    let claim_id = claim["claim"]["id"].as_str().expect("claim id").to_string();
+    let resps = mcp_session(
+        &repo,
+        &server,
+        &[
+            mcp_call(
+                1,
+                "parley_claim",
+                json!({ "action": "release", "claim_id": claim_id }),
+            ),
+            mcp_call(
+                2,
+                "parley_claim",
+                json!({ "action": "release", "claim_id": "01NOTACLAIM" }),
+            ),
+        ],
+    );
+    assert_eq!(
+        mcp_json(&resps[0])["released_ids"][0],
+        claim_id.as_str(),
+        "{}",
+        resps[0]
+    );
+    assert_eq!(
+        resps[1]["result"]["isError"], true,
+        "unknown claim id fails"
+    );
+    let st = status_json(&repo);
+    let active: Vec<&str> = st["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["status"] == "active")
+        .filter_map(|c| c["globs"][0].as_str())
+        .collect();
+    assert_eq!(active, vec!["docs/b.md"], "only the other claim remains");
+}
+
+/// A delta brief carries what changed. Pins and the shared-worktree notice are shown once
+/// per session, and a direct message is never pushed to the next call by fixed sections.
+#[test]
+fn test_delta_brief_skips_unchanged_pins_and_never_defers_direct_messages() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+
+    let pin = |key: &str, text: &str| {
+        let (code, _, err) = run_parley(&repo, &["--agent", "peer", "fact", key, text, "--pinned"]);
+        assert_eq!(code, 0, "fact: {err}");
+    };
+    let brief = |mode: &str| {
+        let (code, out, err) = run_parley(&repo, &["--agent", "me", "brief", "--mode", mode]);
+        assert_eq!(code, 0, "brief: {err}");
+        out
+    };
+    let long = "x".repeat(260);
+    pin(
+        "rule.one",
+        &format!("never touch the release branch {long}"),
+    );
+    pin("rule.two", &format!("always run the gate first {long}"));
+
+    let full = brief("full");
+    assert!(
+        full.contains("rule.one") && full.contains("rule.two"),
+        "{full}"
+    );
+
+    // Two direct messages that together exceed the 300-token delta budget once the
+    // pins are counted. Both must arrive in one delta, and the pins must not repeat.
+    peer_msg(&repo, &["--to", "me", &format!("first question {long}")]);
+    peer_msg(&repo, &["--to", "me", &format!("second question {long}")]);
+    let delta = brief("delta");
+    assert!(
+        delta.contains("first question") && delta.contains("second question"),
+        "both direct messages in one delta:\n{delta}"
+    );
+    assert!(!delta.contains("rule.one"), "pins not repeated:\n{delta}");
+    assert!(
+        delta.contains("2 pinned invariant(s) unchanged"),
+        "a one-line reminder stays:\n{delta}"
+    );
+    assert!(!delta.contains("unread remaining"), "{delta}");
+
+    // A new pin brings the section back once.
+    pin("rule.three", "tag before deploying");
+    let delta = brief("delta");
+    assert!(
+        delta.contains("rule.three") && delta.contains("rule.one"),
+        "changed pin set is shown in full:\n{delta}"
+    );
+    peer_msg(&repo, &["--to", "me", "third question"]);
+    let delta = brief("delta");
+    assert!(
+        !delta.contains("rule.three"),
+        "and then not again:\n{delta}"
+    );
+
+    // A full brief always carries them.
+    assert!(brief("full").contains("rule.three"));
+}
+
+/// After `parley_leave` the harness still fires idle notifications. They must not bring
+/// the session back as blocked.
+#[test]
+fn test_notification_hook_does_not_revive_a_session_that_left() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let me = ["--agent", "me", "--harness", "claude-code"];
+    let run = |rest: &[&str]| {
+        let mut args = me.to_vec();
+        args.extend_from_slice(rest);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{rest:?}: {err}");
+        out
+    };
+    let notify = || {
+        let mut args = me.to_vec();
+        args.extend_from_slice(&["hook", "notification"]);
+        let payload = json!({ "notification_type": "idle_prompt", "message": "waiting" });
+        let (code, _, err) = run_hook_with_payload(&repo, &args, &payload);
+        assert_eq!(code, 0, "notification hook: {err}");
+    };
+    let my_status = || {
+        let st = status_json(&repo);
+        st["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["agent_id"] == "me")
+            .map(|s| s["status"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+
+    run(&["brief"]);
+    notify();
+    assert_eq!(my_status(), "blocked", "a live session is marked blocked");
+
+    run(&["leave"]);
+    notify();
+    assert_eq!(my_status(), "left", "a session that left stays left");
+
+    // Coming back works as before.
+    run(&["brief"]);
+    assert_eq!(my_status(), "active");
+    notify();
+    assert_eq!(my_status(), "blocked");
+}
+
+/// A second exclusive claim over a live one is granted (advisory model), but it must be
+/// loud on both sides: the first owner hears about it once, in plain words.
+#[test]
+fn test_contested_claim_warns_the_first_owner_once() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let run = |agent: &str, rest: &[&str]| {
+        let mut args = vec!["--agent", agent];
+        args.extend_from_slice(rest);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{agent} {rest:?}: {err}");
+        out
+    };
+
+    // `first` held the file earlier, let it go, and holds it again now.
+    run("first", &["claim", "docs/plan.md"]);
+    run("first", &["release", "docs/plan.md"]);
+    run(
+        "first",
+        &["claim", "docs/plan.md", "--intent", "rewrite plan"],
+    );
+    run("second", &["claim", "docs/plan.md", "--intent", "fix typo"]);
+    // Renewing the contested claim must not send the warning again.
+    run("second", &["claim", "docs/plan.md", "--intent", "fix typo"]);
+
+    let brief = run("first", &["brief"]);
+    assert_eq!(
+        brief.matches("while you hold an active claim").count(),
+        1,
+        "one warning for the live overlap:\n{brief}"
+    );
+    assert!(
+        brief.contains("`second` claimed [docs/plan.md]") && brief.contains("fix typo"),
+        "{brief}"
+    );
+    assert!(
+        !brief.contains("Your ended claim"),
+        "the released claim is history while the owner holds the path again:\n{brief}"
+    );
+}
+
+/// A proposal reaches a voter once per brief, with its text, and stops being an open
+/// question as soon as the voter has voted.
+#[test]
+fn test_proposal_text_reaches_voter_once_and_closes_with_the_vote() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let run = |agent: &str, rest: &[&str]| {
+        let mut args = vec!["--agent", agent];
+        args.extend_from_slice(rest);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{agent} {rest:?}: {err}");
+        out
+    };
+    run("me", &["brief"]);
+    run(
+        "peer",
+        &[
+            "propose",
+            "create",
+            "--title",
+            "Document every helper script",
+            "--body",
+            "Scripts nobody documents are invisible to the next agent.",
+        ],
+    );
+
+    // Delta: the announcement is the carrier, and it is not dropped as an old broadcast.
+    let delta = run("me", &["brief", "--mode", "delta"]);
+    assert_eq!(
+        delta.matches("invisible to the next agent").count(),
+        1,
+        "proposal text once in a delta:\n{delta}"
+    );
+
+    // Full: the proposal section carries the text; the announcement is not repeated.
+    let full = run("me", &["brief"]);
+    assert!(full.contains("Your vote is pending"), "{full}");
+    assert_eq!(
+        full.matches("invisible to the next agent").count(),
+        1,
+        "proposal text once in a full brief:\n{full}"
+    );
+
+    // The inbox hint names the proposal and says how to vote.
+    let stop = json!({ "hook_event_name": "Stop", "stop_hook_active": true });
+    let (_, out, _) = run_hook_with_payload(
+        &repo,
+        &["--agent", "me", "--harness", "claude-code", "hook", "stop"],
+        &stop,
+    );
+    assert!(
+        out.contains("awaiting your vote: ") && out.contains("parley_propose(action='vote'"),
+        "hint names the proposal and the next step: {out}"
+    );
+
+    let st = status_json(&repo);
+    let pid = st["proposals"][0]["id"].as_str().unwrap().to_string();
+    run("me", &["propose", "vote", &pid, "--stance", "agree"]);
+    let full = run("me", &["brief"]);
+    assert!(
+        !full.contains("Your vote is pending") && !full.contains("Open Questions"),
+        "nothing left to answer after voting:\n{full}"
+    );
+}
+
+/// MCP clients abort a tool call at about a minute, so one `parley_wait` call answers
+/// before that and says how much of the requested timeout is left.
+#[test]
+fn test_mcp_wait_is_capped_per_call_and_says_to_wait_again() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+
+    let started = std::time::Instant::now();
+    let resps = mcp_session_env(
+        &repo,
+        &["--agent", "waiter", "mcp"],
+        &[("PARLEY_MCP_WAIT_CAP_SECS", "1")],
+        &[
+            mcp_call(1, "parley_wait", json!({ "timeout_seconds": 120 })),
+            mcp_call(
+                2,
+                "parley_wait",
+                json!({ "timeout_seconds": 120, "format": "json" }),
+            ),
+            mcp_call(3, "parley_wait", json!({ "timeout_seconds": 1 })),
+        ],
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "three capped waits return quickly, took {:?}",
+        started.elapsed()
+    );
+    let text = mcp_text(&resps[0]);
+    assert!(
+        text.starts_with("timed out") && text.contains("call parley_wait again"),
+        "capped wait tells the agent to continue: {text}"
+    );
+    let val: Value = serde_json::from_str(mcp_text(&resps[1])).unwrap();
+    assert_eq!(val["wait_again_seconds"], json!(119), "{val}");
+    assert!(
+        !mcp_text(&resps[2]).contains("parley_wait again"),
+        "a wait inside the cap is a plain timeout: {}",
+        mcp_text(&resps[2])
+    );
+}
+
+/// The human at `parley watch` is not an editor: it must not show up as a session
+/// sharing the worktree, and a refused strict claim names tools the agent has.
+#[test]
+fn test_human_is_not_a_worktree_sharer_and_strict_refusal_names_mcp_options() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "human",
+            "--harness",
+            "human",
+            "msg",
+            "hello from the human",
+        ],
+    );
+    assert_eq!(code, 0, "human msg: {err}");
+    let (code, out, err) = run_parley(&repo, &["--agent", "solo", "brief"]);
+    assert_eq!(code, 0, "brief: {err}");
+    assert!(
+        !out.contains("shared_worktree"),
+        "a human session is not a worktree sharer:\n{out}"
+    );
+
+    let (code, _, err) = run_parley(&repo, &["--agent", "solo", "claim", "src/a.rs"]);
+    assert_eq!(code, 0, "claim: {err}");
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "other", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_claim",
+            json!({ "globs": ["src/a.rs"], "strict": true }),
+        )],
+    );
+    let text = mcp_text(&resps[0]);
+    assert!(
+        text.contains("request_release") && !text.contains("--force"),
+        "strict refusal names MCP-usable options: {text}"
+    );
+}
+
+/// A release request is shown once while pending, and accepting it leaves neither a
+/// stale open question nor a conflict with the path the owner just gave away.
+#[test]
+fn test_release_request_is_listed_once_and_accepting_it_leaves_no_residue() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let run = |agent: &str, rest: &[&str]| {
+        let mut args = vec!["--agent", agent];
+        args.extend_from_slice(rest);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{agent} {rest:?}: {err}");
+        out
+    };
+    run("owner", &["claim", "src/**", "--intent", "refactor"]);
+    let claim_id = status_json(&repo)["claims"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(
+        "asker",
+        &[
+            "claim",
+            "--request-release",
+            &claim_id,
+            "--reason",
+            "one-line fix",
+            "src/a.rs",
+        ],
+    );
+
+    let pending = run("owner", &["brief"]);
+    assert!(
+        pending.contains("Pending Claim Release Requests"),
+        "{pending}"
+    );
+    assert_eq!(
+        pending.matches("one-line fix").count(),
+        1,
+        "the request is shown once:\n{pending}"
+    );
+    let req_id = pending
+        .split("--accept-release ")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .expect("accept hint names the request id")
+        .to_string();
+
+    run("owner", &["claim", "--accept-release", &req_id]);
+    run("asker", &["claim", "src/a.rs", "--intent", "one-line fix"]);
+
+    let after = run("owner", &["brief"]);
+    assert!(
+        !after.contains("### Conflicts"),
+        "a carved-out path is not a conflict:\n{after}"
+    );
+    assert!(
+        !after.contains("Open Questions") && !after.contains("Release request `"),
+        "an answered release request asks nothing more:\n{after}"
+    );
+}
+
+/// Everyday vote words map onto the three stances, and a proposal that runs out of
+/// rounds escalates without counting a round past its limit.
+#[test]
+fn test_vote_accepts_everyday_stance_words_and_caps_the_round() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "a",
+            "propose",
+            "create",
+            "--title",
+            "Use tabs",
+            "--body",
+            "Tabs everywhere.",
+            "--max-rounds",
+            "1",
+        ],
+    );
+    assert_eq!(code, 0, "create: {err}");
+    let pid = status_json(&repo)["proposals"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (code, out, err) = run_parley(
+        &repo,
+        &[
+            "--agent", "b", "propose", "vote", &pid, "--stance", "disagree",
+        ],
+    );
+    assert_eq!(code, 0, "`disagree` is read as `object`: {err}");
+    assert!(
+        out.contains("[needs_human]") && out.contains("round 1/1"),
+        "escalates at the last round without counting past it: {out}"
+    );
+    let st = status_json(&repo);
+    let votes = st["proposals"][0]["votes"].as_array().unwrap();
+    assert!(
+        votes
+            .iter()
+            .any(|v| v["agent_id"] == "b" && v["stance"] == "object"),
+        "{votes:?}"
+    );
+}
+
+/// Leaving is final for the hooks: the leave result names what was left unread, the
+/// Stop hook does not hold the turn open afterwards, and a path the agent released
+/// itself does not come back as "your ended claim was claimed".
+#[test]
+fn test_leave_reports_unread_and_stays_quiet_afterwards() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let run = |agent: &str, rest: &[&str]| {
+        let mut args = vec!["--agent", agent, "--harness", "claude-code"];
+        args.extend_from_slice(rest);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{agent} {rest:?}: {err}");
+        out
+    };
+    run("me", &["brief"]);
+    run("me", &["claim", "docs/API.md", "--intent", "my section"]);
+    run("peer", &["brief"]);
+    run(
+        "peer",
+        &[
+            "msg",
+            "--to",
+            "me",
+            "--kind",
+            "question",
+            "which field name?",
+        ],
+    );
+
+    // The Stop hook raises the unread question while the agent is in the project.
+    let stop = json!({ "hook_event_name": "Stop", "stop_hook_active": false });
+    let stop_args = ["--agent", "me", "--harness", "claude-code", "hook", "stop"];
+    let (_, before, _) = run_hook_with_payload(&repo, &stop_args, &stop);
+    assert!(
+        before.contains("which field name?"),
+        "live agent is told: {before}"
+    );
+
+    // A second question arrives; the agent leaves without reading it.
+    run(
+        "peer",
+        &[
+            "msg",
+            "--to",
+            "me",
+            "--kind",
+            "question",
+            "and which format?",
+        ],
+    );
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "me", "--harness", "claude-code", "mcp"],
+        &[mcp_call(1, "parley_leave", json!({ "summary": "done" }))],
+    );
+    let left = mcp_text(&resps[0]);
+    assert!(
+        left.starts_with("ok left") && left.contains("you left without reading"),
+        "leave names what was not read: {left}"
+    );
+
+    // After leaving: a third message does not hold the turn open.
+    run(
+        "peer",
+        &["msg", "--to", "me", "--kind", "question", "still there?"],
+    );
+    let (code, after, err) = run_hook_with_payload(&repo, &stop_args, &stop);
+    assert_eq!(code, 0, "stop hook: {err}");
+    assert!(
+        after.trim().is_empty(),
+        "left agent is not pulled back: {after}"
+    );
+
+    // The peer takes the path the agent released by leaving: no takeover warning.
+    run("peer", &["claim", "docs/API.md", "--intent", "my turn"]);
+    let st = status_json(&repo);
+    let msgs = st["recent_messages"]
+        .as_array()
+        .expect("status lists recent messages");
+    assert!(
+        msgs.iter()
+            .any(|m| m["body"].as_str().unwrap_or("").contains("still there?")),
+        "the message list is the real one: {msgs:?}"
+    );
+    assert!(
+        !msgs.iter().any(|m| m["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Your ended claim")),
+        "a voluntary release is not reported as a loss: {msgs:?}"
+    );
+}
+
+/// Two owners of one file in two worktrees will meet in a git merge; both are told to
+/// take turns. Owners sharing a worktree are not given that advice.
+#[test]
+fn test_contested_claim_across_worktrees_advises_taking_turns() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    std::fs::write(repo.join("README.md"), "demo\n").unwrap();
+    for args in [
+        vec!["add", "-A"],
+        vec![
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+        vec!["worktree", "add", "-q", "-b", "side", "../side"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+    let side = repo.parent().unwrap().join("side");
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+
+    let (code, _, err) = run_parley(&repo, &["--agent", "first", "claim", "docs/API.md"]);
+    assert_eq!(code, 0, "first claim: {err}");
+    // Same worktree: contested, without the merge advice.
+    let same = mcp_session(
+        &repo,
+        &["--agent", "second", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_claim",
+            json!({ "globs": ["docs/API.md"] }),
+        )],
+    );
+    let same_text = mcp_text(&same[0]);
+    assert!(same_text.starts_with("CONTESTED claim"), "{same_text}");
+    assert!(!same_text.contains("git merge"), "{same_text}");
+
+    // Another worktree: both the claimer and the first owner are told to take turns.
+    let other = mcp_session(
+        &side,
+        &["--agent", "third", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_claim",
+            json!({ "globs": ["docs/API.md"] }),
+        )],
+    );
+    let other_text = mcp_text(&other[0]);
+    assert!(
+        other_text.starts_with("CONTESTED claim") && other_text.contains("git merge"),
+        "{other_text}"
+    );
+    let (code, brief, err) = run_parley(&repo, &["--agent", "first", "brief"]);
+    assert_eq!(code, 0, "brief: {err}");
+    assert_eq!(
+        brief.matches("whoever edits second merges").count(),
+        1,
+        "only the claim from the other worktree carries the advice:\n{brief}"
+    );
+}
+
+/// Releasing by claim id ends that claim only, not the caller's other claims that
+/// happen to overlap it.
+#[test]
+fn test_mcp_release_by_claim_id_keeps_overlapping_claims() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    for glob in ["src/**", "src/foo.rs"] {
+        let (code, _, err) = run_parley(&repo, &["--agent", "me", "claim", glob]);
+        assert_eq!(code, 0, "claim {glob}: {err}");
+    }
+    let active = |repo: &Path| -> Vec<(String, String)> {
+        status_json(repo)["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["status"] == "active")
+            .map(|c| {
+                (
+                    c["id"].as_str().unwrap().to_string(),
+                    c["globs"][0].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let before = active(&repo);
+    assert_eq!(before.len(), 2, "{before:?}");
+    let narrow = before
+        .iter()
+        .find(|(_, g)| g == "src/foo.rs")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "me", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_claim",
+            json!({ "action": "release", "claim_id": narrow }),
+        )],
+    );
+    assert!(
+        mcp_text(&resps[0]).contains("ok released"),
+        "{}",
+        mcp_text(&resps[0])
+    );
+    let after = active(&repo);
+    assert_eq!(
+        after.iter().map(|(_, g)| g.as_str()).collect::<Vec<_>>(),
+        vec!["src/**"],
+        "the wider claim survives: {after:?}"
+    );
+}
+
+/// A proposal waiting for the caller's vote is never dropped for budget: its
+/// announcement is folded into it, so it is the only place the agent can read it.
+#[test]
+fn test_tight_budget_brief_still_lists_a_proposal_awaiting_the_callers_vote() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "peer",
+            "propose",
+            "create",
+            "--title",
+            "Document every helper script",
+            "--body",
+            "Scripts nobody documents are invisible to the next agent.",
+        ],
+    );
+    assert_eq!(code, 0, "create: {err}");
+    let (code, brief, err) = run_parley(
+        &repo,
+        &["--agent", "me", "brief", "--max-tokens", "40", "--ack"],
+    );
+    assert_eq!(code, 0, "brief: {err}");
+    assert_eq!(
+        brief.matches("invisible to the next agent").count(),
+        1,
+        "the proposal text survives a budget too small for it:\n{brief}"
+    );
 }

@@ -498,6 +498,10 @@ pub struct BriefMessage {
     pub corrected_by: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retracted_by: Option<i64>,
+    /// Set on an unread question or request that is still open, so a brief carries it
+    /// once (under unread messages) instead of repeating it under open questions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaits_reply: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,6 +568,9 @@ pub struct BriefProposal {
     pub author: String,
     pub thread_id: String,
     pub votes_summary: String,
+    /// Proposal text, present only while the caller has not voted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -600,6 +607,9 @@ pub struct BriefResponse {
     pub resource_queues: Vec<ResourceQueueEntry>,
     #[serde(default)]
     pub pinned_facts: Vec<BriefFact>,
+    /// Pinned invariants left out of a delta brief because this session already has them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pinned_unchanged: usize,
     #[serde(default)]
     pub open_proposals: Vec<BriefProposal>,
     pub peers: Vec<PeerSummary>,

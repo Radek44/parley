@@ -758,6 +758,17 @@ impl Engine {
             .release_claims(&agent_id, globs.as_deref(), release_all, self.repo_root())
     }
 
+    /// Releases one claim of the caller by id, leaving its other claims alone.
+    pub fn release_claim(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        claim_id: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let (agent_id, _) = self.identity(agent_override, harness)?;
+        self.store.release_claim_by_id(&agent_id, claim_id)
+    }
+
     pub fn upsert_task_req(
         &self,
         agent_override: Option<&str>,
@@ -1717,10 +1728,13 @@ impl Engine {
         let agents_md_managed = std::fs::read_to_string(root.join("AGENTS.md"))
             .map(|s| s.contains("<!-- parley:start -->"))
             .unwrap_or(false);
+        // Hooks count wherever Claude Code reads them: this repository's settings
+        // (`parley init --hooks`) or the user-level settings (`parley setup`).
+        let repo_hooks = std::fs::read_to_string(root.join(".claude").join("settings.json"))
+            .map(|s| s.contains("parley hook") || s.contains("parley brief"))
+            .unwrap_or(false);
         let claude_hooks_configured =
-            std::fs::read_to_string(root.join(".claude").join("settings.json"))
-                .map(|s| s.contains("parley brief"))
-                .unwrap_or(false);
+            repo_hooks || crate::setup::global_claude_hooks_configured(None);
         let current_build = build_version();
         let sessions = self.store.list_sessions(false).unwrap_or_default();
         let (session_builds, mixed_builds_warning) =

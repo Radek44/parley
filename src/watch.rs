@@ -1,6 +1,6 @@
 use crate::error::AppError;
 use crate::model::{ActionRecord, BoardEntry, Handoff, Message, Proposal, Session, Task};
-use crate::util::path_matches_globs_with_exclusions;
+use crate::util::{globs_overlap_with_exclusions, path_matches_globs_with_exclusions};
 use crate::WatchSnapshot;
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -548,7 +548,21 @@ pub fn run_watch_tui(engine: &crate::Engine, interval_ms: u64) -> Result<(), App
         }
     }
 
+    leave_human(engine);
     Ok(())
+}
+
+/// Acting in the TUI joins a `human` session; closing the TUI ends it.
+fn leave_human(engine: &crate::Engine) {
+    let joined = engine
+        .store
+        .get_session("human")
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.status != "left");
+    if joined {
+        let _ = engine.leave(Some("human"), Some("human"), None);
+    }
 }
 
 /// Runs the multi-repository discovery lobby UI (`parley watch --all`), allowing drilling into any repo.
@@ -580,11 +594,13 @@ pub fn run_watch_all_tui(cwd: &Path, interval_ms: u64) -> Result<(), AppError> {
                     if matches!(key.code, KeyCode::Backspace) {
                         close_repo = true;
                     } else if handle_key(key, engine, snap, state)? {
+                        leave_human(engine);
                         break;
                     }
                 }
             }
             if close_repo {
+                leave_human(engine);
                 active_repo = None;
                 projects = crate::registry::discover_projects(cwd, None, true);
                 lobby_last_refresh = Instant::now();
@@ -1061,6 +1077,7 @@ fn ratify_selected_proposal(
         true,
         false,
     )?;
+    record_human_action(engine, "watch.ratify", "proposals_ratified");
     *snap = engine.watch_snapshot(200, 100)?;
     state.last_refresh = Instant::now();
     if let Some(fact) = outcome.ratified_fact {
@@ -1069,6 +1086,22 @@ fn ratify_selected_proposal(
         state.set_toast(format!("Ratified proposal `{}`", prop_id));
     }
     Ok(())
+}
+
+/// Decisions taken in the TUI count in `parley stats` like the same decisions taken by an agent.
+fn record_human_action(engine: &crate::Engine, op: &str, signal: &str) {
+    engine.record_telemetry(
+        crate::telemetry::TelemetryRecord::simple(
+            "watch",
+            op,
+            Some("human"),
+            Some("human"),
+            0,
+            0,
+            "ok",
+        )
+        .with_signal(signal, 1),
+    );
 }
 
 fn accept_selected_handoff(
@@ -1090,6 +1123,7 @@ fn accept_selected_handoff(
     }
     let hid = handoff.id.clone();
     let _ = engine.accept_handoff(Some("human"), Some("human"), &hid)?;
+    record_human_action(engine, "watch.accept_handoff", "handoffs_accepted");
     *snap = engine.watch_snapshot(200, 100)?;
     state.last_refresh = Instant::now();
     state.set_toast(format!("Accepted handoff `{}`", hid));
@@ -1200,7 +1234,7 @@ fn render_header(
     let active_peers = snap
         .sessions
         .iter()
-        .filter(|s| s.status == "active" || s.status == "stale")
+        .filter(|s| is_agent(s) && (s.status == "active" || s.status == "stale"))
         .count();
     let needs_human = snap
         .proposals
@@ -1437,7 +1471,12 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &
 
     // Top-left: Peers & Claims
     let peers = filtered_sessions(snap, state);
-    let hidden_cnt = snap.sessions.len().saturating_sub(peers.len());
+    let hidden_cnt = snap
+        .sessions
+        .iter()
+        .filter(|s| is_agent(s))
+        .count()
+        .saturating_sub(peers.len());
     let peer_title = if hidden_cnt > 0 {
         format!(
             "Peers & Claims ({} shown, {} hidden [h])",
@@ -1451,19 +1490,31 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &
         .iter()
         .enumerate()
         .map(|(i, s)| {
+            // A path held through two claims of the same agent is listed once.
+            let mut seen_globs: Vec<&str> = Vec::new();
             let claims: Vec<String> = snap
                 .claims
                 .iter()
                 .filter(|c| {
                     c.agent_id == s.agent_id && (c.status == "active" || c.status == "stale")
                 })
-                .map(|c| {
-                    let mode_ch = c.mode.chars().next().unwrap_or('?');
-                    if c.status == "stale" {
-                        format!("{}[{mode_ch} lapsed]", c.globs.join(","))
-                    } else {
-                        format!("{}[{mode_ch}]", c.globs.join(","))
+                .filter_map(|c| {
+                    let fresh: Vec<&str> = c
+                        .globs
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|g| !seen_globs.contains(g))
+                        .collect();
+                    if fresh.is_empty() {
+                        return None;
                     }
+                    seen_globs.extend(fresh.iter().copied());
+                    let mode_ch = c.mode.chars().next().unwrap_or('?');
+                    Some(if c.status == "stale" {
+                        format!("{}[{mode_ch} lapsed]", fresh.join(","))
+                    } else {
+                        format!("{}[{mode_ch}]", fresh.join(","))
+                    })
                 })
                 .collect();
             let claim_text = if claims.is_empty() {
@@ -1511,6 +1562,55 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &
 
     // Top-right: Needs Attention (Proposals, Incoming Requests, Unclaimed Dirty Files, Top 3 Pending Handoffs)
     let mut urgent_lines: Vec<Line<'_>> = Vec::new();
+    // An agent waiting on a permission prompt or on input can only be unblocked by the
+    // person reading this panel, so it is the first thing they see.
+    for sess in snap
+        .sessions
+        .iter()
+        .filter(|s| is_agent(s) && s.status == "blocked")
+    {
+        urgent_lines.push(Line::from(vec![
+            Span::styled(
+                "[BLOCKED] ",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(short_agent_name(&sess.agent_id, &snap.project_id)),
+            Span::styled(
+                format!(
+                    ": {}",
+                    truncate_line(
+                        sess.blocked_reason.as_deref().unwrap_or("waiting on you"),
+                        48
+                    )
+                ),
+                Style::default().fg(Color::Gray),
+            ),
+        ]));
+    }
+    // Two agents holding the same path exclusively will overwrite each other unless one
+    // of them yields; they were told, and so is the person watching.
+    for (paths, owners) in contested_claims(&snap.claims) {
+        urgent_lines.push(Line::from(vec![
+            Span::styled(
+                "[CONTESTED] ",
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(truncate_line(&paths.join(","), 34)),
+            Span::styled(
+                format!(
+                    ": {}",
+                    owners
+                        .iter()
+                        .map(|o| short_agent_name(o, &snap.project_id))
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                ),
+                Style::default().fg(Color::Gray),
+            ),
+        ]));
+    }
     for p in sorted_proposals(&snap.proposals)
         .into_iter()
         .filter(|p| p.status == "needs_human" || p.status == "open")
@@ -2687,14 +2787,23 @@ fn build_threads(messages: &[Message]) -> Vec<ThreadGroup<'_>> {
     groups
 }
 
+/// The person at the TUI gets a `human` session when they act (ratify, message). They are
+/// not a peer of the agents they are watching, so they stay out of the peer table.
+fn is_agent(s: &Session) -> bool {
+    s.harness != "human"
+}
+
 fn sorted_sessions(sessions: &[Session]) -> Vec<&Session> {
-    let mut list: Vec<&Session> = sessions.iter().collect();
+    let mut list: Vec<&Session> = sessions.iter().filter(|s| is_agent(s)).collect();
     list.sort_by_key(|s| {
+        // Blocked agents wait on the person watching, so they lead the table.
         let rank = match s.status.as_str() {
-            "active" => 0,
-            "stale" => 1,
-            "left" => 2,
-            _ => 3,
+            "blocked" => 0,
+            "active" => 1,
+            "stale" => 2,
+            "away" => 3,
+            "left" => 5,
+            _ => 4,
         };
         (rank, std::cmp::Reverse(s.last_seen_at.as_str()))
     });
@@ -2709,7 +2818,7 @@ fn visible_sessions(snap: &WatchSnapshot, show_inactive: bool) -> Vec<&Session> 
     let live: Vec<&Session> = sorted
         .iter()
         .copied()
-        .filter(|s| s.status == "active" || s.status == "stale")
+        .filter(|s| matches!(s.status.as_str(), "active" | "stale" | "blocked" | "away"))
         .collect();
     if live.is_empty() {
         sorted
@@ -2791,8 +2900,11 @@ fn format_message_header_line(m: &Message, project_id: &str) -> Line<'static> {
             .map(|t| {
                 if let Some(rest) = t.strip_prefix('@') {
                     format!("@{}", short_agent_name(rest, project_id))
-                } else {
+                } else if t.starts_with('#') {
                     t.clone()
+                } else {
+                    // A recipient given as a bare agent id reads like the sender does.
+                    short_agent_name(t, project_id)
                 }
             })
             .collect::<Vec<_>>()
@@ -2996,6 +3108,42 @@ fn unclaimed_dirty_files(snap: &WatchSnapshot) -> Vec<String> {
 }
 
 /// Shortens generated `<harness>-<repo_slug>-<4hex>` agent IDs into readable table labels.
+/// Paths that two or more agents hold exclusively at the same time, with their owners.
+/// Resource pools are left out: sharing a pool up to its capacity is what it is for.
+fn contested_claims(claims: &[crate::model::Claim]) -> Vec<(Vec<String>, Vec<String>)> {
+    let live: Vec<&crate::model::Claim> = claims
+        .iter()
+        .filter(|c| c.status == "active" && c.mode == "exclusive")
+        .collect();
+    let mut out: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    for (i, a) in live.iter().enumerate() {
+        for b in live.iter().skip(i + 1) {
+            if a.agent_id == b.agent_id {
+                continue;
+            }
+            let mut overlap =
+                globs_overlap_with_exclusions(&a.globs, &a.exclusions, &b.globs, &b.exclusions);
+            overlap.retain(|g| !g.starts_with("resource:"));
+            if overlap.is_empty() {
+                continue;
+            }
+            overlap.sort();
+            overlap.dedup();
+            match out.iter_mut().find(|(paths, _)| *paths == overlap) {
+                Some((_, owners)) => {
+                    for o in [&a.agent_id, &b.agent_id] {
+                        if !owners.contains(o) {
+                            owners.push(o.clone());
+                        }
+                    }
+                }
+                None => out.push((overlap, vec![a.agent_id.clone(), b.agent_id.clone()])),
+            }
+        }
+    }
+    out
+}
+
 fn short_agent_name(agent_id: &str, project_id: &str) -> String {
     let known = [
         ("claude-code-", "claude"),
@@ -3014,7 +3162,18 @@ fn short_agent_name(agent_id: &str, project_id: &str) -> String {
             if let Some((mid, hash)) = rest.rsplit_once('-') {
                 let is_4hex = hash.len() == 4 && hash.chars().all(|c| c.is_ascii_hexdigit());
                 if is_4hex && (!mid.is_empty() || project_stem.starts_with(mid)) {
-                    return format!("{short_h}·{hash}");
+                    // The middle part is the worktree directory. In the project's main
+                    // checkout it says nothing, so the hash tells sessions apart; in a
+                    // named worktree it is what the human knows the agent by.
+                    if mid.is_empty() || project_stem.starts_with(mid) {
+                        return format!("{short_h}·{hash}");
+                    }
+                    let label = mid
+                        .strip_prefix(project_stem)
+                        .and_then(|rest| rest.strip_prefix('-'))
+                        .filter(|rest| !rest.is_empty())
+                        .unwrap_or(mid);
+                    return format!("{short_h}·{label}");
                 }
             }
         }
@@ -3066,9 +3225,18 @@ mod tests {
             ),
             "antigravity·bf28"
         );
+        // A named worktree is shown by its name, without the project prefix.
         assert_eq!(
             short_agent_name("claude-code-agent-sync-90b0", "parley-38d968cb"),
-            "claude·90b0"
+            "claude·agent-sync"
+        );
+        assert_eq!(
+            short_agent_name("claude-code-untamed-tools-fd4a", "untamed-1c5d5e28"),
+            "claude·tools"
+        );
+        assert_eq!(
+            short_agent_name("claude-code-untamed-1a90", "untamed-1c5d5e28"),
+            "claude·1a90"
         );
         assert_eq!(
             short_agent_name("codex-bridge-layout", "corsairs-gambit-604e3f0c"),
@@ -3077,6 +3245,40 @@ mod tests {
         assert_eq!(
             short_agent_name("antigravity-parley", "parley-38d968cb"),
             "antigravity-parley"
+        );
+    }
+
+    #[test]
+    fn test_contested_claims_pairs_overlapping_exclusive_owners() {
+        let claim = |id: &str, agent: &str, globs: &[&str], mode: &str| crate::model::Claim {
+            id: id.to_string(),
+            agent_id: agent.to_string(),
+            worktree: "/w".to_string(),
+            globs: globs.iter().map(|g| g.to_string()).collect(),
+            exclusions: Vec::new(),
+            mode: mode.to_string(),
+            capacity: None,
+            intent: None,
+            status: "active".to_string(),
+            ttl_seconds: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            lease_expires_at: "2026-01-01T01:00:00Z".to_string(),
+            held_by: None,
+        };
+        let claims = vec![
+            claim("c1", "a", &["docs/API.md", "src/**"], "exclusive"),
+            claim("c2", "b", &["docs/API.md"], "exclusive"),
+            claim("c3", "c", &["web/**"], "exclusive"),
+            claim("c4", "a", &["resource:gpu"], "exclusive"),
+            claim("c5", "b", &["resource:gpu"], "exclusive"),
+            claim("c6", "c", &["docs/API.md"], "shared"),
+        ];
+        assert_eq!(
+            contested_claims(&claims),
+            vec![(
+                vec!["docs/API.md".to_string()],
+                vec!["a".to_string(), "b".to_string()]
+            )]
         );
     }
 

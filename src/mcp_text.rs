@@ -79,9 +79,21 @@ pub fn render_err(payload: &Value) -> String {
 }
 
 fn claim(out: &mut String, rest: &mut Map<String, Value>) {
+    let contested = rest
+        .get("conflicts")
+        .and_then(Value::as_array)
+        .is_some_and(|c| !c.is_empty());
+    let mut my_worktree = String::new();
     if let Some(c) = rest.remove("claim").filter(|v| !v.is_null()) {
+        my_worktree = str_of(&c, "worktree");
+        // A claim granted over someone else's is not "ok": say so before anything else.
+        let verdict = if contested {
+            "CONTESTED claim"
+        } else {
+            "ok claim"
+        };
         let mut line = format!(
-            "ok claim {} [{}] {}",
+            "{verdict} {} [{}] {}",
             str_of(&c, "id"),
             str_of(&c, "mode"),
             join(&c, "globs")
@@ -125,6 +137,23 @@ fn claim(out: &mut String, rest: &mut Map<String, Value>) {
     if let Some(Value::Array(conflicts)) = rest.remove("conflicts") {
         for c in &conflicts {
             push_line(out, &conflict_line(c));
+        }
+        if contested {
+            push_line(
+                out,
+                "next: the owner was told; do not edit the overlap until one of you releases (parley_claim action=release) or pass strict=true to be refused instead",
+            );
+            let other_worktree = !my_worktree.is_empty()
+                && conflicts.iter().any(|c| {
+                    let w = str_of(c, "worktree");
+                    !w.is_empty() && w != my_worktree
+                });
+            if other_worktree {
+                push_line(
+                    out,
+                    "note: the owner works in another worktree, so both edits meet in a git merge; take turns, and whoever edits second merges the first one's branch before editing",
+                );
+            }
         }
     }
     for (key, label) in [
@@ -339,6 +368,11 @@ fn wait(out: &mut String, rest: &mut Map<String, Value>) {
         if !proposals.is_empty() {
             line.push_str(&format!(" ({} proposal(s) still open)", proposals.len()));
         }
+        if let Some(more) = rest.remove("wait_again_seconds").and_then(|v| v.as_u64()) {
+            line.push_str(&format!(
+                " — {more}s of your timeout left: call parley_wait again to keep waiting"
+            ));
+        }
         push_line(out, &line);
     } else {
         let mut line = "woke".to_string();
@@ -437,6 +471,9 @@ fn leave(out: &mut String, rest: &mut Map<String, Value>) {
         }
     }
     push_line(out, &line);
+    if let Some(unread) = take_str(rest, "unread_at_leave") {
+        push_line(out, &format!("note: you left without reading: {unread}"));
+    }
 }
 
 fn discover(out: &mut String, rest: &mut Map<String, Value>) {

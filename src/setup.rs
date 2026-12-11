@@ -767,6 +767,13 @@ pub fn inspect_claude_parley_hooks(path: &Path) -> (String, Vec<String>) {
     (status.to_string(), missing)
 }
 
+/// True when the user-level Claude Code settings carry every parley hook.
+pub fn global_claude_hooks_configured(home_override: Option<&Path>) -> bool {
+    resolve_home_dir(home_override).is_some_and(|home| {
+        inspect_claude_parley_hooks(&home.join(".claude").join("settings.json")).0 == "configured"
+    })
+}
+
 pub fn global_claude_missing_hooks(home_override: Option<&Path>) -> Option<(String, Vec<String>)> {
     let home = resolve_home_dir(home_override)?;
     let claude_detected = home.join(".claude").is_dir() || home.join(".claude.json").is_file();

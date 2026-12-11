@@ -119,36 +119,55 @@ pub fn build_brief_with_meta(
         .collect();
 
     let mut caller_globs = norm_scope.clone();
-    let mut exclusive_conflict_globs = norm_scope;
     for c in &my_claims {
         caller_globs.extend(c.globs.iter().cloned());
-        if c.mode != "shared" {
-            exclusive_conflict_globs.extend(c.globs.iter().cloned());
-        }
     }
     caller_globs.sort();
     caller_globs.dedup();
-    exclusive_conflict_globs.sort();
-    exclusive_conflict_globs.dedup();
 
     // Tier 1a: Active claim conflicts overlapping caller scope or held exclusive claims.
-    let conflicts: Vec<Conflict> = if !exclusive_conflict_globs.is_empty() {
-        store.find_conflicts_for_globs(&req.agent_id, &exclusive_conflict_globs, "exclusive")?
-    } else {
-        Vec::new()
+    // Each own claim is checked with its own carve-outs, so a path the caller released to
+    // a peer (accept-release, release-part) is not reported back as a conflict.
+    let mut conflicts: Vec<Conflict> = Vec::new();
+    let mut add_conflicts = |found: Vec<Conflict>| {
+        for c in found {
+            match conflicts.iter_mut().find(|k| k.claim_id == c.claim_id) {
+                Some(known) => {
+                    for g in c.overlapping_globs {
+                        if !known.overlapping_globs.contains(&g) {
+                            known.overlapping_globs.push(g);
+                        }
+                    }
+                }
+                None => conflicts.push(c),
+            }
+        }
     };
+    if !norm_scope.is_empty() {
+        add_conflicts(store.find_conflicts_for_globs(&req.agent_id, &norm_scope, "exclusive")?);
+    }
+    for c in my_claims.iter().filter(|c| c.mode != "shared") {
+        add_conflicts(store.find_conflicts_for_globs_excluding(
+            &req.agent_id,
+            &c.globs,
+            &c.exclusions,
+            "exclusive",
+        )?);
+    }
 
     // Tier 1b & Tier 5: Partition active facts into pinned invariants (Tier 1) and normal facts (Tier 5).
     let active_facts = store.list_active_facts()?;
     let mut pinned_facts: Vec<BriefFact> = Vec::new();
     let mut unpinned_raw: Vec<(u8, Fact)> = Vec::new();
     let mut cross_peer_pinned_facts = 0usize;
+    let mut pin_ids: Vec<String> = Vec::new();
 
     for f in active_facts {
         if f.pinned {
             if f.author != req.agent_id {
                 cross_peer_pinned_facts += 1;
             }
+            pin_ids.push(f.id.clone());
             pinned_facts.push(BriefFact {
                 key: f.key,
                 statement: f.statement,
@@ -180,8 +199,19 @@ pub fn build_brief_with_meta(
     let open_props_raw = store.list_proposals(true)?;
     let mut tier1_needs_human: Vec<BriefProposal> = Vec::new();
     let mut tier2_proposals: Vec<BriefProposal> = Vec::new();
+    // thread id -> "the caller still has to vote", for every proposal that is still open.
+    let mut open_proposal_threads: BTreeMap<String, bool> = BTreeMap::new();
+    let proposals_listed = mode == "full" || cursor == 0;
     for p in open_props_raw {
-        let bp = to_brief_proposal(&p);
+        open_proposal_threads.insert(
+            p.thread_id.clone(),
+            !p.votes.iter().any(|v| v.agent_id == req.agent_id),
+        );
+        let mut bp = to_brief_proposal(&p);
+        // Whoever still has to vote gets the text they are voting on.
+        if !p.votes.iter().any(|v| v.agent_id == req.agent_id) {
+            bp.body = Some(clip_chars(&p.body, 600));
+        }
         if p.status == "needs_human" {
             tier1_needs_human.push(bp);
         } else if mode == "full" || cursor == 0 {
@@ -211,6 +241,26 @@ pub fn build_brief_with_meta(
             folded_superseded_seqs.push(m.seq);
             continue;
         }
+        // The message that announces a proposal repeats the proposal. Show one of them:
+        // the proposal section when this brief lists proposals, the message otherwise,
+        // and neither once the vote is cast or the proposal is closed.
+        if is_proposal_announcement(&m) {
+            let awaiting_my_vote = m
+                .thread_id
+                .as_ref()
+                .and_then(|t| open_proposal_threads.get(t))
+                .copied();
+            if proposals_listed || awaiting_my_vote != Some(true) {
+                folded_superseded_seqs.push(m.seq);
+                continue;
+            }
+        }
+        // Same for a release request: its own section carries it while it is pending, and
+        // once it is answered or expired the announcement has nothing left to ask.
+        if release_request_announcement_id(&m).is_some() {
+            folded_superseded_seqs.push(m.seq);
+            continue;
+        }
         let directed_to_me = m.to.iter().any(|t| is_direct_target(t, &req.agent_id));
         let updates_already_read = m
             .corrects
@@ -221,7 +271,9 @@ pub fn build_brief_with_meta(
         let bm = to_brief_message(m);
         if (directed_to_me && bm.kind == "blocker") || bm.kind == "intent" {
             tier1_blockers.push(bm);
-        } else if directed_to_me || updates_already_read {
+        } else if directed_to_me || updates_already_read || bm.kind == "request" {
+            // A broadcast request (a proposal waiting for votes, an ask to everyone) needs an
+            // answer, so it travels with the direct messages and is never dropped as old news.
             tier2_direct.push(bm);
         } else {
             tier4_broadcast_raw.push((bm, created_at));
@@ -571,6 +623,22 @@ pub fn build_brief_with_meta(
         lost_claim_ids.push(lost.id);
     }
 
+    // A delta brief repeats the pinned invariants only when the set changed since this
+    // session last saw it; they are otherwise a fixed cost on every call.
+    pin_ids.sort();
+    let pins_fingerprint = format!("{}|{}", caller_session.joined_at, pin_ids.join(","));
+    let mut pinned_unchanged = 0usize;
+    if mode == "delta"
+        && cursor > 0
+        && !pinned_facts.is_empty()
+        && seen_fingerprint(store, &req.agent_id, MARK_BRIEF_PINS)?.as_deref()
+            == Some(pins_fingerprint.as_str())
+    {
+        pinned_unchanged = pinned_facts.len();
+        pinned_facts.clear();
+        cross_peer_pinned_facts = 0;
+    }
+
     // Token-budgeted assembly.
     let max_tokens = req.max_tokens.unwrap_or_else(|| {
         if mode == "delta" {
@@ -590,6 +658,27 @@ pub fn build_brief_with_meta(
         git.is_some(),
     )?);
 
+    // Same for the shared-worktree notice: once per session unless the sharers change.
+    let worktree_fingerprint = ws_warnings
+        .iter()
+        .find(|w| w.kind == "shared_worktree")
+        .map(|w| {
+            format!(
+                "{}|{}",
+                caller_session.joined_at,
+                w.detail.as_deref().unwrap_or_default()
+            )
+        })
+        .unwrap_or_default();
+    if mode == "delta"
+        && cursor > 0
+        && !worktree_fingerprint.is_empty()
+        && seen_fingerprint(store, &req.agent_id, MARK_BRIEF_WORKTREE)?.as_deref()
+            == Some(worktree_fingerprint.as_str())
+    {
+        ws_warnings.retain(|w| w.kind != "shared_worktree");
+    }
+
     let mut delivered_msg_seqs: Vec<i64> = tier1_blockers.iter().map(|m| m.seq).collect();
     delivered_msg_seqs.extend(folded_superseded_seqs);
     let mut omitted_msg_seqs: Vec<i64> = Vec::new();
@@ -602,6 +691,16 @@ pub fn build_brief_with_meta(
             store
                 .list_open_questions(Some(&req.agent_id))?
                 .into_iter()
+                .filter(|m| release_request_announcement_id(m).is_none())
+                .filter(|m| {
+                    !is_proposal_announcement(m)
+                        || (!proposals_listed
+                            && m.thread_id
+                                .as_ref()
+                                .and_then(|t| open_proposal_threads.get(t))
+                                .copied()
+                                == Some(true))
+                })
                 .map(to_brief_message)
                 .collect()
         } else {
@@ -627,6 +726,7 @@ pub fn build_brief_with_meta(
         release_requests,
         resource_queues,
         pinned_facts,
+        pinned_unchanged,
         open_proposals: tier1_needs_human,
         peers: Vec::new(),
         unread_messages: tier1_blockers,
@@ -673,7 +773,26 @@ pub fn build_brief_with_meta(
         + docs_unbounded_tokens
         + all_reality.iter().map(estimate_json_tokens).sum::<usize>();
 
-    // Budgeted workspace warnings right after Tier 1.
+    // Tier 2a: Direct unread messages. They are what a brief is for, so they come first
+    // and carry their own allowance: fixed sections can never push one to the next call.
+    let mut direct_used = 0usize;
+    for msg in tier2_direct {
+        let cost = estimate_json_tokens(&msg);
+        if used_tokens + cost <= max_tokens
+            || direct_used + cost <= max_tokens
+            || resp.unread_messages.is_empty()
+        {
+            delivered_msg_seqs.push(msg.seq);
+            resp.unread_messages.push(msg);
+            used_tokens += cost;
+            direct_used += cost;
+        } else {
+            omitted_msg_seqs.push(msg.seq);
+            *resp.omitted.entry("messages".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    // Budgeted workspace warnings after direct messages.
     for rw in ws_warnings {
         let cost = estimate_json_tokens(&rw);
         if used_tokens + cost <= max_tokens {
@@ -687,23 +806,13 @@ pub fn build_brief_with_meta(
         }
     }
 
-    // Tier 2a: Direct unread messages.
-    for msg in tier2_direct {
-        let cost = estimate_json_tokens(&msg);
-        if used_tokens + cost <= max_tokens || resp.unread_messages.is_empty() {
-            delivered_msg_seqs.push(msg.seq);
-            resp.unread_messages.push(msg);
-            used_tokens += cost;
-        } else {
-            omitted_msg_seqs.push(msg.seq);
-            *resp.omitted.entry("messages".to_string()).or_insert(0) += 1;
-        }
-    }
-
     // Tier 2b: Open proposals.
     for prop in tier2_proposals {
         let cost = estimate_json_tokens(&prop);
-        if used_tokens + cost <= max_tokens {
+        // A proposal waiting for the caller's vote (it carries its text) is never dropped
+        // for budget: its announcement was folded into it, so dropping it here would let
+        // an acknowledged brief pass over a vote the agent was never shown.
+        if used_tokens + cost <= max_tokens || prop.body.is_some() {
             resp.open_proposals.push(prop);
             used_tokens += cost;
         } else {
@@ -749,6 +858,11 @@ pub fn build_brief_with_meta(
 
     // Tier 2f: Unanswered open questions & request messages addressed to caller.
     for q in open_questions_raw {
+        // Already in this brief as an unread message: flag it there, do not repeat it.
+        if let Some(unread) = resp.unread_messages.iter_mut().find(|m| m.seq == q.seq) {
+            unread.awaits_reply = true;
+            continue;
+        }
         let cost = estimate_json_tokens(&q);
         if used_tokens + cost <= max_tokens {
             resp.open_questions.push(q);
@@ -775,6 +889,11 @@ pub fn build_brief_with_meta(
     // Tier 4a: Broadcast / topic messages (newest-first when constrained by budget).
     let mut admitted_broadcasts: Vec<BriefMessage> = Vec::new();
     for msg in tier4_broadcast.into_iter().rev() {
+        // Already listed as an open question in this brief: delivered, not repeated.
+        if resp.open_questions.iter().any(|q| q.seq == msg.seq) {
+            delivered_msg_seqs.push(msg.seq);
+            continue;
+        }
         let cost = estimate_json_tokens(&msg);
         let allow_first = resp.unread_messages.is_empty()
             && admitted_broadcasts.is_empty()
@@ -880,8 +999,11 @@ pub fn build_brief_with_meta(
             .is_none_or(|b| b.changed_since_cursor.is_empty())
         && resp.recent_actions.is_empty()
         && resp.reality_warnings.is_empty();
+    // Pins still present here are new to this session (unchanged ones were dropped above),
+    // so a brief that carries any is never "no change".
     let is_no_change = empty_brief
         && cursor > 0
+        && resp.pinned_facts.is_empty()
         && resp.other_pending_handoffs == 0
         && resp.superseded_handoffs_for_me == 0
         && resp.unread_remaining == 0
@@ -912,6 +1034,18 @@ pub fn build_brief_with_meta(
     };
 
     if req.ack {
+        store.set_hook_mark(
+            &req.agent_id,
+            MARK_BRIEF_PINS,
+            latest_seq,
+            Some(&pins_fingerprint),
+        )?;
+        store.set_hook_mark(
+            &req.agent_id,
+            MARK_BRIEF_WORKTREE,
+            latest_seq,
+            Some(&worktree_fingerprint),
+        )?;
         if !lost_claim_ids.is_empty() {
             store.mark_claim_losses_reported(&lost_claim_ids)?;
         }
@@ -936,6 +1070,40 @@ pub fn build_brief_with_meta(
     Ok((resp, meta))
 }
 
+/// `hook_marks` surfaces remembering which fixed sections a session has already been shown.
+const MARK_BRIEF_PINS: &str = "brief_pins";
+const MARK_BRIEF_WORKTREE: &str = "brief_worktree";
+
+fn seen_fingerprint(
+    store: &Store,
+    agent_id: &str,
+    surface: &str,
+) -> Result<Option<String>, AppError> {
+    Ok(store
+        .hook_mark(agent_id, surface)?
+        .and_then(|(_, fp, _)| fp))
+}
+
+/// The `request` broadcast that `parley_propose create` posts to open the proposal thread.
+fn is_proposal_announcement(m: &Message) -> bool {
+    m.kind == "request"
+        && m.thread_id
+            .as_deref()
+            .is_some_and(|t| t.starts_with("prop-"))
+        && m.body.starts_with("Proposal `")
+}
+
+/// The direct `request` that `parley claim --request-release` sends to the claim owner;
+/// returns the release request id it announces.
+fn release_request_announcement_id(m: &Message) -> Option<&str> {
+    if m.kind != "request" {
+        return None;
+    }
+    let rest = m.body.strip_prefix("Release request `")?;
+    let (id, tail) = rest.split_once('`')?;
+    tail.starts_with(" for claim `").then_some(id)
+}
+
 fn to_brief_proposal(p: &Proposal) -> BriefProposal {
     let summary = p
         .votes
@@ -953,6 +1121,18 @@ fn to_brief_proposal(p: &Proposal) -> BriefProposal {
         author: p.author.clone(),
         thread_id: p.thread_id.clone(),
         votes_summary: summary,
+        body: None,
+    }
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -1046,6 +1226,8 @@ fn workspace_warnings(
         let sharers: Vec<String> = sessions
             .iter()
             .filter(|s| s.agent_id != my_agent_id)
+            // The person at `parley watch` reads; they do not check out or commit.
+            .filter(|s| s.harness != "human")
             .filter(|s| s.status == "active" || s.status == "stale")
             .filter(|s| canonical_str(&s.worktree) == my_canon)
             .map(|s| s.agent_id.clone())
@@ -1233,6 +1415,7 @@ fn to_brief_message(m: Message) -> BriefMessage {
         retracts: m.retracts,
         corrected_by: m.corrected_by,
         retracted_by: m.retracted_by,
+        awaits_reply: false,
     }
 }
 
@@ -1288,6 +1471,11 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         for f in &b.pinned_facts {
             out.push_str(&format!("- [PIN] `{}`: {}\n", f.key, f.statement));
         }
+    } else if b.pinned_unchanged > 0 {
+        out.push_str(&format!(
+            "\n_{} pinned invariant(s) unchanged and still in force._\n",
+            b.pinned_unchanged
+        ));
     }
 
     if !b.conflicts.is_empty() {
@@ -1428,8 +1616,16 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                 m.corrected_by,
                 m.retracted_by,
             );
+            let reply = if m.awaits_reply {
+                format!(
+                    " (open: reply with `parley msg --answers {} ...` or `parley ack {}`)",
+                    m.seq, m.seq
+                )
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "- [#{} {}{}] **{}** -> `{}`: {}{tags}\n",
+                "- [#{} {}{}] **{}** -> `{}`: {}{tags}{reply}\n",
                 m.seq,
                 m.kind,
                 thread_note,
@@ -1457,6 +1653,12 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                 "- `{}` **{}** (round {}/{}, thread `{}`): [{}]\n",
                 p.id, p.title, p.round, p.max_rounds, p.thread_id, p.votes_summary
             ));
+            if let Some(body) = &p.body {
+                out.push_str(&format!(
+                    "  - Your vote is pending. Text: {}\n",
+                    body.replace('\n', " ")
+                ));
+            }
         }
     }
 
