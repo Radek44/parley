@@ -248,3 +248,18 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - `format` is accepted on every tool and is deliberately left out of the tool schemas to keep `tools/list` small.
 - `parley_task` accepts `add` and `update` as aliases of `upsert`.
 - Resources with `mimeType: application/json` return compact JSON.
+
+### 6.2 HTTP Transport (`parley mcp --http <addr>`)
+
+The same tools and resources are served as JSON-RPC 2.0 over HTTP/1.1: `POST /mcp` (or `/`) for requests, `GET /health` for a liveness probe. Responses are JSON only (no SSE). The `Origin` and `Host` checks run on every request before routing, including `GET /health`; the bearer check runs after routing, on `POST /mcp` and `POST /`:
+
+| Check | Applies | Failure |
+|---|---|---|
+| Every `Origin` header is `http(s)://` on a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`, any port). `null` is refused. | Always, with or without a token | `403 {"error":"origin not allowed"}` |
+| Every `Host` header names a loopback host (port optional). A request with no `Host` passes. | Only when no `--auth-token` / `PARLEY_MCP_TOKEN` is set | `403 {"error":"host not allowed"}` |
+| `Authorization: Bearer <token>` matches (constant-time). | `POST` only, when a token is set | `401 {"error":"unauthorized"}` |
+
+- Binding to a non-loopback address without a token is refused at startup.
+- The `Host` check hardens a tokenless loopback server: it refuses DNS-rebinding requests and requests that a tunnel or reverse proxy forwards under its public hostname. It does not stop a proxy configured to rewrite `Host` to `localhost`, so it is not access control. Any client that is not on the same machine needs a token.
+- Without a token, non-loopback names that still reach the machine (`host.docker.internal`, an `/etc/hosts` alias) are refused too. Containers and VMs that call the host need a token.
+- `initialize` returns an `Mcp-Session-Id` header. Requests that omit it share one `default` session, so clients sharing a server should send their session ID, or pass `agent_id` on each call.
