@@ -10482,3 +10482,215 @@ fn test_claude_hook_alerts_fold_corrected_and_retracted_messages() {
     assert_eq!(reply["decision"], "block");
     superseded_gone(reply["reason"].as_str().expect("reason"));
 }
+
+/// Agents whose harness loads tool schemas on demand make the first call from the tool
+/// name alone. The parameter names they guess must work instead of costing a retry.
+#[test]
+fn test_mcp_accepts_guessed_parameter_names() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+
+    let server = ["--agent", "me", "--format", "json", "mcp"];
+    let resps = mcp_session(
+        &repo,
+        &server,
+        &[
+            // `paths` instead of `globs`, sent as a JSON array inside a string.
+            mcp_call(
+                1,
+                "parley_claim",
+                json!({ "paths": "[\"docs/a.md\"]", "reason": "edit" }),
+            ),
+            // `message` instead of `body`, and a kind that is not in the enum.
+            mcp_call(
+                2,
+                "parley_message",
+                json!({ "message": "the answer is 4.7", "kind": "answer" }),
+            ),
+            // Evidence given as a plain pointer.
+            mcp_call(
+                3,
+                "parley_fact",
+                json!({ "key": "k.one", "statement": "s", "evidence": "docs/a.md" }),
+            ),
+            mcp_call(
+                4,
+                "parley_task",
+                json!({ "action": "upsert", "kind": "request", "id": "R-1", "title": "review" }),
+            ),
+            // Answering a request task by its id.
+            mcp_call(
+                5,
+                "parley_message",
+                json!({ "body": "cannot review yet", "answers": "R-1" }),
+            ),
+            mcp_call(6, "parley_claim", json!({ "file": "docs/b.md" })),
+        ],
+    );
+    for resp in &resps {
+        assert_ne!(resp["result"]["isError"], true, "guess rejected: {resp}");
+    }
+    let claim = mcp_json(&resps[0]);
+    assert_eq!(claim["claim"]["globs"][0], "docs/a.md", "{claim}");
+    let fact = mcp_json(&resps[2]);
+    assert_eq!(fact["fact"]["evidence"]["kind"], "inspection", "{fact}");
+    assert_eq!(fact["fact"]["doc_refs"][0], "docs/a.md", "{fact}");
+
+    let (code, log, err) = run_parley(&repo, &["--format", "json", "log"]);
+    assert_eq!(code, 0, "log: {err}");
+    assert!(log.contains("R-1"), "task id kept as a reference: {log}");
+
+    // `release` + `claim_id` releases exactly that claim.
+    let claim_id = claim["claim"]["id"].as_str().expect("claim id").to_string();
+    let resps = mcp_session(
+        &repo,
+        &server,
+        &[
+            mcp_call(
+                1,
+                "parley_claim",
+                json!({ "action": "release", "claim_id": claim_id }),
+            ),
+            mcp_call(
+                2,
+                "parley_claim",
+                json!({ "action": "release", "claim_id": "01NOTACLAIM" }),
+            ),
+        ],
+    );
+    assert_eq!(
+        mcp_json(&resps[0])["released_ids"][0],
+        claim_id.as_str(),
+        "{}",
+        resps[0]
+    );
+    assert_eq!(
+        resps[1]["result"]["isError"], true,
+        "unknown claim id fails"
+    );
+    let st = status_json(&repo);
+    let active: Vec<&str> = st["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["status"] == "active")
+        .filter_map(|c| c["globs"][0].as_str())
+        .collect();
+    assert_eq!(active, vec!["docs/b.md"], "only the other claim remains");
+}
+
+/// A delta brief carries what changed. Pins and the shared-worktree notice are shown once
+/// per session, and a direct message is never pushed to the next call by fixed sections.
+#[test]
+fn test_delta_brief_skips_unchanged_pins_and_never_defers_direct_messages() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+
+    let pin = |key: &str, text: &str| {
+        let (code, _, err) = run_parley(&repo, &["--agent", "peer", "fact", key, text, "--pinned"]);
+        assert_eq!(code, 0, "fact: {err}");
+    };
+    let brief = |mode: &str| {
+        let (code, out, err) = run_parley(&repo, &["--agent", "me", "brief", "--mode", mode]);
+        assert_eq!(code, 0, "brief: {err}");
+        out
+    };
+    let long = "x".repeat(260);
+    pin(
+        "rule.one",
+        &format!("never touch the release branch {long}"),
+    );
+    pin("rule.two", &format!("always run the gate first {long}"));
+
+    let full = brief("full");
+    assert!(
+        full.contains("rule.one") && full.contains("rule.two"),
+        "{full}"
+    );
+
+    // Two direct messages that together exceed the 300-token delta budget once the
+    // pins are counted. Both must arrive in one delta, and the pins must not repeat.
+    peer_msg(&repo, &["--to", "me", &format!("first question {long}")]);
+    peer_msg(&repo, &["--to", "me", &format!("second question {long}")]);
+    let delta = brief("delta");
+    assert!(
+        delta.contains("first question") && delta.contains("second question"),
+        "both direct messages in one delta:\n{delta}"
+    );
+    assert!(!delta.contains("rule.one"), "pins not repeated:\n{delta}");
+    assert!(
+        delta.contains("2 pinned invariant(s) unchanged"),
+        "a one-line reminder stays:\n{delta}"
+    );
+    assert!(!delta.contains("unread remaining"), "{delta}");
+
+    // A new pin brings the section back once.
+    pin("rule.three", "tag before deploying");
+    let delta = brief("delta");
+    assert!(
+        delta.contains("rule.three") && delta.contains("rule.one"),
+        "changed pin set is shown in full:\n{delta}"
+    );
+    peer_msg(&repo, &["--to", "me", "third question"]);
+    let delta = brief("delta");
+    assert!(
+        !delta.contains("rule.three"),
+        "and then not again:\n{delta}"
+    );
+
+    // A full brief always carries them.
+    assert!(brief("full").contains("rule.three"));
+}
+
+/// After `parley_leave` the harness still fires idle notifications. They must not bring
+/// the session back as blocked.
+#[test]
+fn test_notification_hook_does_not_revive_a_session_that_left() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let me = ["--agent", "me", "--harness", "claude-code"];
+    let run = |rest: &[&str]| {
+        let mut args = me.to_vec();
+        args.extend_from_slice(rest);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{rest:?}: {err}");
+        out
+    };
+    let notify = || {
+        let mut args = me.to_vec();
+        args.extend_from_slice(&["hook", "notification"]);
+        let payload = json!({ "notification_type": "idle_prompt", "message": "waiting" });
+        let (code, _, err) = run_hook_with_payload(&repo, &args, &payload);
+        assert_eq!(code, 0, "notification hook: {err}");
+    };
+    let my_status = || {
+        let st = status_json(&repo);
+        st["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["agent_id"] == "me")
+            .map(|s| s["status"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+
+    run(&["brief"]);
+    notify();
+    assert_eq!(my_status(), "blocked", "a live session is marked blocked");
+
+    run(&["leave"]);
+    notify();
+    assert_eq!(my_status(), "left", "a session that left stays left");
+
+    // Coming back works as before.
+    run(&["brief"]);
+    assert_eq!(my_status(), "active");
+    notify();
+    assert_eq!(my_status(), "blocked");
+}

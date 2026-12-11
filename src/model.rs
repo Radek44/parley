@@ -600,6 +600,9 @@ pub struct BriefResponse {
     pub resource_queues: Vec<ResourceQueueEntry>,
     #[serde(default)]
     pub pinned_facts: Vec<BriefFact>,
+    /// Pinned invariants left out of a delta brief because this session already has them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pinned_unchanged: usize,
     #[serde(default)]
     pub open_proposals: Vec<BriefProposal>,
     pub peers: Vec<PeerSummary>,

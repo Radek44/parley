@@ -39,6 +39,9 @@ Sections 2–4 describe the code as reviewed at `a311085`. Changes made afterwar
 | A1 Compact text over MCP | **Done** | Markdown brief and board, one line per list item, a single text block, no `structuredContent`. JSON on request: `format: "json"` per call or `parley --format json mcp` |
 | A2 One-line acknowledgements | **Done** | `ok claim <id> [exclusive] src/auth/jwt.rs — lease 20m (to 22:43Z)` |
 | A8 Forgiving input (part) | **Done** | `parley_task` accepts `add` and `update`; claim acknowledgements print three `lane:` warnings plus a count |
+| A8 Forgiving input (rest) | **Done** | Guessed parameter names (`paths`, `message`, `kind: "answer"`, string `evidence`), string-encoded lists, release by `claim_id`; a parameter line in `initialize.instructions` |
+| A3 Delta brief carries only changes | **Done** | Unchanged pins and the shared-worktree notice are shown once per session; direct messages come first with their own allowance; a new pin is no longer reported as "no change" |
+| B Leave survives idle notifications | **Done** | The Notification hook ignores a session that has left |
 | B1 Hook output reaches the model | **Done** | `pre-edit` and `pre-tool` reply with `hookSpecificOutput.additionalContext`; `pre-edit --block` replies `permissionDecision: "deny"` (exit 3 never blocked in Claude Code) |
 | B2 Stop hook continues the turn | **Done** | `decision: "block"` for unread messages addressed to the agent, blockers and new incoming requests; honours `stop_hook_active`; `[hooks] stop_continue = false` turns it off |
 | B3 Show each item once | **Done** | Per-agent `hook_marks`, separate from the read cursor; the brief still lists everything |

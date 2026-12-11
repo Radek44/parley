@@ -143,12 +143,14 @@ pub fn build_brief_with_meta(
     let mut pinned_facts: Vec<BriefFact> = Vec::new();
     let mut unpinned_raw: Vec<(u8, Fact)> = Vec::new();
     let mut cross_peer_pinned_facts = 0usize;
+    let mut pin_ids: Vec<String> = Vec::new();
 
     for f in active_facts {
         if f.pinned {
             if f.author != req.agent_id {
                 cross_peer_pinned_facts += 1;
             }
+            pin_ids.push(f.id.clone());
             pinned_facts.push(BriefFact {
                 key: f.key,
                 statement: f.statement,
@@ -571,6 +573,22 @@ pub fn build_brief_with_meta(
         lost_claim_ids.push(lost.id);
     }
 
+    // A delta brief repeats the pinned invariants only when the set changed since this
+    // session last saw it; they are otherwise a fixed cost on every call.
+    pin_ids.sort();
+    let pins_fingerprint = format!("{}|{}", caller_session.joined_at, pin_ids.join(","));
+    let mut pinned_unchanged = 0usize;
+    if mode == "delta"
+        && cursor > 0
+        && !pinned_facts.is_empty()
+        && seen_fingerprint(store, &req.agent_id, MARK_BRIEF_PINS)?.as_deref()
+            == Some(pins_fingerprint.as_str())
+    {
+        pinned_unchanged = pinned_facts.len();
+        pinned_facts.clear();
+        cross_peer_pinned_facts = 0;
+    }
+
     // Token-budgeted assembly.
     let max_tokens = req.max_tokens.unwrap_or_else(|| {
         if mode == "delta" {
@@ -589,6 +607,27 @@ pub fn build_brief_with_meta(
         &sessions,
         git.is_some(),
     )?);
+
+    // Same for the shared-worktree notice: once per session unless the sharers change.
+    let worktree_fingerprint = ws_warnings
+        .iter()
+        .find(|w| w.kind == "shared_worktree")
+        .map(|w| {
+            format!(
+                "{}|{}",
+                caller_session.joined_at,
+                w.detail.as_deref().unwrap_or_default()
+            )
+        })
+        .unwrap_or_default();
+    if mode == "delta"
+        && cursor > 0
+        && !worktree_fingerprint.is_empty()
+        && seen_fingerprint(store, &req.agent_id, MARK_BRIEF_WORKTREE)?.as_deref()
+            == Some(worktree_fingerprint.as_str())
+    {
+        ws_warnings.retain(|w| w.kind != "shared_worktree");
+    }
 
     let mut delivered_msg_seqs: Vec<i64> = tier1_blockers.iter().map(|m| m.seq).collect();
     delivered_msg_seqs.extend(folded_superseded_seqs);
@@ -627,6 +666,7 @@ pub fn build_brief_with_meta(
         release_requests,
         resource_queues,
         pinned_facts,
+        pinned_unchanged,
         open_proposals: tier1_needs_human,
         peers: Vec::new(),
         unread_messages: tier1_blockers,
@@ -673,7 +713,26 @@ pub fn build_brief_with_meta(
         + docs_unbounded_tokens
         + all_reality.iter().map(estimate_json_tokens).sum::<usize>();
 
-    // Budgeted workspace warnings right after Tier 1.
+    // Tier 2a: Direct unread messages. They are what a brief is for, so they come first
+    // and carry their own allowance: fixed sections can never push one to the next call.
+    let mut direct_used = 0usize;
+    for msg in tier2_direct {
+        let cost = estimate_json_tokens(&msg);
+        if used_tokens + cost <= max_tokens
+            || direct_used + cost <= max_tokens
+            || resp.unread_messages.is_empty()
+        {
+            delivered_msg_seqs.push(msg.seq);
+            resp.unread_messages.push(msg);
+            used_tokens += cost;
+            direct_used += cost;
+        } else {
+            omitted_msg_seqs.push(msg.seq);
+            *resp.omitted.entry("messages".to_string()).or_insert(0) += 1;
+        }
+    }
+
+    // Budgeted workspace warnings after direct messages.
     for rw in ws_warnings {
         let cost = estimate_json_tokens(&rw);
         if used_tokens + cost <= max_tokens {
@@ -684,19 +743,6 @@ pub fn build_brief_with_meta(
                 .omitted
                 .entry("reality_warnings".to_string())
                 .or_insert(0) += 1;
-        }
-    }
-
-    // Tier 2a: Direct unread messages.
-    for msg in tier2_direct {
-        let cost = estimate_json_tokens(&msg);
-        if used_tokens + cost <= max_tokens || resp.unread_messages.is_empty() {
-            delivered_msg_seqs.push(msg.seq);
-            resp.unread_messages.push(msg);
-            used_tokens += cost;
-        } else {
-            omitted_msg_seqs.push(msg.seq);
-            *resp.omitted.entry("messages".to_string()).or_insert(0) += 1;
         }
     }
 
@@ -880,8 +926,11 @@ pub fn build_brief_with_meta(
             .is_none_or(|b| b.changed_since_cursor.is_empty())
         && resp.recent_actions.is_empty()
         && resp.reality_warnings.is_empty();
+    // Pins still present here are new to this session (unchanged ones were dropped above),
+    // so a brief that carries any is never "no change".
     let is_no_change = empty_brief
         && cursor > 0
+        && resp.pinned_facts.is_empty()
         && resp.other_pending_handoffs == 0
         && resp.superseded_handoffs_for_me == 0
         && resp.unread_remaining == 0
@@ -912,6 +961,18 @@ pub fn build_brief_with_meta(
     };
 
     if req.ack {
+        store.set_hook_mark(
+            &req.agent_id,
+            MARK_BRIEF_PINS,
+            latest_seq,
+            Some(&pins_fingerprint),
+        )?;
+        store.set_hook_mark(
+            &req.agent_id,
+            MARK_BRIEF_WORKTREE,
+            latest_seq,
+            Some(&worktree_fingerprint),
+        )?;
         if !lost_claim_ids.is_empty() {
             store.mark_claim_losses_reported(&lost_claim_ids)?;
         }
@@ -934,6 +995,20 @@ pub fn build_brief_with_meta(
     }
 
     Ok((resp, meta))
+}
+
+/// `hook_marks` surfaces remembering which fixed sections a session has already been shown.
+const MARK_BRIEF_PINS: &str = "brief_pins";
+const MARK_BRIEF_WORKTREE: &str = "brief_worktree";
+
+fn seen_fingerprint(
+    store: &Store,
+    agent_id: &str,
+    surface: &str,
+) -> Result<Option<String>, AppError> {
+    Ok(store
+        .hook_mark(agent_id, surface)?
+        .and_then(|(_, fp, _)| fp))
 }
 
 fn to_brief_proposal(p: &Proposal) -> BriefProposal {
@@ -1288,6 +1363,11 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         for f in &b.pinned_facts {
             out.push_str(&format!("- [PIN] `{}`: {}\n", f.key, f.statement));
         }
+    } else if b.pinned_unchanged > 0 {
+        out.push_str(&format!(
+            "\n_{} pinned invariant(s) unchanged and still in force._\n",
+            b.pinned_unchanged
+        ));
     }
 
     if !b.conflicts.is_empty() {

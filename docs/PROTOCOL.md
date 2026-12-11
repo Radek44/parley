@@ -104,11 +104,17 @@ This document specifies the data formats, SQLite schema, durable Markdown format
 
 ### 2.5 `BriefResponse`
 
-Includes `agent_id`, `mode`, `cursor`, `next_cursor`, `estimated_tokens`, `truncated`, `omitted`, `conflicts`, `pinned_facts`, `open_proposals`, `peers`, `unread_messages`, `pending_handoffs`, `incoming_requests`, `tasks`, `facts`, `relevant_docs`, and `reality_warnings` (kinds: `unclaimed_dirty`, `foreign_dirty`, `stale_evidence`, `branch_changed`, `shared_worktree`).
+Includes `agent_id`, `mode`, `cursor`, `next_cursor`, `estimated_tokens`, `truncated`, `omitted`, `conflicts`, `pinned_facts`, `pinned_unchanged`, `open_proposals`, `peers`, `unread_messages`, `pending_handoffs`, `incoming_requests`, `tasks`, `facts`, `relevant_docs`, and `reality_warnings` (kinds: `unclaimed_dirty`, `foreign_dirty`, `stale_evidence`, `branch_changed`, `shared_worktree`).
 
 Live enablement uses marker files `<store_dir>/enabled` or `<store_dir>/disabled`, and branch transitions emit `session.branch_changed` events.
 
 ---
+
+Delta briefs (`mode: "delta"` after the first brief of a session) carry what changed:
+
+- Pinned invariants are listed only when the pinned set differs from what the session was last shown; otherwise `pinned_unchanged` holds their count and the text says they are still in force. A newly pinned fact is a change, so such a brief is never `no_change`.
+- The `shared_worktree` warning is shown once per session and again when the set of sharers changes.
+- Direct messages are placed first and have their own allowance of `delta_max_tokens`, so fixed sections cannot push one to the next call.
 
 ## 3. SQLite Schema (`state.db`)
 
@@ -247,4 +253,9 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - Errors set `isError: true`. Text mode returns `error: <message>` plus one `conflict:` line per strict conflict; JSON mode returns `{"error", "exit_code", "conflicts"?}`.
 - `format` is accepted on every tool and is deliberately left out of the tool schemas to keep `tools/list` small.
 - `parley_task` accepts `add` and `update` as aliases of `upsert`.
+- Guessed parameter names are accepted, because harnesses that load schemas on demand let a model call a tool before it has seen the schema: `parley_claim` takes `paths`, `path`, `files`, `file`, `glob` or `patterns` for `globs`; `parley_message` takes `message`, `text` or `content` for `body` and maps the kinds `answer`, `reply`, `response`, `note`, `status` and `update` to `info`; `parley_fact` takes `evidence` as a plain string (a commit hash becomes `kind: "commit"`, anything else `kind: "inspection"` plus a `doc_refs` entry).
+- Every list parameter also accepts a single string or a JSON array serialized into a string.
+- `parley_claim` with `action: "release"` and `claim_id` releases that claim of the caller.
+- `parley_message` with `answers` or `reply_to` naming a task id records the id in `refs` instead of failing.
+- `initialize.instructions` ends with a one-line list of the parameters of the four most used tools.
 - Resources with `mimeType: application/json` return compact JSON.

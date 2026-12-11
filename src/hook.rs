@@ -312,6 +312,15 @@ pub fn run_hook_notification(
     };
     let engine = Engine::open_for_cli(cwd, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    // An agent that called `parley_leave` still gets idle notifications from its harness;
+    // those must not bring the session back as "blocked on human".
+    if engine
+        .store
+        .get_session(&agent_id)?
+        .is_some_and(|s| s.status == "left")
+    {
+        return Ok(String::new());
+    }
     let _ = engine.set_blocked(agent, harness, &final_reason)?;
     engine.record_telemetry(TelemetryRecord::simple(
         "hook",
