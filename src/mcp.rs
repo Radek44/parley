@@ -973,29 +973,21 @@ fn call_tool(
                         serde_json::to_value(&r).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
                     }
                     "release" => {
-                        let mut globs = str_array(&args, "globs");
-                        // `release` + `claim_id` means "release that claim of mine".
-                        if globs.is_empty() {
-                            if let Some(claim_id) = opt_str(&args, "claim_id") {
-                                let (me, _) = engine.identity(agent_override, harness_override)?;
-                                let claim = engine
-                                    .store
-                                    .get_claim(&claim_id)?
-                                    .filter(|c| c.agent_id == me && c.status == "active")
-                                    .ok_or_else(|| {
-                                        AppError::InvalidInput(format!(
-                                            "claim `{claim_id}` is not an active claim of yours"
-                                        ))
-                                    })?;
-                                globs = claim.globs;
+                        let globs = str_array(&args, "globs");
+                        // `release` + `claim_id` releases that one claim. It does not go
+                        // through the glob match, which would also end the caller's other
+                        // claims that overlap it.
+                        let ids = match opt_str(&args, "claim_id") {
+                            Some(claim_id) if globs.is_empty() => {
+                                engine.release_claim(agent_override, harness_override, &claim_id)?
                             }
-                        }
-                        let ids = engine.release(
-                            agent_override,
-                            harness_override,
-                            if globs.is_empty() { None } else { Some(globs) },
-                            false,
-                        )?;
+                            _ => engine.release(
+                                agent_override,
+                                harness_override,
+                                if globs.is_empty() { None } else { Some(globs) },
+                                false,
+                            )?,
+                        };
                         Ok(json!({ "released_ids": ids }))
                     }
                     "release_all" => {

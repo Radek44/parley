@@ -11209,3 +11209,93 @@ fn test_contested_claim_across_worktrees_advises_taking_turns() {
         "only the claim from the other worktree carries the advice:\n{brief}"
     );
 }
+
+/// Releasing by claim id ends that claim only, not the caller's other claims that
+/// happen to overlap it.
+#[test]
+fn test_mcp_release_by_claim_id_keeps_overlapping_claims() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    for glob in ["src/**", "src/foo.rs"] {
+        let (code, _, err) = run_parley(&repo, &["--agent", "me", "claim", glob]);
+        assert_eq!(code, 0, "claim {glob}: {err}");
+    }
+    let active = |repo: &Path| -> Vec<(String, String)> {
+        status_json(repo)["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["status"] == "active")
+            .map(|c| {
+                (
+                    c["id"].as_str().unwrap().to_string(),
+                    c["globs"][0].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let before = active(&repo);
+    assert_eq!(before.len(), 2, "{before:?}");
+    let narrow = before
+        .iter()
+        .find(|(_, g)| g == "src/foo.rs")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "me", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_claim",
+            json!({ "action": "release", "claim_id": narrow }),
+        )],
+    );
+    assert!(
+        mcp_text(&resps[0]).contains("ok released"),
+        "{}",
+        mcp_text(&resps[0])
+    );
+    let after = active(&repo);
+    assert_eq!(
+        after.iter().map(|(_, g)| g.as_str()).collect::<Vec<_>>(),
+        vec!["src/**"],
+        "the wider claim survives: {after:?}"
+    );
+}
+
+/// A proposal waiting for the caller's vote is never dropped for budget: its
+/// announcement is folded into it, so it is the only place the agent can read it.
+#[test]
+fn test_tight_budget_brief_still_lists_a_proposal_awaiting_the_callers_vote() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "peer",
+            "propose",
+            "create",
+            "--title",
+            "Document every helper script",
+            "--body",
+            "Scripts nobody documents are invisible to the next agent.",
+        ],
+    );
+    assert_eq!(code, 0, "create: {err}");
+    let (code, brief, err) = run_parley(
+        &repo,
+        &["--agent", "me", "brief", "--max-tokens", "40", "--ack"],
+    );
+    assert_eq!(code, 0, "brief: {err}");
+    assert_eq!(
+        brief.matches("invisible to the next agent").count(),
+        1,
+        "the proposal text survives a budget too small for it:\n{brief}"
+    );
+}

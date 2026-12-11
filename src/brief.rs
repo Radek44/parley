@@ -809,7 +809,10 @@ pub fn build_brief_with_meta(
     // Tier 2b: Open proposals.
     for prop in tier2_proposals {
         let cost = estimate_json_tokens(&prop);
-        if used_tokens + cost <= max_tokens {
+        // A proposal waiting for the caller's vote (it carries its text) is never dropped
+        // for budget: its announcement was folded into it, so dropping it here would let
+        // an acknowledged brief pass over a vote the agent was never shown.
+        if used_tokens + cost <= max_tokens || prop.body.is_some() {
             resp.open_proposals.push(prop);
             used_tokens += cost;
         } else {

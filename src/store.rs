@@ -2424,6 +2424,35 @@ impl Store {
         Ok(released_ids)
     }
 
+    /// Releases exactly one active claim of `agent_id`, named by its id. Other claims of
+    /// the same agent stay, including ones that overlap it (`src/**` next to `src/a.rs`).
+    pub fn release_claim_by_id(
+        &self,
+        agent_id: &str,
+        claim_id: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let claim = self
+            .get_claim(claim_id)?
+            .filter(|c| c.agent_id == agent_id && matches!(c.status.as_str(), "active" | "stale"))
+            .ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "claim `{claim_id}` is not an active claim of yours"
+                ))
+            })?;
+        self.conn.execute(
+            "UPDATE claims SET status = 'released', ended_at = ?2, ended_by = ?3 WHERE id = ?1",
+            params![claim.id, fmt_ts(now_utc()), agent_id],
+        )?;
+        self.append_event(
+            agent_id,
+            "claim.released",
+            Some(&claim.id),
+            &serde_json::json!({ "globs": claim.globs }),
+        )?;
+        let _ = self.notify_next_resource_waiters(&claim.globs);
+        Ok(vec![claim.id])
+    }
+
     fn enqueue_resource_waiter(
         &self,
         resource: &str,

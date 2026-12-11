@@ -758,6 +758,17 @@ impl Engine {
             .release_claims(&agent_id, globs.as_deref(), release_all, self.repo_root())
     }
 
+    /// Releases one claim of the caller by id, leaving its other claims alone.
+    pub fn release_claim(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        claim_id: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let (agent_id, _) = self.identity(agent_override, harness)?;
+        self.store.release_claim_by_id(&agent_id, claim_id)
+    }
+
     pub fn upsert_task_req(
         &self,
         agent_override: Option<&str>,
