@@ -46,6 +46,9 @@ Sections 2–4 describe the code as reviewed at `a311085`. Changes made afterwar
 | Proposals readable by voters | **Done** | A pending voter gets the proposal text in the brief; broadcast requests are no longer dropped as old broadcasts |
 | `watch` attention | **Done** | Blocked agents lead the peer table and the Needs Attention panel; the human is not listed as a peer and leaves on quit |
 | `doctor` hooks check | **Done** | Recognises user-level hooks from `parley setup` |
+| `parley_wait` fits the MCP timeout | **Done** | One call blocks at most 50 seconds and says how long is left; Claude Code used to abort a longer wait with a tool error |
+| Each item once per brief | **Done** | An open question that is also unread is listed once; a proposal announcement is folded into the proposal entry and closes with the caller's vote; the human is not a worktree sharer |
+| Human actions counted | **Done** | Ratify and handoff accept done in `watch` show up in `parley stats` |
 | B1 Hook output reaches the model | **Done** | `pre-edit` and `pre-tool` reply with `hookSpecificOutput.additionalContext`; `pre-edit --block` replies `permissionDecision: "deny"` (exit 3 never blocked in Claude Code) |
 | B2 Stop hook continues the turn | **Done** | `decision: "block"` for unread messages addressed to the agent, blockers and new incoming requests; honours `stop_hook_active`; `[hooks] stop_continue = false` turns it off |
 | B3 Show each item once | **Done** | Per-agent `hook_marks`, separate from the read cursor; the brief still lists everything |

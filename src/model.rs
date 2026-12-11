@@ -498,6 +498,10 @@ pub struct BriefMessage {
     pub corrected_by: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retracted_by: Option<i64>,
+    /// Set on an unread question or request that is still open, so a brief carries it
+    /// once (under unread messages) instead of repeating it under open questions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaits_reply: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

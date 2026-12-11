@@ -355,6 +355,11 @@ fn wait(out: &mut String, rest: &mut Map<String, Value>) {
         if !proposals.is_empty() {
             line.push_str(&format!(" ({} proposal(s) still open)", proposals.len()));
         }
+        if let Some(more) = rest.remove("wait_again_seconds").and_then(|v| v.as_u64()) {
+            line.push_str(&format!(
+                " — {more}s of your timeout left: call parley_wait again to keep waiting"
+            ));
+        }
         push_line(out, &line);
     } else {
         let mut line = "woke".to_string();

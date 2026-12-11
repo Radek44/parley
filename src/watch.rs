@@ -1077,6 +1077,7 @@ fn ratify_selected_proposal(
         true,
         false,
     )?;
+    record_human_action(engine, "watch.ratify", "proposals_ratified");
     *snap = engine.watch_snapshot(200, 100)?;
     state.last_refresh = Instant::now();
     if let Some(fact) = outcome.ratified_fact {
@@ -1085,6 +1086,22 @@ fn ratify_selected_proposal(
         state.set_toast(format!("Ratified proposal `{}`", prop_id));
     }
     Ok(())
+}
+
+/// Decisions taken in the TUI count in `parley stats` like the same decisions taken by an agent.
+fn record_human_action(engine: &crate::Engine, op: &str, signal: &str) {
+    engine.record_telemetry(
+        crate::telemetry::TelemetryRecord::simple(
+            "watch",
+            op,
+            Some("human"),
+            Some("human"),
+            0,
+            0,
+            "ok",
+        )
+        .with_signal(signal, 1),
+    );
 }
 
 fn accept_selected_handoff(
@@ -1106,6 +1123,7 @@ fn accept_selected_handoff(
     }
     let hid = handoff.id.clone();
     let _ = engine.accept_handoff(Some("human"), Some("human"), &hid)?;
+    record_human_action(engine, "watch.accept_handoff", "handoffs_accepted");
     *snap = engine.watch_snapshot(200, 100)?;
     state.last_refresh = Instant::now();
     state.set_toast(format!("Accepted handoff `{}`", hid));

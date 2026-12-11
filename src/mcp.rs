@@ -1427,11 +1427,14 @@ fn call_tool(
                     .get("on_handoff")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let timeout = args
+                // MCP clients cut a tool call off at about 60 seconds and the agent then
+                // gets an error instead of the wait result. Answer inside that window and
+                // let the agent call again; the cursor makes consecutive waits seamless.
+                let requested = args
                     .get("timeout_seconds")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(30)
-                    .min(600);
+                    .unwrap_or(30);
+                let timeout = requested.min(mcp_wait_cap_secs());
                 let res = engine.wait(
                     agent_override,
                     harness_override,
@@ -1444,7 +1447,12 @@ fn call_tool(
                 if !res.woke_up {
                     op_signals.insert("wait_timeout".into(), 1);
                 }
-                serde_json::to_value(&res).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
+                let mut val = serde_json::to_value(&res)
+                    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+                if !res.woke_up && requested > timeout {
+                    val["wait_again_seconds"] = json!(requested - timeout);
+                }
+                Ok(val)
             }
             "parley_handoff" => {
                 let action = opt_str(&args, "action").unwrap_or_else(|| "create".to_string());
@@ -1959,6 +1967,19 @@ fn req_str(v: &Value, key: &str) -> Result<String, AppError> {
     opt_str(v, key).ok_or_else(|| AppError::InvalidInput(format!("missing required `{key}`")))
 }
 
+/// Longest a single `parley_wait` call blocks over MCP (see the handler).
+const MCP_WAIT_CAP_SECS: u64 = 50;
+
+/// The cap in force: `PARLEY_MCP_WAIT_CAP_SECS` overrides it for clients whose tool-call
+/// timeout is not the usual 60 seconds.
+fn mcp_wait_cap_secs() -> u64 {
+    std::env::var("PARLEY_MCP_WAIT_CAP_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(MCP_WAIT_CAP_SECS)
+}
+
 fn str_array(v: &Value, key: &str) -> Vec<String> {
     v.get(key).map(lenient_str_list).unwrap_or_default()
 }
@@ -2318,7 +2339,7 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "parley_wait",
-            "description": "Block up to timeout_seconds waiting for a peer reply, proposal update, matching claim release (`watch_globs`), or incoming handoff (`on_handoff`).",
+            "description": "Block up to timeout_seconds (at most 50 per call; call again to keep waiting) for a peer reply, proposal update, matching claim release (`watch_globs`), or incoming handoff (`on_handoff`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

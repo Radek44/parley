@@ -182,7 +182,14 @@ pub fn build_brief_with_meta(
     let open_props_raw = store.list_proposals(true)?;
     let mut tier1_needs_human: Vec<BriefProposal> = Vec::new();
     let mut tier2_proposals: Vec<BriefProposal> = Vec::new();
+    // thread id -> "the caller still has to vote", for every proposal that is still open.
+    let mut open_proposal_threads: BTreeMap<String, bool> = BTreeMap::new();
+    let proposals_listed = mode == "full" || cursor == 0;
     for p in open_props_raw {
+        open_proposal_threads.insert(
+            p.thread_id.clone(),
+            !p.votes.iter().any(|v| v.agent_id == req.agent_id),
+        );
         let mut bp = to_brief_proposal(&p);
         // Whoever still has to vote gets the text they are voting on.
         if !p.votes.iter().any(|v| v.agent_id == req.agent_id) {
@@ -216,6 +223,20 @@ pub fn build_brief_with_meta(
         {
             folded_superseded_seqs.push(m.seq);
             continue;
+        }
+        // The message that announces a proposal repeats the proposal. Show one of them:
+        // the proposal section when this brief lists proposals, the message otherwise,
+        // and neither once the vote is cast or the proposal is closed.
+        if is_proposal_announcement(&m) {
+            let awaiting_my_vote = m
+                .thread_id
+                .as_ref()
+                .and_then(|t| open_proposal_threads.get(t))
+                .copied();
+            if proposals_listed || awaiting_my_vote != Some(true) {
+                folded_superseded_seqs.push(m.seq);
+                continue;
+            }
         }
         let directed_to_me = m.to.iter().any(|t| is_direct_target(t, &req.agent_id));
         let updates_already_read = m
@@ -647,6 +668,15 @@ pub fn build_brief_with_meta(
             store
                 .list_open_questions(Some(&req.agent_id))?
                 .into_iter()
+                .filter(|m| {
+                    !is_proposal_announcement(m)
+                        || (!proposals_listed
+                            && m.thread_id
+                                .as_ref()
+                                .and_then(|t| open_proposal_threads.get(t))
+                                .copied()
+                                == Some(true))
+                })
                 .map(to_brief_message)
                 .collect()
         } else {
@@ -801,6 +831,11 @@ pub fn build_brief_with_meta(
 
     // Tier 2f: Unanswered open questions & request messages addressed to caller.
     for q in open_questions_raw {
+        // Already in this brief as an unread message: flag it there, do not repeat it.
+        if let Some(unread) = resp.unread_messages.iter_mut().find(|m| m.seq == q.seq) {
+            unread.awaits_reply = true;
+            continue;
+        }
         let cost = estimate_json_tokens(&q);
         if used_tokens + cost <= max_tokens {
             resp.open_questions.push(q);
@@ -827,6 +862,11 @@ pub fn build_brief_with_meta(
     // Tier 4a: Broadcast / topic messages (newest-first when constrained by budget).
     let mut admitted_broadcasts: Vec<BriefMessage> = Vec::new();
     for msg in tier4_broadcast.into_iter().rev() {
+        // Already listed as an open question in this brief: delivered, not repeated.
+        if resp.open_questions.iter().any(|q| q.seq == msg.seq) {
+            delivered_msg_seqs.push(msg.seq);
+            continue;
+        }
         let cost = estimate_json_tokens(&msg);
         let allow_first = resp.unread_messages.is_empty()
             && admitted_broadcasts.is_empty()
@@ -1017,6 +1057,15 @@ fn seen_fingerprint(
         .and_then(|(_, fp, _)| fp))
 }
 
+/// The `request` broadcast that `parley_propose create` posts to open the proposal thread.
+fn is_proposal_announcement(m: &Message) -> bool {
+    m.kind == "request"
+        && m.thread_id
+            .as_deref()
+            .is_some_and(|t| t.starts_with("prop-"))
+        && m.body.starts_with("Proposal `")
+}
+
 fn to_brief_proposal(p: &Proposal) -> BriefProposal {
     let summary = p
         .votes
@@ -1139,6 +1188,8 @@ fn workspace_warnings(
         let sharers: Vec<String> = sessions
             .iter()
             .filter(|s| s.agent_id != my_agent_id)
+            // The person at `parley watch` reads; they do not check out or commit.
+            .filter(|s| s.harness != "human")
             .filter(|s| s.status == "active" || s.status == "stale")
             .filter(|s| canonical_str(&s.worktree) == my_canon)
             .map(|s| s.agent_id.clone())
@@ -1326,6 +1377,7 @@ fn to_brief_message(m: Message) -> BriefMessage {
         retracts: m.retracts,
         corrected_by: m.corrected_by,
         retracted_by: m.retracted_by,
+        awaits_reply: false,
     }
 }
 
@@ -1526,8 +1578,16 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                 m.corrected_by,
                 m.retracted_by,
             );
+            let reply = if m.awaits_reply {
+                format!(
+                    " (open: reply with `parley msg --answers {} ...` or `parley ack {}`)",
+                    m.seq, m.seq
+                )
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "- [#{} {}{}] **{}** -> `{}`: {}{tags}\n",
+                "- [#{} {}{}] **{}** -> `{}`: {}{tags}{reply}\n",
                 m.seq,
                 m.kind,
                 thread_note,

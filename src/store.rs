@@ -1995,7 +1995,7 @@ impl Store {
         if strict && !req.force && has_blocking {
             return Err(AppError::StrictConflict {
                 message: format!(
-                    "strict claim rejected: overlaps with {} active claim(s); pass --force to override",
+                    "strict claim rejected: overlaps with {} active claim(s); message the owner, ask with request_release, or force to take over",
                     conflicts.len()
                 ),
                 conflicts,
@@ -5805,6 +5805,13 @@ impl Store {
             }
             shown.join(", ")
         };
+        let prop_names = {
+            let mut shown: Vec<String> = unvoted_props.iter().take(2).cloned().collect();
+            if unvoted_props.len() > shown.len() {
+                shown.push(format!("+{} more", unvoted_props.len() - shown.len()));
+            }
+            shown.join(", ")
+        };
         let (direct_msgs, unvoted_props, incoming_reqs) =
             (direct_msgs.len(), unvoted_props.len(), incoming_reqs.len());
 
@@ -5814,10 +5821,11 @@ impl Store {
         }
         if unvoted_props > 0 {
             parts.push(format!(
-                "{unvoted_props} open proposal(s) awaiting your vote"
+                "{unvoted_props} open proposal(s) awaiting your vote: {prop_names}"
             ));
         }
         let only_requests = incoming_reqs > 0 && parts.is_empty();
+        let only_votes = unvoted_props > 0 && direct_msgs == 0;
         if incoming_reqs > 0 {
             parts.push(format!(
                 "{incoming_reqs} open request(s) for you: {req_names}"
@@ -5828,6 +5836,8 @@ impl Store {
         } else {
             let next = if only_requests {
                 "do them or close them with parley_task(id, status)"
+            } else if only_votes {
+                "vote with parley_propose(action='vote', proposal_id, stance); parley_brief(mode='full') shows the text"
             } else {
                 "call parley_brief(mode='delta')"
             };

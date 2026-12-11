@@ -117,6 +117,12 @@ Delta briefs (`mode: "delta"` after the first brief of a session) carry what cha
 - Broadcast `request` messages (a proposal waiting for votes, an ask to everyone) travel with the direct messages.
 - Direct messages are placed first and have their own allowance of `delta_max_tokens`, so fixed sections cannot push one to the next call.
 
+In every brief an item appears once:
+
+- An unread question or request that is still open is listed under unread messages with `awaits_reply: true`, not a second time under open questions.
+- The message that announces a proposal is folded into the proposal entry whenever the brief lists proposals, and it stops counting as an open question once the caller has voted or the proposal has closed.
+- The `human` session of `parley watch` is not counted as a session sharing the worktree.
+
 ## 3. SQLite Schema (`state.db`)
 
 Core tables:
@@ -260,6 +266,8 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - `parley_message` with `answers` or `reply_to` naming a task id records the id in `refs` instead of failing.
 - A claim granted over a live exclusive claim answers `CONTESTED claim …` instead of `ok claim …`, and the first owner receives one direct `warning` message naming the overlap. Renewals do not repeat it.
 - A proposal the caller has not voted on carries its text (`body`, up to 600 characters) in the brief.
-- The inbox hint names open requests (`1 open request(s) for you: R-1`).
+- The inbox hint names open requests (`1 open request(s) for you: R-1`) and open proposals awaiting the caller's vote, and gives the matching next step.
+- `parley_wait` blocks for at most 50 seconds per call, because MCP clients abort a tool call at about 60 seconds. When the requested `timeout_seconds` is longer and nothing arrived, the result carries `wait_again_seconds` and the text says to call `parley_wait` again. `PARLEY_MCP_WAIT_CAP_SECS` changes the cap. The CLI `parley wait` is not capped.
+- A refused strict claim names what the caller can do next: message the owner, `request_release`, or `force`.
 - `initialize.instructions` ends with a one-line list of the parameters of the four most used tools.
 - Resources with `mimeType: application/json` return compact JSON.
