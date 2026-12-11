@@ -548,7 +548,21 @@ pub fn run_watch_tui(engine: &crate::Engine, interval_ms: u64) -> Result<(), App
         }
     }
 
+    leave_human(engine);
     Ok(())
+}
+
+/// Acting in the TUI joins a `human` session; closing the TUI ends it.
+fn leave_human(engine: &crate::Engine) {
+    let joined = engine
+        .store
+        .get_session("human")
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.status != "left");
+    if joined {
+        let _ = engine.leave(Some("human"), Some("human"), None);
+    }
 }
 
 /// Runs the multi-repository discovery lobby UI (`parley watch --all`), allowing drilling into any repo.
@@ -580,11 +594,13 @@ pub fn run_watch_all_tui(cwd: &Path, interval_ms: u64) -> Result<(), AppError> {
                     if matches!(key.code, KeyCode::Backspace) {
                         close_repo = true;
                     } else if handle_key(key, engine, snap, state)? {
+                        leave_human(engine);
                         break;
                     }
                 }
             }
             if close_repo {
+                leave_human(engine);
                 active_repo = None;
                 projects = crate::registry::discover_projects(cwd, None, true);
                 lobby_last_refresh = Instant::now();
@@ -1200,7 +1216,7 @@ fn render_header(
     let active_peers = snap
         .sessions
         .iter()
-        .filter(|s| s.status == "active" || s.status == "stale")
+        .filter(|s| is_agent(s) && (s.status == "active" || s.status == "stale"))
         .count();
     let needs_human = snap
         .proposals
@@ -1437,7 +1453,12 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &
 
     // Top-left: Peers & Claims
     let peers = filtered_sessions(snap, state);
-    let hidden_cnt = snap.sessions.len().saturating_sub(peers.len());
+    let hidden_cnt = snap
+        .sessions
+        .iter()
+        .filter(|s| is_agent(s))
+        .count()
+        .saturating_sub(peers.len());
     let peer_title = if hidden_cnt > 0 {
         format!(
             "Peers & Claims ({} shown, {} hidden [h])",
@@ -1511,6 +1532,31 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &
 
     // Top-right: Needs Attention (Proposals, Incoming Requests, Unclaimed Dirty Files, Top 3 Pending Handoffs)
     let mut urgent_lines: Vec<Line<'_>> = Vec::new();
+    // An agent waiting on a permission prompt or on input can only be unblocked by the
+    // person reading this panel, so it is the first thing they see.
+    for sess in snap
+        .sessions
+        .iter()
+        .filter(|s| is_agent(s) && s.status == "blocked")
+    {
+        urgent_lines.push(Line::from(vec![
+            Span::styled(
+                "[BLOCKED] ",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(short_agent_name(&sess.agent_id, &snap.project_id)),
+            Span::styled(
+                format!(
+                    ": {}",
+                    truncate_line(
+                        sess.blocked_reason.as_deref().unwrap_or("waiting on you"),
+                        48
+                    )
+                ),
+                Style::default().fg(Color::Gray),
+            ),
+        ]));
+    }
     for p in sorted_proposals(&snap.proposals)
         .into_iter()
         .filter(|p| p.status == "needs_human" || p.status == "open")
@@ -2687,14 +2733,23 @@ fn build_threads(messages: &[Message]) -> Vec<ThreadGroup<'_>> {
     groups
 }
 
+/// The person at the TUI gets a `human` session when they act (ratify, message). They are
+/// not a peer of the agents they are watching, so they stay out of the peer table.
+fn is_agent(s: &Session) -> bool {
+    s.harness != "human"
+}
+
 fn sorted_sessions(sessions: &[Session]) -> Vec<&Session> {
-    let mut list: Vec<&Session> = sessions.iter().collect();
+    let mut list: Vec<&Session> = sessions.iter().filter(|s| is_agent(s)).collect();
     list.sort_by_key(|s| {
+        // Blocked agents wait on the person watching, so they lead the table.
         let rank = match s.status.as_str() {
-            "active" => 0,
-            "stale" => 1,
-            "left" => 2,
-            _ => 3,
+            "blocked" => 0,
+            "active" => 1,
+            "stale" => 2,
+            "away" => 3,
+            "left" => 5,
+            _ => 4,
         };
         (rank, std::cmp::Reverse(s.last_seen_at.as_str()))
     });
@@ -2709,7 +2764,7 @@ fn visible_sessions(snap: &WatchSnapshot, show_inactive: bool) -> Vec<&Session> 
     let live: Vec<&Session> = sorted
         .iter()
         .copied()
-        .filter(|s| s.status == "active" || s.status == "stale")
+        .filter(|s| matches!(s.status.as_str(), "active" | "stale" | "blocked" | "away"))
         .collect();
     if live.is_empty() {
         sorted

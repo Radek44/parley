@@ -114,6 +114,7 @@ Delta briefs (`mode: "delta"` after the first brief of a session) carry what cha
 
 - Pinned invariants are listed only when the pinned set differs from what the session was last shown; otherwise `pinned_unchanged` holds their count and the text says they are still in force. A newly pinned fact is a change, so such a brief is never `no_change`.
 - The `shared_worktree` warning is shown once per session and again when the set of sharers changes.
+- Broadcast `request` messages (a proposal waiting for votes, an ask to everyone) travel with the direct messages.
 - Direct messages are placed first and have their own allowance of `delta_max_tokens`, so fixed sections cannot push one to the next call.
 
 ## 3. SQLite Schema (`state.db`)
@@ -257,5 +258,8 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - Every list parameter also accepts a single string or a JSON array serialized into a string.
 - `parley_claim` with `action: "release"` and `claim_id` releases that claim of the caller.
 - `parley_message` with `answers` or `reply_to` naming a task id records the id in `refs` instead of failing.
+- A claim granted over a live exclusive claim answers `CONTESTED claim …` instead of `ok claim …`, and the first owner receives one direct `warning` message naming the overlap. Renewals do not repeat it.
+- A proposal the caller has not voted on carries its text (`body`, up to 600 characters) in the brief.
+- The inbox hint names open requests (`1 open request(s) for you: R-1`).
 - `initialize.instructions` ends with a one-line list of the parameters of the four most used tools.
 - Resources with `mimeType: application/json` return compact JSON.

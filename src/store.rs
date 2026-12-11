@@ -2119,6 +2119,7 @@ impl Store {
         });
         let cap_db: Option<i64> = resolved_capacity.map(i64::from);
 
+        let is_new_claim = existing_same.is_none();
         let claim = if let Some(prev) = existing_same {
             let ttl = req
                 .ttl_seconds
@@ -2187,11 +2188,53 @@ impl Store {
         };
 
         let remaining_conflicts = if req.force { Vec::new() } else { conflicts };
+        // A claim granted over a live one leaves two owners. Tell the one who was there
+        // first, once, when the overlapping claim is created (not on every renewal).
+        let mut contested_owners: Vec<String> = Vec::new();
+        for c in &remaining_conflicts {
+            if c.owner != claim.agent_id && !contested_owners.contains(&c.owner) {
+                contested_owners.push(c.owner.clone());
+            }
+        }
+        if is_new_claim {
+            let intent_note = claim
+                .intent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|i| format!(" (intent: {i})"))
+                .unwrap_or_default();
+            for owner in &contested_owners {
+                let mut overlap: Vec<String> = remaining_conflicts
+                    .iter()
+                    .filter(|c| &c.owner == owner)
+                    .flat_map(|c| c.overlapping_globs.iter().cloned())
+                    .collect();
+                overlap.sort();
+                overlap.dedup();
+                let _ = self.send_message(MessageSendRequest {
+                    from: claim.agent_id.clone(),
+                    to: vec![format!("@{owner}")],
+                    kind: "warning".to_string(),
+                    body: format!(
+                        "`{}` claimed [{}] while you hold an active claim on it{intent_note}. You both own it now: agree who keeps it, then the other releases.",
+                        claim.agent_id,
+                        overlap.join(", "),
+                    ),
+                    refs: overlap,
+                    thread_id: None,
+                    reply_to: None,
+                    allow_secret_like: true,
+                    ..Default::default()
+                });
+            }
+        }
         let _ = self.notify_previous_holders_of_ended_claims(
             &claim.agent_id,
             &claim.globs,
             claim.intent.as_deref(),
             &stolen_ids,
+            &contested_owners,
             now,
         );
         Ok(ClaimAcquireResult {
@@ -4888,6 +4931,7 @@ impl Store {
         new_globs: &[String],
         new_intent: Option<&str>,
         stolen_ids: &[String],
+        live_owners: &[String],
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
         let default_ttl = self.config.leases.claim_ttl_seconds.max(1);
@@ -4923,6 +4967,11 @@ impl Store {
 
         for (cid, owner, globs_json, excl_json, ttl_opt, created_at, lease_exp, ended_opt) in rows {
             if stolen_set.contains(cid.as_str()) {
+                continue;
+            }
+            // An owner who holds the paths again has already been told about the overlap;
+            // "your ended claim was claimed" would read as if they had lost them.
+            if live_owners.contains(&owner) {
                 continue;
             }
             let window_secs = ttl_opt.unwrap_or(default_ttl).max(1800);
@@ -5747,6 +5796,15 @@ impl Store {
             unvoted_props.join(","),
             incoming_reqs.join(",")
         );
+        // Name the requests: a bare count sends the agent looking for something a delta
+        // brief will not show again.
+        let req_names = {
+            let mut shown: Vec<String> = incoming_reqs.iter().take(3).cloned().collect();
+            if incoming_reqs.len() > shown.len() {
+                shown.push(format!("+{} more", incoming_reqs.len() - shown.len()));
+            }
+            shown.join(", ")
+        };
         let (direct_msgs, unvoted_props, incoming_reqs) =
             (direct_msgs.len(), unvoted_props.len(), incoming_reqs.len());
 
@@ -5759,17 +5817,22 @@ impl Store {
                 "{unvoted_props} open proposal(s) awaiting your vote"
             ));
         }
+        let only_requests = incoming_reqs > 0 && parts.is_empty();
         if incoming_reqs > 0 {
-            parts.push(format!("{incoming_reqs} incoming request(s)"));
+            parts.push(format!(
+                "{incoming_reqs} open request(s) for you: {req_names}"
+            ));
         }
         if parts.is_empty() {
             Ok(None)
         } else {
+            let next = if only_requests {
+                "do them or close them with parley_task(id, status)"
+            } else {
+                "call parley_brief(mode='delta')"
+            };
             Ok(Some((
-                format!(
-                    "{} (cursor {cursor}/{latest}) — call parley_brief(mode='delta')",
-                    parts.join(", ")
-                ),
+                format!("{} (cursor {cursor}/{latest}) — {next}", parts.join(", ")),
                 identity,
             )))
         }

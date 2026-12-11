@@ -1717,10 +1717,13 @@ impl Engine {
         let agents_md_managed = std::fs::read_to_string(root.join("AGENTS.md"))
             .map(|s| s.contains("<!-- parley:start -->"))
             .unwrap_or(false);
+        // Hooks count wherever Claude Code reads them: this repository's settings
+        // (`parley init --hooks`) or the user-level settings (`parley setup`).
+        let repo_hooks = std::fs::read_to_string(root.join(".claude").join("settings.json"))
+            .map(|s| s.contains("parley hook") || s.contains("parley brief"))
+            .unwrap_or(false);
         let claude_hooks_configured =
-            std::fs::read_to_string(root.join(".claude").join("settings.json"))
-                .map(|s| s.contains("parley brief"))
-                .unwrap_or(false);
+            repo_hooks || crate::setup::global_claude_hooks_configured(None);
         let current_build = build_version();
         let sessions = self.store.list_sessions(false).unwrap_or_default();
         let (session_builds, mixed_builds_warning) =

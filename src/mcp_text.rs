@@ -79,9 +79,19 @@ pub fn render_err(payload: &Value) -> String {
 }
 
 fn claim(out: &mut String, rest: &mut Map<String, Value>) {
+    let contested = rest
+        .get("conflicts")
+        .and_then(Value::as_array)
+        .is_some_and(|c| !c.is_empty());
     if let Some(c) = rest.remove("claim").filter(|v| !v.is_null()) {
+        // A claim granted over someone else's is not "ok": say so before anything else.
+        let verdict = if contested {
+            "CONTESTED claim"
+        } else {
+            "ok claim"
+        };
         let mut line = format!(
-            "ok claim {} [{}] {}",
+            "{verdict} {} [{}] {}",
             str_of(&c, "id"),
             str_of(&c, "mode"),
             join(&c, "globs")
@@ -125,6 +135,12 @@ fn claim(out: &mut String, rest: &mut Map<String, Value>) {
     if let Some(Value::Array(conflicts)) = rest.remove("conflicts") {
         for c in &conflicts {
             push_line(out, &conflict_line(c));
+        }
+        if contested {
+            push_line(
+                out,
+                "next: the owner was told; do not edit the overlap until one of you releases (parley_claim action=release) or pass strict=true to be refused instead",
+            );
         }
     }
     for (key, label) in [

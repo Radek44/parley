@@ -183,7 +183,11 @@ pub fn build_brief_with_meta(
     let mut tier1_needs_human: Vec<BriefProposal> = Vec::new();
     let mut tier2_proposals: Vec<BriefProposal> = Vec::new();
     for p in open_props_raw {
-        let bp = to_brief_proposal(&p);
+        let mut bp = to_brief_proposal(&p);
+        // Whoever still has to vote gets the text they are voting on.
+        if !p.votes.iter().any(|v| v.agent_id == req.agent_id) {
+            bp.body = Some(clip_chars(&p.body, 600));
+        }
         if p.status == "needs_human" {
             tier1_needs_human.push(bp);
         } else if mode == "full" || cursor == 0 {
@@ -223,7 +227,9 @@ pub fn build_brief_with_meta(
         let bm = to_brief_message(m);
         if (directed_to_me && bm.kind == "blocker") || bm.kind == "intent" {
             tier1_blockers.push(bm);
-        } else if directed_to_me || updates_already_read {
+        } else if directed_to_me || updates_already_read || bm.kind == "request" {
+            // A broadcast request (a proposal waiting for votes, an ask to everyone) needs an
+            // answer, so it travels with the direct messages and is never dropped as old news.
             tier2_direct.push(bm);
         } else {
             tier4_broadcast_raw.push((bm, created_at));
@@ -1028,6 +1034,18 @@ fn to_brief_proposal(p: &Proposal) -> BriefProposal {
         author: p.author.clone(),
         thread_id: p.thread_id.clone(),
         votes_summary: summary,
+        body: None,
+    }
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -1537,6 +1555,12 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                 "- `{}` **{}** (round {}/{}, thread `{}`): [{}]\n",
                 p.id, p.title, p.round, p.max_rounds, p.thread_id, p.votes_summary
             ));
+            if let Some(body) = &p.body {
+                out.push_str(&format!(
+                    "  - Your vote is pending. Text: {}\n",
+                    body.replace('\n', " ")
+                ));
+            }
         }
     }
 

@@ -564,6 +564,9 @@ pub struct BriefProposal {
     pub author: String,
     pub thread_id: String,
     pub votes_summary: String,
+    /// Proposal text, present only while the caller has not voted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

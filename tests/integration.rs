@@ -9995,7 +9995,10 @@ fn test_mcp_tool_results_default_to_compact_text_with_json_opt_in() {
 
     let claim = mcp_text(&text_mode[1]);
     let first = claim.lines().next().unwrap();
-    assert!(first.starts_with("ok claim "), "{claim}");
+    assert!(
+        first.starts_with("CONTESTED claim "),
+        "a claim over a live one must not read as ok: {claim}"
+    );
     assert!(
         first.contains("[exclusive] src/lib.rs — lease 20m (to "),
         "{claim}"
@@ -10693,4 +10696,47 @@ fn test_notification_hook_does_not_revive_a_session_that_left() {
     assert_eq!(my_status(), "active");
     notify();
     assert_eq!(my_status(), "blocked");
+}
+
+/// A second exclusive claim over a live one is granted (advisory model), but it must be
+/// loud on both sides: the first owner hears about it once, in plain words.
+#[test]
+fn test_contested_claim_warns_the_first_owner_once() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "enable: {err}");
+    let run = |agent: &str, rest: &[&str]| {
+        let mut args = vec!["--agent", agent];
+        args.extend_from_slice(rest);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{agent} {rest:?}: {err}");
+        out
+    };
+
+    // `first` held the file earlier, let it go, and holds it again now.
+    run("first", &["claim", "docs/plan.md"]);
+    run("first", &["release", "docs/plan.md"]);
+    run(
+        "first",
+        &["claim", "docs/plan.md", "--intent", "rewrite plan"],
+    );
+    run("second", &["claim", "docs/plan.md", "--intent", "fix typo"]);
+    // Renewing the contested claim must not send the warning again.
+    run("second", &["claim", "docs/plan.md", "--intent", "fix typo"]);
+
+    let brief = run("first", &["brief"]);
+    assert_eq!(
+        brief.matches("while you hold an active claim").count(),
+        1,
+        "one warning for the live overlap:\n{brief}"
+    );
+    assert!(
+        brief.contains("`second` claimed [docs/plan.md]") && brief.contains("fix typo"),
+        "{brief}"
+    );
+    assert!(
+        !brief.contains("Your ended claim"),
+        "the released claim is history while the owner holds the path again:\n{brief}"
+    );
 }
