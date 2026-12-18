@@ -122,6 +122,28 @@ pub fn normalize_claim_target(input: &str, repo_root: Option<&Path>) -> Result<S
 }
 
 /// Normalizes a repo-relative POSIX path or glob pattern and rejects traversal outside the repo.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in missing.iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 pub fn normalize_repo_path(input: &str, repo_root: Option<&Path>) -> Result<String, AppError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -134,10 +156,12 @@ pub fn normalize_repo_path(input: &str, repo_root: Option<&Path>) -> Result<Stri
     let candidate = if Path::new(&slash_norm).is_absolute() {
         if let Some(root) = repo_root {
             let abs = PathBuf::from(&slash_norm);
-            let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            let canonical_root = canonicalize_best_effort(root);
+            let canonical_abs = canonicalize_best_effort(&abs);
             let rel = abs
                 .strip_prefix(root)
                 .or_else(|_| abs.strip_prefix(&canonical_root))
+                .or_else(|_| canonical_abs.strip_prefix(&canonical_root))
                 .map_err(|_| {
                     AppError::InvalidInput(format!(
                         "path `{trimmed}` is outside repository root `{}`",
@@ -752,5 +776,36 @@ mod tests {
             Some(3 * 86400 + 3600 + 2 * 60 + 3)
         );
         assert_eq!(parse_ps_etime_seconds(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_normalize_repo_path_through_symlinked_root() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real_repo = dir.path().join("real-repo");
+        std::fs::create_dir_all(real_repo.join("src")).unwrap();
+        let existing = real_repo.join("src/lib.rs");
+        std::fs::write(&existing, "// lib\n").unwrap();
+
+        let alias_repo = dir.path().join("alias-repo");
+        std::os::unix::fs::symlink(&real_repo, &alias_repo).unwrap();
+
+        let canon_root = std::fs::canonicalize(&real_repo).unwrap();
+        assert_eq!(
+            normalize_repo_path(
+                &alias_repo.join("src/lib.rs").to_string_lossy(),
+                Some(&canon_root),
+            )
+            .unwrap(),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            normalize_repo_path(
+                &alias_repo.join("src/new_dir/new_file.rs").to_string_lossy(),
+                Some(&canon_root),
+            )
+            .unwrap(),
+            "src/new_dir/new_file.rs"
+        );
     }
 }
