@@ -12371,3 +12371,266 @@ fn test_durable_holds_lifecycle_enforcement_override_blocked_task_and_mcp() {
     let (code, _, err) = run_parley(&repo, &["--agent", "worker", "act", "pr-merge", "pr:44"]);
     assert_eq!(code, 0, "act should succeed after hold release: {err}");
 }
+
+#[test]
+fn test_expired_external_writer_advisory_check_acquire_exclusions_release_and_ack() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let db_path = repo.join(".git/parley/state.db");
+
+    // 1. Agent A claims `src/**` with `--held-by job-1`, carves out `src/docs/**`, and leaves.
+    let (code, c_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-a",
+            "claim",
+            "src/**",
+            "--held-by",
+            "job-1",
+            "--intent",
+            "external runner job-1",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let ext_claim_id = serde_json::from_str::<Value>(&c_out).unwrap()["claim"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "agent-a",
+                "claim",
+                "--release-part",
+                &ext_claim_id,
+                "src/docs/**",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(run_parley(&repo, &["--agent", "agent-a", "leave"]).0, 0);
+
+    // Normal local claim (no `--held-by`) and explicitly released external claim must NOT warn.
+    let (code, _, err) = run_parley(&repo, &["--agent", "agent-local", "claim", "tests/**"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert_eq!(
+        run_parley(&repo, &["--agent", "agent-local", "leave", "--keep-claims"]).0,
+        0
+    );
+
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "agent-rel",
+            "claim",
+            "scripts/**",
+            "--held-by",
+            "job-rel",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert_eq!(
+        run_parley(&repo, &["--agent", "agent-rel", "release", "scripts/**"]).0,
+        0
+    );
+
+    // Simulate expiry past lease + grace for ext_claim_id and agent-local's claim.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE claims SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE status = 'active'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2. Exclusions respected: checking `src/docs/readme.md` gets NO advisory.
+    let (code, doc_check_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-b",
+            "claim",
+            "src/docs/readme.md",
+            "--check",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let doc_check: Value = serde_json::from_str(&doc_check_out).unwrap();
+    assert!(
+        doc_check.get("expired_external_advisories").is_none()
+            || doc_check["expired_external_advisories"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+        "{doc_check}"
+    );
+
+    // Unrelated lane, normal expired local claim (`tests/**`), and released (`scripts/**`) get NO advisory.
+    for scope in ["lane:unrelated", "tests/unit.rs", "scripts/build.sh"] {
+        let (code, out, err) = run_parley(
+            &repo,
+            &[
+                "--format", "json", "--agent", "agent-b", "claim", scope, "--check",
+            ],
+        );
+        assert_eq!(code, 0, "scope={scope} stderr={err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            v.get("expired_external_advisories").is_none()
+                || v["expired_external_advisories"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+            "scope={scope}: {v}"
+        );
+    }
+
+    // 3. Agent B checks & acquires `src/core/lib.rs`: receives bounded advisory on CLI & MCP.
+    let (code, cli_check_md, err) = run_parley(
+        &repo,
+        &["--agent", "agent-b", "claim", "src/core/lib.rs", "--check"],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(cli_check_md.contains("ADVISORY:"), "{cli_check_md}");
+    assert!(cli_check_md.contains("job-1"), "{cli_check_md}");
+    assert!(
+        cli_check_md.contains("external process state is unknown"),
+        "{cli_check_md}"
+    );
+
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "agent-b", "mcp"],
+        &[
+            mcp_call(
+                1,
+                "parley_claim",
+                json!({ "action": "check", "globs": ["src/core/lib.rs"] }),
+            ),
+            mcp_call(
+                2,
+                "parley_claim",
+                json!({ "action": "acquire", "globs": ["src/core/lib.rs"] }),
+            ),
+        ],
+    );
+    let mcp_check_txt = mcp_text(&resps[0]);
+    assert!(mcp_check_txt.contains("advisory:"), "{mcp_check_txt}");
+    assert!(mcp_check_txt.contains("job-1"), "{mcp_check_txt}");
+    assert!(
+        mcp_check_txt.contains("external process state is unknown"),
+        "{mcp_check_txt}"
+    );
+    let mcp_acq_txt = mcp_text(&resps[1]);
+    assert!(mcp_acq_txt.contains("advisory:"), "{mcp_acq_txt}");
+    assert!(mcp_acq_txt.contains("job-1"), "{mcp_acq_txt}");
+
+    // 4. `--ack-expired` suppresses future advisories for that expired claim.
+    let (code, ack_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-b",
+            "claim",
+            "src/core/lib.rs",
+            "--check",
+            "--ack-expired",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let ack_val: Value = serde_json::from_str(&ack_out).unwrap();
+    assert!(
+        ack_val.get("expired_external_advisories").is_none()
+            || ack_val["expired_external_advisories"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+        "{ack_val}"
+    );
+
+    let (code, after_ack_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-c",
+            "claim",
+            "src/core/lib.rs",
+            "--check",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let after_ack: Value = serde_json::from_str(&after_ack_out).unwrap();
+    assert!(
+        after_ack.get("expired_external_advisories").is_none()
+            || after_ack["expired_external_advisories"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+        "{after_ack}"
+    );
+
+    // 5. Lifetime bound: an external claim expired older than `external_expiry_advisory_hours` (24h) produces no advisory.
+    let (code, old_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-old",
+            "claim",
+            "old_lane/**",
+            "--held-by",
+            "job-old",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let old_id = serde_json::from_str::<Value>(&old_out).unwrap()["claim"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE claims SET status = 'expired', lease_expires_at = '2020-01-01T00:00:00Z', ended_at = '2020-01-01T01:00:00Z' WHERE id = ?1",
+            [old_id],
+        )
+        .unwrap();
+    }
+    let (code, expired_old_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-b",
+            "claim",
+            "old_lane/file.rs",
+            "--check",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let expired_old: Value = serde_json::from_str(&expired_old_out).unwrap();
+    assert!(
+        expired_old.get("expired_external_advisories").is_none()
+            || expired_old["expired_external_advisories"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+        "{expired_old}"
+    );
+}

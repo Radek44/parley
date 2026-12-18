@@ -630,6 +630,7 @@ impl Engine {
             check_only,
             held_by,
             false,
+            false,
         )
     }
 
@@ -649,6 +650,7 @@ impl Engine {
         check_only: bool,
         held_by: Option<String>,
         override_hold: bool,
+        ack_expired: bool,
     ) -> Result<ClaimAcquireResult, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         if !check_only {
@@ -669,6 +671,7 @@ impl Engine {
                 check_only,
                 held_by,
                 override_hold,
+                ack_expired,
             },
             self.repo_root(),
         )?;

@@ -463,6 +463,9 @@ pub struct ClaimArgs {
     /// Override an active durable hold on a target (holder is notified)
     #[arg(long)]
     pub override_hold: bool,
+    /// Acknowledge and clear recently expired external-writer advisories overlapping these globs
+    #[arg(long = "ack-expired", alias = "ack-expired-writer")]
+    pub ack_expired: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1466,6 +1469,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.check_only,
                 args.held_by,
                 args.override_hold,
+                args.ack_expired,
             ) {
                 Ok(r) => r,
                 Err(err @ AppError::StrictConflict { .. }) => {
@@ -1536,6 +1540,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     out.push_str("Warnings:\n");
                     for w in &res.warnings {
                         out.push_str(&format!("- WARNING: {w}\n"));
+                    }
+                }
+                if !res.expired_external_advisories.is_empty() {
+                    out.push_str("Expired External Writer Advisories:\n");
+                    for adv in &res.expired_external_advisories {
+                        out.push_str(&format!("- ADVISORY: {}\n", adv.message));
                     }
                 }
                 if !res.conflicts.is_empty() {

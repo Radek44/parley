@@ -92,6 +92,8 @@ pub struct LeaseConfig {
     pub claim_ttl_seconds: i64,
     pub stale_grace_seconds: i64,
     pub handoff_ttl_seconds: i64,
+    /// Hours after an external-writer (`--held-by`) claim expires to keep surfacing bounded advisories to new claimants (0 disables).
+    pub external_expiry_advisory_hours: i64,
 }
 
 impl Default for LeaseConfig {
@@ -101,6 +103,7 @@ impl Default for LeaseConfig {
             claim_ttl_seconds: 1200,
             stale_grace_seconds: 600,
             handoff_ttl_seconds: 86400,
+            external_expiry_advisory_hours: 24,
         }
     }
 }

@@ -1023,7 +1023,7 @@ fn call_tool(
             "parley_claim" => {
                 let action = opt_str(&args, "action").unwrap_or_else(|| "acquire".to_string());
                 match action.as_str() {
-                    "acquire" => {
+                    "acquire" | "check" => {
                         let globs = str_array(&args, "globs");
                         let mode = opt_str(&args, "mode").unwrap_or_else(|| "exclusive".to_string());
                         let capacity = args
@@ -1035,9 +1035,18 @@ fn call_tool(
                         let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
                         let reason = opt_str(&args, "reason");
                         let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let check_only = action == "check"
+                            || args
+                                .get("check_only")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
                         let held_by = opt_str(&args, "held_by");
                         let override_hold = args
                             .get("override_hold")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let ack_expired = args
+                            .get("ack_expired")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                         let r = engine.claim_with_hold_override(
@@ -1051,9 +1060,10 @@ fn call_tool(
                             force,
                             reason,
                             strict,
-                            false,
+                            check_only,
                             held_by,
                             override_hold,
+                            ack_expired,
                         )?;
                         if !r.conflicts.is_empty() {
                             op_signals.insert("conflicts_detected".into(), r.conflicts.len());
@@ -1064,6 +1074,12 @@ fn call_tool(
                         }
                         if !r.lane_warnings.is_empty() {
                             op_signals.insert("lane_warnings".into(), r.lane_warnings.len());
+                        }
+                        if !r.expired_external_advisories.is_empty() {
+                            op_signals.insert(
+                                "expired_external_advisories".into(),
+                                r.expired_external_advisories.len(),
+                            );
                         }
                         serde_json::to_value(&r).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
                     }
@@ -2432,7 +2448,7 @@ fn tool_definitions() -> Value {
                 "required": ["action"],
                 "properties": {
                     "workspace": ws_prop,
-                    "action": { "type": "string", "enum": ["acquire", "release", "release_all", "request_release", "release_part", "accept_release", "decline_release"] },
+                    "action": { "type": "string", "enum": ["acquire", "check", "release", "release_all", "request_release", "release_part", "accept_release", "decline_release"] },
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
                     "globs": { "type": "array", "items": { "type": "string" } },
@@ -2443,7 +2459,9 @@ fn tool_definitions() -> Value {
                     "force": { "type": "boolean" },
                     "reason": { "type": "string", "description": "Required when force=true against an active peer claim, or reason for request_release/decline_release" },
                     "strict": { "type": "boolean" },
+                    "check_only": { "type": "boolean", "description": "Dry-run check for conflicts and advisories without acquiring a claim" },
                     "override_hold": { "type": "boolean", "description": "Override an active durable hold on a target (holder is notified)" },
+                    "ack_expired": { "type": "boolean", "description": "Acknowledge and clear recently expired external-writer advisories matching globs" },
                     "held_by": { "type": "string", "description": "External runner/writer id owning this claim across normal leave" },
                     "claim_id": { "type": "string", "description": "Target claim ID for request_release or release_part" },
                     "request_id": { "type": "string", "description": "Release request ID for accept_release or decline_release" },
