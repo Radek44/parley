@@ -471,6 +471,28 @@ pub struct ResourceQueueEntry {
     pub created_at: String,
 }
 
+/// Active holder entry on a cross-project shared resource pool (no unrelated project internals).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedResourceHolder {
+    pub claim_id: String,
+    pub project_id: String,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    pub lease_expires_at: String,
+}
+
+/// Minimal holder/queue summary for one configured `[shared_resources."resource:<name>"]` pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedResourceSummary {
+    pub resource: String,
+    pub capacity: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holders: Vec<SharedResourceHolder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<ResourceQueueEntry>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimSummary {
     pub globs: Vec<String>,
@@ -633,6 +655,8 @@ pub struct BriefResponse {
     pub release_requests: Vec<ClaimReleaseRequest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_queues: Vec<ResourceQueueEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_resources: Vec<SharedResourceSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<Hold>,
     #[serde(default)]

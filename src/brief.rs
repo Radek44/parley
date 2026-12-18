@@ -6,7 +6,7 @@ use crate::model::{
     ActionRecord, BriefBoardSummary, BriefFact, BriefHandoff, BriefMessage, BriefProposal,
     BriefResponse, BriefTask, Claim, ClaimSummary, Conflict, DocRef, Fact, Message,
     OrphanHandoffSummary, OrphanRequestSummary, PeerSummary, Proposal, RealityWarning, Session,
-    StoppedPeerSummary, Task,
+    SharedResourceSummary, StoppedPeerSummary, Task,
 };
 use crate::store::Store;
 use crate::util::{
@@ -756,7 +756,36 @@ pub fn build_brief_with_meta(
         };
 
     let release_requests = store.list_pending_release_requests(Some(&req.agent_id))?;
-    let resource_queues = store.list_resource_queues(true)?;
+    let mut resource_queues = store.list_resource_queues(true)?;
+    let mut shared_resources: Vec<SharedResourceSummary> = Vec::new();
+    if !config.shared_resources.is_empty() {
+        for (res, cfg) in &config.shared_resources {
+            let (summary, _claims, mut sq) =
+                crate::shared_pool::summary(res, cfg, durable_root, &req.project_id)?;
+            if norm_scope.iter().any(|s| s == res) {
+                for h in &summary.holders {
+                    if !(h.project_id == req.project_id && h.agent_id == req.agent_id) {
+                        conflicts.push(Conflict {
+                            claim_id: h.claim_id.clone(),
+                            owner: if h.project_id == req.project_id {
+                                h.agent_id.clone()
+                            } else {
+                                format!("{}@{}", h.agent_id, h.project_id)
+                            },
+                            owner_status: "active".to_string(),
+                            mode: "shared".to_string(),
+                            branch: None,
+                            worktree: format!("shared:{}", h.project_id),
+                            overlapping_globs: vec![res.clone()],
+                            intent: h.intent.clone(),
+                        });
+                    }
+                }
+            }
+            shared_resources.push(summary);
+            resource_queues.append(&mut sq);
+        }
+    }
     let holds = if mode == "full" || cursor == 0 {
         store.list_holds(false, None, repo_root)?
     } else {
@@ -778,6 +807,7 @@ pub fn build_brief_with_meta(
         conflicts,
         release_requests,
         resource_queues,
+        shared_resources,
         holds,
         pinned_facts,
         pinned_unchanged,
@@ -1046,6 +1076,10 @@ pub fn build_brief_with_meta(
         && resp.conflicts.is_empty()
         && resp.release_requests.is_empty()
         && resp.resource_queues.is_empty()
+        && resp
+            .shared_resources
+            .iter()
+            .all(|s| s.holders.is_empty() && s.queue.is_empty())
         && resp.open_proposals.is_empty()
         && resp.unread_messages.is_empty()
         && resp.pending_handoffs.is_empty()
@@ -1577,6 +1611,39 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
             out.push_str(&format!(
                 "- `{}` `{}` held by **{}** ({}{until}): {}\n",
                 h.id, h.target, h.holder, h.age, h.reason
+            ));
+        }
+    }
+
+    if !b.shared_resources.is_empty() {
+        out.push_str("\n### Shared Resources\n");
+        for sr in &b.shared_resources {
+            let holder_list = if sr.holders.is_empty() {
+                "none".to_string()
+            } else {
+                sr.holders
+                    .iter()
+                    .map(|h| {
+                        let base = if h.project_id == b.project_id {
+                            h.agent_id.clone()
+                        } else {
+                            format!("{}@{}", h.agent_id, h.project_id)
+                        };
+                        match h.intent.as_deref() {
+                            Some(i) => format!("{base} ({i})"),
+                            None => base,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push_str(&format!(
+                "- `{}` [{}/{} held]: {}; waiting: {}\n",
+                sr.resource,
+                sr.holders.len(),
+                sr.capacity,
+                holder_list,
+                sr.queue.len()
             ));
         }
     }

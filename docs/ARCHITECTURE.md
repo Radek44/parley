@@ -100,6 +100,7 @@ Live store path precedence:
 
 - **Named Lanes (`[lanes]` in `.parley/config.toml`)**: `parley claim lane:quest-data` keeps `lane:quest-data` AND expands its configured globs (e.g., `src/rpg/data/**`), so claiming a lane automatically conflicts with direct edits to files inside that lane. Glob overlap checks compare literal within-segment prefixes and suffixes (so `tests/maps*.test.js` and `tests/engine*.test.js` stay disjoint), and claims reverse-matching configured lanes with open tasks owned by another peer emit advisory `lane_warnings`.
 - **Virtual Resources (`resource:<slug>`) & `with-lock`**: Non-file exclusive locks such as `resource:full-gate`, `resource:godot-gpu`, or `resource:git-commit` serialize heavy test runs, commits, or shared hardware across harnesses and sibling clones sharing `PARLEY_DIR`. `parley with-lock resource:full-gate -- <cmd>` guarantees lock release even when the wrapped command fails.
+- **Cross-Project Shared Pools (`[shared_resources."resource:<slug>"]` in `.parley/config.toml`)**: Opt-in external SQLite WAL store (`store`, `capacity`) allowing independent project roots to share counted `resource:<slug>` admission and FIFO wakeups without exposing unrelated task boards, file claims, or messages across projects. Capacity mismatches or unavailable stores fail closed instead of allocating from a private local copy.
 - **Protected Hotspots (`[protected]` in `.parley/config.toml`)**: Claiming paths matching `protected.globs` emits a `protected_warnings` alert with the configured coordination note.
 
 ---

@@ -466,6 +466,13 @@ pub struct Store {
     journal_mode: String,
 }
 
+pub struct WaitPollStep {
+    pub ready: Option<WaitResult>,
+    pub latest_seq: i64,
+    pub proposals: Vec<Proposal>,
+    pub upgrade_notice: Option<String>,
+}
+
 impl Store {
     pub fn open(store_dir: &Path, config: Config) -> Result<Self, AppError> {
         std::fs::create_dir_all(store_dir)?;
@@ -5173,6 +5180,97 @@ impl Store {
     /// Blocks up to `timeout_secs` polling for new messages (in `thread_id` or addressed to `@agent_id`),
     /// proposal changes, matching claim releases (`watch_globs`), or incoming handoffs (`on_handoff`) past `since_seq`.
     #[allow(clippy::too_many_arguments)]
+    pub fn poll_activity_once(
+        &self,
+        agent_id: &str,
+        thread_id: Option<&str>,
+        since_seq: i64,
+        norm_watch: &[String],
+        on_handoff: bool,
+    ) -> Result<WaitPollStep, AppError> {
+        if !norm_watch.is_empty() {
+            let _ = self.sweep_leases(now_utc());
+        }
+        let messages = if let Some(tid) = thread_id {
+            self.list_messages_in_thread(tid, since_seq)?
+                .into_iter()
+                .filter(|m| m.from != agent_id)
+                .collect::<Vec<_>>()
+        } else {
+            self.list_messages_since(since_seq)?
+                .into_iter()
+                .filter(|m| {
+                    m.from != agent_id
+                        && m.to.iter().any(|t| {
+                            t == "#all"
+                                || t.starts_with('#')
+                                || t == &format!("@{agent_id}")
+                                || t == agent_id
+                        })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let proposals = if let Some(tid) = thread_id {
+            self.list_proposals(false)?
+                .into_iter()
+                .filter(|p| p.thread_id == tid)
+                .collect()
+        } else {
+            self.list_proposals(true)?
+        };
+
+        let latest_seq = self.latest_seq()?;
+        let proposal_changed =
+            latest_seq > since_seq && self.has_proposal_event_since(since_seq)?;
+        let released_claims = if !norm_watch.is_empty() && latest_seq > since_seq {
+            self.matching_claim_releases_since(since_seq, norm_watch)?
+        } else {
+            Vec::new()
+        };
+        let handoffs = if on_handoff && latest_seq > since_seq {
+            self.matching_handoffs_since(since_seq, agent_id)?
+        } else {
+            Vec::new()
+        };
+        let upgrade_notice = self.upgrade_notice_for_current_build()?;
+        let upgraded_since = latest_seq > since_seq
+            && upgrade_notice.is_some()
+            && self.has_upgrade_event_since(since_seq)?;
+
+        if !messages.is_empty()
+            || proposal_changed
+            || !released_claims.is_empty()
+            || !handoffs.is_empty()
+            || upgraded_since
+        {
+            return Ok(WaitPollStep {
+                ready: Some(WaitResult {
+                    woke_up: true,
+                    timed_out: false,
+                    since_seq,
+                    latest_seq,
+                    messages,
+                    proposals: proposals.clone(),
+                    released_claims,
+                    handoffs,
+                    upgrade_notice: upgrade_notice.clone(),
+                }),
+                latest_seq,
+                proposals,
+                upgrade_notice,
+            });
+        }
+
+        Ok(WaitPollStep {
+            ready: None,
+            latest_seq,
+            proposals,
+            upgrade_notice,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn wait_for_activity(
         &self,
         agent_id: &str,
@@ -5191,73 +5289,10 @@ impl Store {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
         loop {
-            if !norm_watch.is_empty() {
-                let _ = self.sweep_leases(now_utc());
-            }
-            let messages = if let Some(tid) = thread_id {
-                self.list_messages_in_thread(tid, since_seq)?
-                    .into_iter()
-                    .filter(|m| m.from != agent_id)
-                    .collect::<Vec<_>>()
-            } else {
-                self.list_messages_since(since_seq)?
-                    .into_iter()
-                    .filter(|m| {
-                        m.from != agent_id
-                            && m.to.iter().any(|t| {
-                                t == "#all"
-                                    || t.starts_with('#')
-                                    || t == &format!("@{agent_id}")
-                                    || t == agent_id
-                            })
-                    })
-                    .collect::<Vec<_>>()
-            };
-
-            let proposals = if let Some(tid) = thread_id {
-                self.list_proposals(false)?
-                    .into_iter()
-                    .filter(|p| p.thread_id == tid)
-                    .collect()
-            } else {
-                self.list_proposals(true)?
-            };
-
-            let latest_seq = self.latest_seq()?;
-            let proposal_changed =
-                latest_seq > since_seq && self.has_proposal_event_since(since_seq)?;
-            let released_claims = if !norm_watch.is_empty() && latest_seq > since_seq {
-                self.matching_claim_releases_since(since_seq, &norm_watch)?
-            } else {
-                Vec::new()
-            };
-            let handoffs = if on_handoff && latest_seq > since_seq {
-                self.matching_handoffs_since(since_seq, agent_id)?
-            } else {
-                Vec::new()
-            };
-            let upgrade_notice = self.upgrade_notice_for_current_build()?;
-            let upgraded_since = latest_seq > since_seq
-                && upgrade_notice.is_some()
-                && self.has_upgrade_event_since(since_seq)?;
-
-            if !messages.is_empty()
-                || proposal_changed
-                || !released_claims.is_empty()
-                || !handoffs.is_empty()
-                || upgraded_since
-            {
-                return Ok(WaitResult {
-                    woke_up: true,
-                    timed_out: false,
-                    since_seq,
-                    latest_seq,
-                    messages,
-                    proposals,
-                    released_claims,
-                    handoffs,
-                    upgrade_notice,
-                });
+            let step =
+                self.poll_activity_once(agent_id, thread_id, since_seq, &norm_watch, on_handoff)?;
+            if let Some(res) = step.ready {
+                return Ok(res);
             }
 
             if std::time::Instant::now() >= deadline {
@@ -5265,12 +5300,12 @@ impl Store {
                     woke_up: false,
                     timed_out: true,
                     since_seq,
-                    latest_seq,
+                    latest_seq: step.latest_seq,
                     messages: Vec::new(),
-                    proposals,
+                    proposals: step.proposals,
                     released_claims: Vec::new(),
                     handoffs: Vec::new(),
-                    upgrade_notice,
+                    upgrade_notice: step.upgrade_notice,
                 });
             }
 

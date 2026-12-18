@@ -12995,3 +12995,466 @@ fn test_board_incremental_unattended_transitions_dedup_filters_and_lossless_pagi
     assert!(!d2["has_more"].as_bool().unwrap_or(false));
     assert_eq!(collect_ids(&d2), vec!["T-M2"]);
 }
+
+#[test]
+fn test_shared_resource_pool_cross_project_isolation_capacity_mismatch_and_errors() {
+    let tmp = TempDir::new().unwrap();
+    let root_a = tmp.path().join("project-a");
+    let root_b = tmp.path().join("project-b");
+    let root_c = tmp.path().join("project-c");
+    let pool_db = tmp.path().join("shared-pools").join("gpu.sqlite");
+
+    let init_repo = |dir: &Path, name: &str| {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("README.md"), format!("# {name}\n")).unwrap();
+        std::fs::write(dir.join("src/secret.rs"), "pub fn secret() {}\n").unwrap();
+        git(dir, &["init", "-b", "main"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "init"]);
+        let (code, _, err) = run_parley(dir, &["init"]);
+        assert_eq!(code, 0, "init {name} stderr={err}");
+    };
+
+    init_repo(&root_a, "project-a");
+    init_repo(&root_b, "project-b");
+    init_repo(&root_c, "project-c");
+
+    let shared_toml = |cap: u32, store_path: &Path| {
+        format!(
+            "[shared_resources.\"resource:shared-gpu\"]\nstore = {:?}\ncapacity = {cap}\n",
+            store_path.to_string_lossy().as_ref()
+        )
+    };
+    let append_shared_cfg = |dir: &Path, cap: u32, store_path: &Path| {
+        let cfg_path = dir.join(".parley").join("config.toml");
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+        std::fs::write(
+            &cfg_path,
+            format!("{existing}\n{}", shared_toml(cap, store_path)),
+        )
+        .unwrap();
+    };
+    append_shared_cfg(&root_a, 1, &pool_db);
+    append_shared_cfg(&root_b, 1, &pool_db);
+
+    assert_eq!(run_parley(&root_a, &["--agent", "agent-a", "join"]).0, 0);
+    assert_eq!(run_parley(&root_b, &["--agent", "agent-b", "join"]).0, 0);
+    assert_eq!(run_parley(&root_a, &["--agent", "agent-d", "join"]).0, 0);
+
+    // 1. Simultaneous cap=1 acquire across root_a and root_b admits 1 holder and queues 1 waiter.
+    let (res_a, res_b) = std::thread::scope(|s| {
+        let h_a = s.spawn(|| {
+            run_parley(
+                &root_a,
+                &[
+                    "--format",
+                    "json",
+                    "--agent",
+                    "agent-a",
+                    "claim",
+                    "resource:shared-gpu",
+                    "--intent",
+                    "job-from-a",
+                ],
+            )
+        });
+        let h_b = s.spawn(|| {
+            run_parley(
+                &root_b,
+                &[
+                    "--format",
+                    "json",
+                    "--agent",
+                    "agent-b",
+                    "claim",
+                    "resource:shared-gpu",
+                    "--intent",
+                    "job-from-b",
+                ],
+            )
+        });
+        (h_a.join().unwrap(), h_b.join().unwrap())
+    });
+    assert_eq!(res_a.0, 0, "stderr_a={}", res_a.2);
+    assert_eq!(res_b.0, 0, "stderr_b={}", res_b.2);
+    let json_a: Value = serde_json::from_str(&res_a.1).unwrap();
+    let json_b: Value = serde_json::from_str(&res_b.1).unwrap();
+
+    let (holder_root, holder_agent, waiter_root, waiter_agent) = if json_a["claim"].is_object() {
+        assert!(
+            json_b["claim"].is_null(),
+            "cap=1 must not admit both: {json_b}"
+        );
+        assert!(json_b["queued"].is_object(), "{json_b}");
+        assert_eq!(json_b["queue_position"], json!(1));
+        assert!(!json_b["conflicts"].as_array().unwrap().is_empty());
+        (&root_a, "agent-a", &root_b, "agent-b")
+    } else {
+        assert!(
+            json_b["claim"].is_object(),
+            "exactly one must acquire: a={json_a}, b={json_b}"
+        );
+        assert!(json_a["queued"].is_object(), "{json_a}");
+        assert_eq!(json_a["queue_position"], json!(1));
+        assert!(!json_a["conflicts"].as_array().unwrap().is_empty());
+        (&root_b, "agent-b", &root_a, "agent-a")
+    };
+
+    // Enqueue a second waiter `agent-d` behind the first waiter (`queue_position == 2`).
+    let (code, d_q_out, d_q_err) = run_parley(
+        &root_a,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-d",
+            "claim",
+            "resource:shared-gpu",
+            "--intent",
+            "second-waiter",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={d_q_err}");
+    let d_q_json: Value = serde_json::from_str(&d_q_out).unwrap();
+    assert!(d_q_json["claim"].is_null());
+    assert_eq!(d_q_json["queue_position"], json!(2), "{d_q_json}");
+
+    // 2. Cross-project isolation: private task, file claim, and message in root_a never leak to root_b.
+    assert_eq!(
+        run_parley(
+            &root_a,
+            &[
+                "--agent",
+                "agent-a",
+                "task",
+                "add",
+                "--id",
+                "T-SECRET-A",
+                "--title",
+                "Private task in project A"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(&root_a, &["--agent", "agent-a", "claim", "src/secret.rs"]).0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &root_a,
+            &[
+                "--agent",
+                "agent-a",
+                "msg",
+                "--to",
+                "#all",
+                "top secret message in project A"
+            ]
+        )
+        .0,
+        0
+    );
+
+    let (code, b_status_out, b_status_err) = run_parley(
+        &root_b,
+        &["--format", "json", "--agent", "observer-b", "status"],
+    );
+    assert_eq!(code, 0, "stderr={b_status_err}");
+    assert!(!b_status_out.contains("T-SECRET-A"), "{b_status_out}");
+    assert!(!b_status_out.contains("src/secret.rs"), "{b_status_out}");
+    assert!(
+        !b_status_out.contains("top secret message in project A"),
+        "{b_status_out}"
+    );
+    let b_status: Value = serde_json::from_str(&b_status_out).unwrap();
+    assert_eq!(
+        b_status["shared_resources"][0]["resource"],
+        json!("resource:shared-gpu")
+    );
+    assert_eq!(
+        b_status["shared_resources"][0]["holders"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        b_status["shared_resources"][0]["queue"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let (code, b_brief_out, b_brief_err) = run_parley(
+        &root_b,
+        &["--format", "json", "--agent", "observer-b", "brief"],
+    );
+    assert_eq!(code, 0, "stderr={b_brief_err}");
+    assert!(!b_brief_out.contains("T-SECRET-A"), "{b_brief_out}");
+    assert!(!b_brief_out.contains("src/secret.rs"), "{b_brief_out}");
+    assert!(
+        !b_brief_out.contains("top secret message in project A"),
+        "{b_brief_out}"
+    );
+    let b_brief: Value = serde_json::from_str(&b_brief_out).unwrap();
+    assert_eq!(
+        b_brief["shared_resources"][0]["resource"],
+        json!("resource:shared-gpu")
+    );
+    assert_eq!(
+        b_brief["shared_resources"][0]["holders"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Third root without [shared_resources] uses private local store and is unaffected.
+    let (code, c_out, c_err) = run_parley(
+        &root_c,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-c",
+            "claim",
+            "resource:shared-gpu",
+            "--capacity",
+            "1",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={c_err}");
+    let c_json: Value = serde_json::from_str(&c_out).unwrap();
+    assert!(
+        c_json["claim"].is_object(),
+        "unconfigured root must acquire locally: {c_json}"
+    );
+    let (code, c_status_out, _) = run_parley(
+        &root_c,
+        &["--format", "json", "--agent", "agent-c", "status"],
+    );
+    assert_eq!(code, 0);
+    let c_status: Value = serde_json::from_str(&c_status_out).unwrap();
+    assert!(c_status["shared_resources"].is_null());
+
+    // 4. Release wakes next FIFO waiter (#1) ONCE, and does not wake waiter #2 prematurely.
+    std::thread::scope(|s| {
+        let wait_handle = s.spawn(|| {
+            run_parley(
+                waiter_root,
+                &[
+                    "--format",
+                    "json",
+                    "--agent",
+                    waiter_agent,
+                    "wait",
+                    "--watch-glob",
+                    "resource:shared-gpu",
+                    "--timeout",
+                    "10",
+                ],
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (rel_code, _, rel_err) = run_parley(
+            holder_root,
+            &["--agent", holder_agent, "release", "resource:shared-gpu"],
+        );
+        assert_eq!(rel_code, 0, "release stderr={rel_err}");
+        let (w_code, w_out, w_err) = wait_handle.join().unwrap();
+        assert_eq!(w_code, 0, "wait stderr={w_err}");
+        let w_json: Value = serde_json::from_str(&w_out).unwrap();
+        assert_eq!(w_json["woke_up"], json!(true), "{w_json}");
+        assert_eq!(w_json["released_claims"], json!(["resource:shared-gpu"]));
+    });
+
+    // Second wait by the same waiter #1 without another release must time out (woke ONCE).
+    let (code, w2_out, w2_err) = run_parley(
+        waiter_root,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            waiter_agent,
+            "wait",
+            "--watch-glob",
+            "resource:shared-gpu",
+            "--timeout",
+            "1",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={w2_err}");
+    let w2_json: Value = serde_json::from_str(&w2_out).unwrap();
+    assert_eq!(
+        w2_json["timed_out"],
+        json!(true),
+        "must not wake twice: {w2_json}"
+    );
+
+    // Waiter #2 (`agent-d`) must also NOT have been woken prematurely while #1 holds the notification.
+    let (code, d_early_out, _) = run_parley(
+        &root_a,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-d",
+            "wait",
+            "--watch-glob",
+            "resource:shared-gpu",
+            "--timeout",
+            "1",
+        ],
+    );
+    assert_eq!(code, 0);
+    let d_early: Value = serde_json::from_str(&d_early_out).unwrap();
+    assert_eq!(d_early["timed_out"], json!(true), "{d_early}");
+
+    // 5. Waiter #1 acquires with 1s TTL -> lease expiry wakes `agent-d` ONCE.
+    let (code, acq_out, acq_err) = run_parley(
+        waiter_root,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            waiter_agent,
+            "claim",
+            "resource:shared-gpu",
+            "--ttl",
+            "1",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={acq_err}");
+    let acq_json: Value = serde_json::from_str(&acq_out).unwrap();
+    assert!(acq_json["claim"].is_object(), "{acq_json}");
+
+    let (code, d_wake_out, d_wake_err) = run_parley(
+        &root_a,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-d",
+            "wait",
+            "--watch-glob",
+            "resource:shared-gpu",
+            "--timeout",
+            "6",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={d_wake_err}");
+    let d_wake: Value = serde_json::from_str(&d_wake_out).unwrap();
+    assert_eq!(
+        d_wake["woke_up"],
+        json!(true),
+        "expiry must wake next waiter: {d_wake}"
+    );
+    assert_eq!(d_wake["released_claims"], json!(["resource:shared-gpu"]));
+
+    // Calling wait again for `agent-d` without another expiry/release times out (woke ONCE).
+    let (code, d_wake2_out, _) = run_parley(
+        &root_a,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "agent-d",
+            "wait",
+            "--watch-glob",
+            "resource:shared-gpu",
+            "--timeout",
+            "1",
+        ],
+    );
+    assert_eq!(code, 0);
+    let d_wake2: Value = serde_json::from_str(&d_wake2_out).unwrap();
+    assert_eq!(
+        d_wake2["timed_out"],
+        json!(true),
+        "expiry wake must happen once: {d_wake2}"
+    );
+
+    // Clear `agent-d` waiting row before testing error modes.
+    assert_eq!(
+        run_parley(
+            &root_a,
+            &["--agent", "agent-d", "release", "resource:shared-gpu"]
+        )
+        .0,
+        0
+    );
+
+    // 6. Capacity mismatch fails closed on CLI `--capacity` override AND config mismatch, never falling back to local DB.
+    let (code, _, cap_flag_err) = run_parley(
+        &root_b,
+        &[
+            "--agent",
+            "agent-b",
+            "claim",
+            "resource:shared-gpu",
+            "--capacity",
+            "2",
+        ],
+    );
+    assert_eq!(
+        code, 2,
+        "expected capacity mismatch InvalidInput: {cap_flag_err}"
+    );
+    assert!(cap_flag_err.contains("capacity mismatch"), "{cap_flag_err}");
+
+    let cfg_b_path = root_b.join(".parley").join("config.toml");
+    let orig_b_cfg = std::fs::read_to_string(&cfg_b_path).unwrap();
+    std::fs::write(
+        &cfg_b_path,
+        orig_b_cfg.replace("capacity = 1", "capacity = 2"),
+    )
+    .unwrap();
+
+    for cmd_args in [
+        vec!["--agent", "agent-b", "claim", "resource:shared-gpu"],
+        vec!["--agent", "agent-b", "status"],
+        vec!["--agent", "agent-b", "brief"],
+    ] {
+        let (code, _, err) = run_parley(&root_b, &cmd_args);
+        assert_ne!(
+            code, 0,
+            "{cmd_args:?} must fail closed on capacity mismatch"
+        );
+        assert!(err.contains("capacity mismatch"), "{cmd_args:?} -> {err}");
+    }
+
+    // Confirm no private local claim was created in root_b on failure.
+    let local_b_store_dir = Path::new(b_status["store_dir"].as_str().unwrap());
+    let local_b_store = Store::open(local_b_store_dir, Config::default()).unwrap();
+    assert!(local_b_store
+        .list_claims(false)
+        .unwrap()
+        .into_iter()
+        .all(|c| !c.globs.iter().any(|g| g == "resource:shared-gpu")));
+
+    // 7. Unavailable / unwritable shared store fails closed with a visible error (never silent private copy).
+    let file_not_dir = tmp.path().join("not-a-directory");
+    std::fs::write(&file_not_dir, "blocking regular file").unwrap();
+    let impossible_store = file_not_dir.join("nested").join("pool.sqlite");
+    std::fs::write(&cfg_b_path, shared_toml(1, &impossible_store)).unwrap();
+    let (code, _, unavail_err) = run_parley(
+        &root_b,
+        &["--agent", "agent-b", "claim", "resource:shared-gpu"],
+    );
+    assert_ne!(code, 0, "unavailable store must fail closed");
+    assert!(
+        unavail_err.contains("unavailable") || unavail_err.contains("shared pool"),
+        "{unavail_err}"
+    );
+    assert!(local_b_store
+        .list_claims(false)
+        .unwrap()
+        .into_iter()
+        .all(|c| !c.globs.iter().any(|g| g == "resource:shared-gpu")));
+}

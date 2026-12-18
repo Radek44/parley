@@ -190,6 +190,11 @@ tokens_per_fact = 600
 tokens_per_message = 400
 tokens_per_reality_warning = 800
 tokens_per_proposal = 1200
+
+# Optional cross-project counted resource pools (isolated WAL store; fail closed on mismatch/unavailability):
+[shared_resources."resource:shared-gpu"]
+store = "~/.local/share/parley/pools/shared-gpu.sqlite"
+capacity = 1
 ```
 
 Durable records are written as one YAML-frontmatter Markdown file per record under:

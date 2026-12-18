@@ -1322,7 +1322,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         }
         Commands::Claim(args) => {
             if args.list {
-                let mut claims = engine.store.list_claims(false)?;
+                let mut claims = engine.list_active_claims()?;
                 if args.mine {
                     let (aid, _) = engine.identity(agent, harness)?;
                     claims.retain(|c| c.agent_id == aid);
@@ -2920,6 +2920,37 @@ fn format_status_md(s: &StatusReport) -> String {
             c.agent_id,
             c.globs.join(", ")
         ));
+    }
+    if !s.shared_resources.is_empty() {
+        out.push_str(&format!(
+            "\n### Shared Resources ({})\n",
+            s.shared_resources.len()
+        ));
+        for sr in &s.shared_resources {
+            let holder_list = if sr.holders.is_empty() {
+                "none".to_string()
+            } else {
+                sr.holders
+                    .iter()
+                    .map(|h| {
+                        if h.project_id == s.project_id {
+                            h.agent_id.clone()
+                        } else {
+                            format!("{}@{}", h.agent_id, h.project_id)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push_str(&format!(
+                "- `{}` [{}/{} held]: {} (waiting: {})\n",
+                sr.resource,
+                sr.holders.len(),
+                sr.capacity,
+                holder_list,
+                sr.queue.len()
+            ));
+        }
     }
     if !s.resource_queues.is_empty() {
         out.push_str(&format!(
