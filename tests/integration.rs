@@ -459,6 +459,7 @@ scope = []
 #[test]
 fn test_threaded_chat_and_wait() {
     let (_tmp, main_repo, _wt_auth) = setup_repo_with_worktree();
+    assert_eq!(run_parley(&main_repo, &["--agent", "codex", "join"]).0, 0);
 
     // Initial message from agy opening thread.
     let (code, out, _) = run_parley(
@@ -2033,6 +2034,7 @@ fn test_claim_lane_owner_warning_and_inbox_hint() {
                 "--agent",
                 "render-lead",
                 "msg",
+                "--allow-unknown-recipient",
                 "--to",
                 "@mcp-agent",
                 "Please check before touching render!"
@@ -2190,6 +2192,7 @@ fn test_wait_on_claim_release_and_handoff() {
                     "holder",
                     "handoff",
                     "create",
+                    "--allow-unknown-recipient",
                     "--to",
                     "waiter",
                     "--summary",
@@ -2843,6 +2846,7 @@ fn test_hook_silent_when_solo_and_active_when_enabled() {
                 "--harness",
                 "codex",
                 "msg",
+                "--allow-unknown-recipient",
                 "--to",
                 "@claude-me",
                 "Heads up"
@@ -3566,6 +3570,7 @@ fn test_stats_backfills_legacy_db_without_telemetry_table() {
                 "--harness",
                 "codex",
                 "msg",
+                "--allow-unknown-recipient",
                 "--to",
                 "@claude-b",
                 "hello"
@@ -3788,6 +3793,21 @@ fn test_msg_comma_recipients_split_and_warn_unknown() {
     assert_eq!(run_parley(&repo, &["--agent", "alice", "brief"]).0, 0);
     assert_eq!(run_parley(&repo, &["--agent", "bob", "brief"]).0, 0);
 
+    // Without --allow-unknown-recipient, `@ghost` causes the call to fail with a suggestion.
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "alice",
+            "msg",
+            "--to",
+            "@bob,@ghost",
+            "Rejected without escape hatch",
+        ],
+    );
+    assert_ne!(code, 0);
+    assert!(err.contains("unknown recipient `ghost`"), "err={err}");
+
     let (code, msg_out, err) = run_parley(
         &repo,
         &[
@@ -3796,6 +3816,7 @@ fn test_msg_comma_recipients_split_and_warn_unknown() {
             "--agent",
             "alice",
             "msg",
+            "--allow-unknown-recipient",
             "--to",
             "@bob,@alice,@bob,@ghost",
             "Multi-target ping",
@@ -3835,6 +3856,7 @@ fn test_msg_comma_recipients_split_and_warn_unknown() {
 fn test_reply_to_inherits_thread_and_validates_parent() {
     let tmp = TempDir::new().unwrap();
     let repo = init_plain_repo(&tmp);
+    assert_eq!(run_parley(&repo, &["--agent", "bob", "join"]).0, 0);
 
     let (code, q_out, err) = run_parley(
         &repo,
@@ -4206,6 +4228,7 @@ fn test_session_start_hook_no_ack_and_init_hooks() {
                 "--harness",
                 "codex",
                 "msg",
+                "--allow-unknown-recipient",
                 "--to",
                 "@claude-peer",
                 "Do not drop me",
@@ -4727,6 +4750,8 @@ fn test_handoff_lifecycle_expiry_validation_amend_and_brief_filtering() {
     );
 
     // 3. Recipient-scoped supersession: `@bob` stays pending when `@carol` is created.
+    assert_eq!(run_parley(&repo, &["--agent", "bob", "join"]).0, 0);
+    assert_eq!(run_parley(&repo, &["--agent", "carol", "join"]).0, 0);
     let (code, out_bob, err) = run_parley(
         &repo,
         &[
@@ -6211,7 +6236,15 @@ fn test_readonly_log_and_observer_session() {
     assert_eq!(c, 0, "alice join failed: {err}");
     let (c, _, err) = run_parley(
         &repo,
-        &["--agent", "alice", "msg", "--to", "bob", "hello from alice"],
+        &[
+            "--agent",
+            "alice",
+            "msg",
+            "--allow-unknown-recipient",
+            "--to",
+            "bob",
+            "hello from alice",
+        ],
     );
     assert_eq!(c, 0, "alice msg failed: {err}");
 
@@ -9064,6 +9097,7 @@ fn test_fresh_agent_broadcast_cap_newest_first_and_direct_fifo() {
                 "--agent",
                 "coord",
                 "msg",
+                "--allow-unknown-recipient",
                 "--to",
                 "@new-agent",
                 "DIRECT_FOR_NEW_AGENT",
@@ -10370,7 +10404,7 @@ fn hook_reply(stdout: &str) -> Value {
 }
 
 fn peer_msg(repo: &Path, args: &[&str]) {
-    let mut full = vec!["--agent", "peer", "msg"];
+    let mut full = vec!["--agent", "peer", "msg", "--allow-unknown-recipient"];
     full.extend_from_slice(args);
     let (code, _, err) = run_parley(repo, &full);
     assert_eq!(code, 0, "peer msg {args:?}: {err}");
@@ -10641,7 +10675,16 @@ fn test_claude_hook_alerts_fold_corrected_and_retracted_messages() {
     let (code, _, err) = run_parley(&repo, &["enable"]);
     assert_eq!(code, 0, "enable: {err}");
     let send = |args: &[&str]| -> String {
-        let mut full = vec!["--format", "json", "--agent", "peer", "msg", "--to", "me"];
+        let mut full = vec![
+            "--format",
+            "json",
+            "--agent",
+            "peer",
+            "msg",
+            "--allow-unknown-recipient",
+            "--to",
+            "me",
+        ];
         full.extend_from_slice(args);
         let (code, out, err) = run_parley(&repo, &full);
         assert_eq!(code, 0, "msg {args:?}: {err}");
@@ -11466,4 +11509,256 @@ fn test_tight_budget_brief_still_lists_a_proposal_awaiting_the_callers_vote() {
         1,
         "the proposal text survives a budget too small for it:\n{brief}"
     );
+}
+
+#[test]
+fn test_recipient_validation_handoff_at_strip_placeholders_lease_expiry_and_orphans() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    assert_eq!(run_parley(&repo, &["--agent", "alice", "join"]).0, 0);
+    assert_eq!(run_parley(&repo, &["--agent", "coord", "join"]).0, 0);
+
+    // 1. Handoff `--to @coord` strips leading `@` canonically and delivers in `coord`'s brief.
+    let (code, h_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "handoff",
+            "create",
+            "--to",
+            "@coord",
+            "--summary",
+            "Normalized @coord handoff",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let h_val: Value = serde_json::from_str(&h_out).unwrap();
+    assert_eq!(h_val["to"], "coord");
+    assert!(h_val.get("warnings").is_none() || h_val["warnings"].as_array().unwrap().is_empty());
+
+    let (code, coord_brief, err) =
+        run_parley(&repo, &["--format", "json", "--agent", "coord", "brief"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let coord_val: Value = serde_json::from_str(&coord_brief).unwrap();
+    assert!(
+        coord_val["pending_handoffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["summary"] == "Normalized @coord handoff"),
+        "{coord_val}"
+    );
+
+    // 2. Placeholder / path-like / empty recipient IDs are hard-rejected even with `--allow-unknown-recipient`.
+    for bad in ["/root", "", "@", "foo/bar", "bad agent"] {
+        let (code, _, err) = run_parley(
+            &repo,
+            &[
+                "--agent",
+                "alice",
+                "msg",
+                "--allow-unknown-recipient",
+                "--to",
+                bad,
+                "Should reject",
+            ],
+        );
+        assert_ne!(code, 0, "bad recipient {bad:?} should fail");
+        assert!(
+            err.contains("cannot be empty") || err.contains("placeholder or path-like"),
+            "bad recipient {bad:?} err={err}"
+        );
+
+        let (code, _, err) = run_parley(
+            &repo,
+            &[
+                "--agent",
+                "alice",
+                "handoff",
+                "create",
+                "--allow-unknown-recipient",
+                "--to",
+                bad,
+                "--summary",
+                "Should reject",
+            ],
+        );
+        assert_ne!(code, 0, "bad handoff recipient {bad:?} should fail: {err}");
+    }
+
+    // 3. Unknown recipient fails on both `msg` and `handoff` with closest-ID suggestion.
+    let (code, _, err) = run_parley(
+        &repo,
+        &["--agent", "alice", "msg", "--to", "cooord", "Typo ping"],
+    );
+    assert_ne!(code, 0);
+    assert!(err.contains("unknown recipient `cooord`"), "err={err}");
+    assert!(err.contains("`coord`"), "expected closest-ID hint: {err}");
+    assert!(err.contains("--allow-unknown-recipient"), "err={err}");
+
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "alice",
+            "handoff",
+            "create",
+            "--to",
+            "cooord",
+            "--summary",
+            "Typo handoff",
+        ],
+    );
+    assert_ne!(code, 0);
+    assert!(err.contains("unknown recipient `cooord`"), "err={err}");
+    assert!(err.contains("`coord`"), "expected closest-ID hint: {err}");
+
+    // 4. `--allow-unknown-recipient` succeeds on both `msg` and `handoff`, emitting a warning
+    //    and surfacing orphan pending handoffs in `doctor` and full `brief`.
+    let (code, orphan_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "handoff",
+            "create",
+            "--allow-unknown-recipient",
+            "--to",
+            "@planned-worker",
+            "--summary",
+            "Future worker handoff",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let orphan_val: Value = serde_json::from_str(&orphan_out).unwrap();
+    let orphan_id = orphan_val["id"].as_str().unwrap().to_string();
+    assert_eq!(orphan_val["to"], "planned-worker");
+    assert!(
+        orphan_val["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("@planned-worker")),
+        "{orphan_val}"
+    );
+
+    let (code, doc_out, err) = run_parley(&repo, &["--format", "json", "doctor"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let doc_val: Value = serde_json::from_str(&doc_out).unwrap();
+    assert!(
+        doc_val["orphan_pending_handoffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == orphan_id && h["to"] == "planned-worker"),
+        "{doc_val}"
+    );
+
+    let (code, doc_md, err) = run_parley(&repo, &["doctor"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(doc_md.contains("orphan pending handoff"), "{doc_md}");
+    assert!(doc_md.contains("planned-worker"), "{doc_md}");
+
+    let (code, full_brief, err) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "coord", "brief", "--mode", "full",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let full_val: Value = serde_json::from_str(&full_brief).unwrap();
+    assert!(
+        full_val["reality_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "orphan_handoffs"),
+        "{full_val}"
+    );
+
+    // 5. Expired lease (`lease_expires_at < now`, before sweep runs) emits a recipient warning.
+    assert_eq!(run_parley(&repo, &["--agent", "stale-peer", "join"]).0, 0);
+    let db_path = repo.join(".git/parley/state.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE sessions SET status = 'active', lease_expires_at = '2020-01-01T00:00:00Z' WHERE agent_id = 'stale-peer'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (code, expired_msg_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "msg",
+            "--to",
+            "stale-peer",
+            "Are you still alive?",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let expired_msg_val: Value = serde_json::from_str(&expired_msg_out).unwrap();
+    assert!(
+        expired_msg_val["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("lease has expired")),
+        "{expired_msg_val}"
+    );
+
+    // 6. MCP `parley_message` and `parley_handoff` reject unknown recipients unless
+    //    `allow_unknown_recipient: true` is passed, and surface warnings in compact text.
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "alice", "mcp"],
+        &[
+            mcp_call(
+                1,
+                "parley_message",
+                json!({ "to": ["@unknown-mcp"], "body": "blocked by default" }),
+            ),
+            mcp_call(
+                2,
+                "parley_handoff",
+                json!({ "action": "create", "to": "@unknown-mcp", "summary": "blocked" }),
+            ),
+            mcp_call(
+                3,
+                "parley_handoff",
+                json!({
+                    "action": "create",
+                    "to": "@unknown-mcp",
+                    "summary": "allowed via flag",
+                    "allow_unknown_recipient": true
+                }),
+            ),
+        ],
+    );
+    assert_eq!(resps[0]["result"]["isError"], true, "{}", resps[0]);
+    assert!(
+        mcp_text(&resps[0]).contains("unknown recipient `unknown-mcp`"),
+        "{}",
+        resps[0]
+    );
+    assert_eq!(resps[1]["result"]["isError"], true, "{}", resps[1]);
+    assert!(
+        mcp_text(&resps[1]).contains("unknown recipient `unknown-mcp`"),
+        "{}",
+        resps[1]
+    );
+    let ok_text = mcp_text(&resps[2]);
+    assert!(ok_text.contains("ok handoff"), "{ok_text}");
+    assert!(ok_text.contains("warn:"), "{ok_text}");
+    assert!(ok_text.contains("@unknown-mcp"), "{ok_text}");
 }

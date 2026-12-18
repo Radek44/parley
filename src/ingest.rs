@@ -247,6 +247,7 @@ pub fn ingest_once(
             corrects: Vec::new(),
             retracts: Vec::new(),
             allow_secret_like: opts.allow_secret_like,
+            allow_unknown_recipient: true,
         })?;
 
         engine

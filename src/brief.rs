@@ -649,6 +649,27 @@ pub fn build_brief_with_meta(
     });
 
     let mut ws_warnings = lost_claim_warnings;
+    if mode == "full" || cursor == 0 {
+        let orphans = store.list_orphan_pending_handoffs()?;
+        if !orphans.is_empty() {
+            let preview: Vec<String> = orphans
+                .iter()
+                .take(3)
+                .map(|h| format!("`{}` -> `{}`", h.id, h.to.as_deref().unwrap_or("-")))
+                .collect();
+            ws_warnings.push(RealityWarning {
+                kind: "orphan_handoffs".to_string(),
+                worktree: None,
+                paths: Vec::new(),
+                total_count: orphans.len(),
+                detail: Some(format!(
+                    "{} orphan pending handoff(s) addressed to unknown recipient(s): {} (retarget with `parley handoff amend <id> --to <agent>` or `dismiss`)",
+                    orphans.len(),
+                    preview.join(", ")
+                )),
+            });
+        }
+    }
     ws_warnings.extend(workspace_warnings(
         store,
         &req.agent_id,

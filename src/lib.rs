@@ -230,6 +230,8 @@ pub struct DoctorReport {
     pub missing_claude_hooks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphan_pending_handoffs: Vec<Handoff>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1092,6 +1094,7 @@ impl Engine {
             Vec::new(),
             Vec::new(),
             allow_secret_like,
+            false,
         )
     }
 
@@ -1109,6 +1112,7 @@ impl Engine {
         corrects: Vec<String>,
         retracts: Vec<String>,
         allow_secret_like: bool,
+        allow_unknown_recipient: bool,
     ) -> Result<Message, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
@@ -1123,6 +1127,7 @@ impl Engine {
             corrects,
             retracts,
             allow_secret_like,
+            allow_unknown_recipient,
         })
     }
 
@@ -1259,6 +1264,7 @@ impl Engine {
         durable: bool,
         supersedes: Option<String>,
         allow_secret_like: bool,
+        allow_unknown_recipient: bool,
     ) -> Result<Handoff, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
@@ -1278,6 +1284,7 @@ impl Engine {
                 supersedes,
                 created_at: None,
                 allow_secret_like,
+                allow_unknown_recipient,
             },
             self.repo_root(),
         )?;
@@ -1305,6 +1312,7 @@ impl Engine {
         risks: Option<Vec<String>>,
         durable: Option<bool>,
         allow_secret_like: bool,
+        allow_unknown_recipient: bool,
     ) -> Result<Handoff, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
@@ -1321,6 +1329,7 @@ impl Engine {
                 risks,
                 durable,
                 allow_secret_like,
+                allow_unknown_recipient,
             },
             self.repo_root(),
         )?;
@@ -1752,6 +1761,10 @@ impl Engine {
             .filter(|m| !m.up_to_date)
             .collect();
         let (missing_claude_hooks, hooks_warning) = claude_hooks_audit();
+        let orphan_pending_handoffs = self
+            .store
+            .list_orphan_pending_handoffs()
+            .unwrap_or_default();
 
         DoctorReport {
             ok: self.store.db_path().is_file(),
@@ -1779,6 +1792,7 @@ impl Engine {
             claude_hooks_configured,
             missing_claude_hooks,
             hooks_warning,
+            orphan_pending_handoffs,
         }
     }
 
@@ -1925,6 +1939,7 @@ impl Engine {
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
+                    allow_unknown_recipient: true,
                     ..Default::default()
                 })?;
                 notified_agents.push(aid.clone());
