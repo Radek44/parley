@@ -30,7 +30,7 @@ use crate::model::{
     ResourceQueueEntry, Session, Task, TaskNote, TaskSyncItem, TaskSyncReport,
 };
 use crate::store::{
-    derive_project_id, resolve_store_dir, ActionRecordRequest, ClaimAcquireRequest,
+    derive_project_id, resolve_store_dir, ActionRecordRequest, BoardQuery, ClaimAcquireRequest,
     ClaimAcquireResult, FactRecordRequest, HandoffCreateRequest, MessageSendRequest,
     ProposalCreateRequest, ProposalVoteRequest, Store, TaskUpsertRequest, WaitResult,
 };
@@ -1491,8 +1491,25 @@ impl Engine {
         include_done: bool,
         since_seq: Option<i64>,
     ) -> Result<BoardReport, AppError> {
-        self.store
-            .build_board(&self.project_id, owner, include_done, since_seq)
+        self.board_with_query(owner, include_done, since_seq, false, None)
+    }
+
+    pub fn board_with_query(
+        &self,
+        owner: Option<&str>,
+        include_done: bool,
+        since_seq: Option<i64>,
+        include_unattended_changes: bool,
+        limit: Option<usize>,
+    ) -> Result<BoardReport, AppError> {
+        self.store.build_board_with_query(BoardQuery {
+            project_id: &self.project_id,
+            owner,
+            include_done,
+            since_seq,
+            include_unattended_changes,
+            limit,
+        })
     }
 
     pub fn record_action(
@@ -2231,6 +2248,15 @@ pub fn format_board_markdown(b: &BoardReport) -> String {
                 format_board_age(e.age_seconds)
             ));
         }
+    }
+    if b.has_more {
+        let next = b.next_cursor.map(|c| c.to_string()).unwrap_or_default();
+        out.push_str(&format!(
+            "\n_More entries available (total matched: {}); re-run with `--since {next}`._\n",
+            b.total_matched.unwrap_or(0)
+        ));
+    } else if let Some(next) = b.next_cursor {
+        out.push_str(&format!("\n_next_cursor: {next}_\n"));
     }
     out
 }

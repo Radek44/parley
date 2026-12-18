@@ -12634,3 +12634,364 @@ fn test_expired_external_writer_advisory_check_acquire_exclusions_release_and_ac
         "{expired_old}"
     );
 }
+
+#[test]
+fn test_board_incremental_unattended_transitions_dedup_filters_and_lossless_pagination() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let db_path = repo.join(".git/parley/state.db");
+
+    // Helper to read latest seq cleanly via `status --format json`.
+    let latest_seq = || -> i64 {
+        let (_, out, _) = run_parley(&repo, &["--format", "json", "status"]);
+        serde_json::from_str::<Value>(&out).unwrap()["latest_seq"]
+            .as_i64()
+            .unwrap()
+    };
+    let collect_ids = |board: &Value| -> Vec<String> {
+        let mut ids = Vec::new();
+        for col in board["columns"].as_array().unwrap() {
+            for e in col["entries"].as_array().unwrap() {
+                ids.push(e["task"]["id"].as_str().unwrap().to_string());
+            }
+        }
+        ids
+    };
+
+    // 1. Setup active owners and tasks: `alice` owns T-ALICE, `steady` owns T-STEADY, `done-owner` owns T-DONE.
+    assert_eq!(run_parley(&repo, &["--agent", "alice", "join"]).0, 0);
+    assert_eq!(run_parley(&repo, &["--agent", "steady", "join"]).0, 0);
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "alice",
+                "task",
+                "add",
+                "--id",
+                "T-ALICE",
+                "--title",
+                "Alice task",
+                "--owner",
+                "alice",
+                "--status",
+                "in_progress",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "steady",
+                "task",
+                "add",
+                "--id",
+                "T-STEADY",
+                "--title",
+                "Steady active task",
+                "--owner",
+                "steady",
+                "--status",
+                "open",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "done-owner",
+                "task",
+                "add",
+                "--id",
+                "T-DONE",
+                "--title",
+                "Completed task",
+                "--owner",
+                "done-owner",
+                "--status",
+                "done",
+            ]
+        )
+        .0,
+        0
+    );
+
+    let cursor0 = latest_seq();
+
+    // `steady` renews (stays active, unchanged unattended state), while `alice` & `done-owner` leave without editing tasks.
+    assert_eq!(run_parley(&repo, &["--agent", "steady", "brief"]).0, 0);
+    assert_eq!(run_parley(&repo, &["--agent", "alice", "leave"]).0, 0);
+    assert_eq!(run_parley(&repo, &["--agent", "done-owner", "leave"]).0, 0);
+
+    // Default incremental board (without opt-in flag) preserves task-write-only delta behavior (empty).
+    let (code, def_out, err) = run_parley(
+        &repo,
+        &["--format", "json", "board", "--since", &cursor0.to_string()],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let def_board: Value = serde_json::from_str(&def_out).unwrap();
+    assert!(collect_ids(&def_board).is_empty(), "{def_board}");
+
+    // Opt-in `--include-unattended-changes` surfaces `T-ALICE` (unattended=true), skips `T-STEADY` and `T-DONE`.
+    let (code, opt_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "board",
+            "--since",
+            &cursor0.to_string(),
+            "--include-unattended-changes",
+            "--all",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let opt_board: Value = serde_json::from_str(&opt_out).unwrap();
+    assert_eq!(collect_ids(&opt_board), vec!["T-ALICE"]);
+    assert_eq!(
+        opt_board["columns"][0]["entries"][0]["unattended"],
+        json!(true)
+    );
+
+    let cursor1 = opt_board["next_cursor"].as_i64().unwrap();
+
+    // 2. Owner return (`join`) flips `T-ALICE` back (`unattended=false`).
+    assert_eq!(run_parley(&repo, &["--agent", "alice", "join"]).0, 0);
+    let (code, ret_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "board",
+            "--since",
+            &cursor1.to_string(),
+            "--include-unattended-changes",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let ret_board: Value = serde_json::from_str(&ret_out).unwrap();
+    assert_eq!(collect_ids(&ret_board), vec!["T-ALICE"]);
+    assert!(!ret_board["columns"][0]["entries"][0]["unattended"]
+        .as_bool()
+        .unwrap_or(false));
+    let cursor2 = ret_board["next_cursor"].as_i64().unwrap();
+
+    // 3. Expiry transitions `alice` -> `expired` and surfaces `T-ALICE` again (`unattended=true`).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE sessions SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE agent_id = 'alice'",
+            [],
+        )
+        .unwrap();
+    }
+    let (code, exp_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "board",
+            "--since",
+            &cursor2.to_string(),
+            "--include-unattended-changes",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let exp_board: Value = serde_json::from_str(&exp_out).unwrap();
+    assert_eq!(collect_ids(&exp_board), vec!["T-ALICE"]);
+    assert_eq!(
+        exp_board["columns"][0]["entries"][0]["unattended"],
+        json!(true)
+    );
+    let cursor3 = exp_board["next_cursor"].as_i64().unwrap();
+
+    // 4. Dedup + `--owner` filter + lossless tied-seq & distinct-seq pagination.
+    assert_eq!(run_parley(&repo, &["--agent", "multi", "join"]).0, 0);
+    for id in ["T-M1", "T-M2", "T-M3"] {
+        assert_eq!(
+            run_parley(
+                &repo,
+                &[
+                    "--agent",
+                    "multi",
+                    "task",
+                    "add",
+                    "--id",
+                    id,
+                    "--title",
+                    id,
+                    "--owner",
+                    "multi",
+                    "--status",
+                    "in_progress",
+                ]
+            )
+            .0,
+            0
+        );
+    }
+    let page_start = latest_seq();
+
+    // Update `T-M1` AND have `multi` leave -> `T-M1`, `T-M2`, `T-M3` all share `session.left` seq S1
+    // (with `T-M1` deduplicated cleanly to once!). Then update `T-STEADY` at S2 > S1.
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "multi",
+                "task",
+                "update",
+                "T-M1",
+                "--title",
+                "T-M1 updated",
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(run_parley(&repo, &["--agent", "multi", "leave"]).0, 0);
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "steady",
+                "task",
+                "update",
+                "T-STEADY",
+                "--title",
+                "Steady updated",
+            ]
+        )
+        .0,
+        0
+    );
+
+    // Owner filter `--owner multi` excludes `T-STEADY` and shows each `multi` task exactly once.
+    let (code, owner_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "board",
+            "--since",
+            &page_start.to_string(),
+            "--include-unattended-changes",
+            "--owner",
+            "multi",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let mut owner_ids = collect_ids(&serde_json::from_str(&owner_out).unwrap());
+    owner_ids.sort();
+    assert_eq!(owner_ids, vec!["T-M1", "T-M2", "T-M3"]);
+
+    // Lossless pagination via MCP `parley_board` with `limit=2` over `[T-M1(S1), T-M2(S1), T-M3(S1), T-STEADY(S2)]`:
+    // First page must expand tied seq S1 to keep M1, M2, M3 together (`has_more=true`), second page returns T-STEADY (`has_more=false`).
+    let mut collected = Vec::new();
+    let mut next_since = page_start.max(cursor3);
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "mcp-board", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_board",
+            json!({
+                "since_seq": next_since,
+                "include_unattended_changes": true,
+                "limit": 2,
+                "format": "json"
+            }),
+        )],
+    );
+    let p1: Value = serde_json::from_str(mcp_text(&resps[0]).trim()).unwrap();
+    let p1_ids = collect_ids(&p1);
+    assert_eq!(p1["has_more"], json!(true), "{p1}");
+    assert_eq!(p1_ids.len(), 3, "tied seq group must not drop M3: {p1}");
+    collected.extend(p1_ids);
+    next_since = p1["next_cursor"].as_i64().unwrap();
+
+    let (code, p2_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "board",
+            "--since",
+            &next_since.to_string(),
+            "--include-unattended-changes",
+            "--limit",
+            "2",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let p2: Value = serde_json::from_str(&p2_out).unwrap();
+    assert!(!p2["has_more"].as_bool().unwrap_or(false), "{p2}");
+    let p2_ids = collect_ids(&p2);
+    assert_eq!(p2_ids, vec!["T-STEADY"]);
+    collected.extend(p2_ids);
+    collected.sort();
+    assert_eq!(collected, vec!["T-M1", "T-M2", "T-M3", "T-STEADY"]);
+
+    // Distinct-seq multi-page pagination (`limit=1` across two separate updates) drops zero items.
+    let distinct_start = latest_seq();
+    assert_eq!(
+        run_parley(
+            &repo,
+            &["--agent", "steady", "task", "update", "T-M1", "--status", "open"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &repo,
+            &["--agent", "steady", "task", "update", "T-M2", "--status", "open"]
+        )
+        .0,
+        0
+    );
+    let (code, d1_out, _) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "board",
+            "--since",
+            &distinct_start.to_string(),
+            "--limit",
+            "1",
+        ],
+    );
+    assert_eq!(code, 0);
+    let d1: Value = serde_json::from_str(&d1_out).unwrap();
+    assert_eq!(d1["has_more"], json!(true));
+    assert_eq!(collect_ids(&d1), vec!["T-M1"]);
+    let d1_cursor = d1["next_cursor"].as_i64().unwrap();
+    let (code, d2_out, _) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "board",
+            "--since",
+            &d1_cursor.to_string(),
+            "--limit",
+            "1",
+        ],
+    );
+    assert_eq!(code, 0);
+    let d2: Value = serde_json::from_str(&d2_out).unwrap();
+    assert!(!d2["has_more"].as_bool().unwrap_or(false));
+    assert_eq!(collect_ids(&d2), vec!["T-M2"]);
+}

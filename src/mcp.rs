@@ -1704,7 +1704,21 @@ fn call_tool(
                 };
                 let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
                 let since_seq = args.get("since_seq").and_then(|v| v.as_i64());
-                let report = engine.board(owner.as_deref(), all, since_seq)?;
+                let include_unattended_changes = args
+                    .get("include_unattended_changes")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let report = engine.board_with_query(
+                    owner.as_deref(),
+                    all,
+                    since_seq,
+                    include_unattended_changes,
+                    limit,
+                )?;
                 if !want_json {
                     text_override = Some(crate::format_board_markdown(&report));
                 }
@@ -2613,6 +2627,8 @@ fn tool_definitions() -> Value {
                     "mine": { "type": "boolean" },
                     "owner": { "type": "string" },
                     "since_seq": { "type": "integer" },
+                    "include_unattended_changes": { "type": "boolean", "description": "With since_seq, include open tasks whose owner left, expired, or returned since the cursor" },
+                    "limit": { "type": "integer", "description": "Maximum changed tasks to return per incremental page (lossless at sequence boundaries)" },
                     "all": { "type": "boolean" }
                 }
             }

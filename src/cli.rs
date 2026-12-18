@@ -838,6 +838,12 @@ pub struct BoardArgs {
     /// Show only tasks updated or noted after this sequence number
     #[arg(long)]
     pub since: Option<i64>,
+    /// With `--since`, also include open tasks whose owner's unattended status transitioned (left, expired, or returned)
+    #[arg(long = "include-unattended-changes")]
+    pub include_unattended_changes: bool,
+    /// Maximum changed rows to return per incremental page (lossless on tied sequence numbers)
+    #[arg(long)]
+    pub limit: Option<usize>,
     /// Include completed (`done` / `cancelled`) tasks
     #[arg(long)]
     pub all: bool,
@@ -2402,7 +2408,13 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             } else {
                 args.owner
             };
-            let report = engine.board(owner.as_deref(), args.all, args.since)?;
+            let report = engine.board_with_query(
+                owner.as_deref(),
+                args.all,
+                args.since,
+                args.include_unattended_changes,
+                args.limit,
+            )?;
             let md = crate::format_board_markdown(&report);
             if let Some(ref out_path) = args.out {
                 let resolved = if out_path.is_absolute() {

@@ -205,6 +205,12 @@ pub struct BoardReport {
     pub unattended_count: usize,
     pub counts: BTreeMap<String, usize>,
     pub columns: Vec<BoardColumn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_matched: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
