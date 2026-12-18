@@ -33,6 +33,7 @@ pub fn render_ok(tool: &str, action: Option<&str>, val: &Value) -> String {
         ("parley_wait", _) => wait(&mut out, &mut rest),
         ("parley_handoff", action) => handoff(&mut out, &mut rest, action),
         ("parley_act", _) => act(&mut out, &mut rest),
+        ("parley_hold", _) => hold(&mut out, &mut rest),
         ("parley_leave", _) => leave(&mut out, &mut rest),
         ("parley_discover", _) => discover(&mut out, &mut rest),
         _ => {}
@@ -218,6 +219,11 @@ fn claim(out: &mut String, rest: &mut Map<String, Value>) {
 fn task(out: &mut String, rest: &mut Map<String, Value>) {
     if let Some(t) = rest.remove("task").filter(|v| !v.is_null()) {
         push_line(out, &format!("ok task {}", task_line(&t, false)));
+    }
+    if let Some(Value::Array(items)) = rest.remove("warnings") {
+        for w in &items {
+            push_line(out, &format!("warn: {}", scalar(w)));
+        }
     }
     if let Some(n) = rest.remove("note").filter(|v| !v.is_null()) {
         push_line(
@@ -442,6 +448,52 @@ fn act(out: &mut String, rest: &mut Map<String, Value>) {
         push_line(out, &format!("actions: {}", items.len()));
         for a in &items {
             push_line(out, &format!("- {}", action_line(a)));
+        }
+    }
+}
+
+fn hold(out: &mut String, rest: &mut Map<String, Value>) {
+    if let Some(h) = rest.remove("hold").filter(|v| !v.is_null()) {
+        let until = h
+            .get("until_at")
+            .and_then(Value::as_str)
+            .map(|u| format!(" until {u}"))
+            .unwrap_or_default();
+        push_line(
+            out,
+            &format!(
+                "ok hold {} `{}` by @{}{until}: {}",
+                str_of(&h, "id"),
+                str_of(&h, "target"),
+                str_of(&h, "holder"),
+                str_of(&h, "reason"),
+            ),
+        );
+    }
+    if let Some(released) = rest.remove("released").and_then(|v| v.as_u64()) {
+        let target = take_str(rest, "target").unwrap_or_default();
+        push_line(out, &format!("ok cleared {released} hold(s) on `{target}`"));
+    }
+    if let Some(Value::Array(items)) = rest.remove("holds") {
+        push_line(out, &format!("holds: {}", items.len()));
+        for h in &items {
+            let until = h
+                .get("until_at")
+                .and_then(Value::as_str)
+                .map(|u| format!(" until {u}"))
+                .unwrap_or_default();
+            push_line(
+                out,
+                &format!(
+                    "- {} [{}] `{}` by @{} ({}{until}): {}",
+                    str_of(h, "id"),
+                    str_of(h, "status"),
+                    str_of(h, "target"),
+                    str_of(h, "holder"),
+                    str_of(h, "age"),
+                    str_of(h, "reason"),
+                ),
+            );
         }
     }
 }

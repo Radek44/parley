@@ -920,7 +920,7 @@ fn test_stdio_mcp_server_end_to_end() {
         }),
     );
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
 
     let brief_resp = send_and_recv(
         &mut stdin,
@@ -12125,4 +12125,249 @@ fn test_stopped_sessions_successor_inference_replaces_orphans_and_stale_cursor()
             .any(|w| w["kind"] == "stale_cursor"),
         "expected stale_cursor reality warning: {worker_brief}"
     );
+}
+
+#[test]
+fn test_durable_holds_lifecycle_enforcement_override_blocked_task_and_mcp() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    // 1. Coordinator sets a durable hold on lane:pr-44 + task T-PR44 and then leaves.
+    assert_eq!(run_parley(&repo, &["--agent", "coord", "join"]).0, 0);
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "coord",
+                "task",
+                "add",
+                "--id",
+                "T-PR44",
+                "--title",
+                "Accuracy fixes on PR 44",
+                "--scope",
+                "lane:pr-44",
+                "--url",
+                "https://github.com/org/repo/pull/44",
+            ]
+        )
+        .0,
+        0
+    );
+    let (code, hold_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "coord",
+            "hold",
+            "lane:pr-44",
+            "--reason",
+            "9 of 12 checks failed — do not merge",
+            "--until-cleared",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let hold_val: Value = serde_json::from_str(&hold_out).unwrap();
+    assert_eq!(hold_val["status"], "active");
+    assert_eq!(hold_val["holder"], "coord");
+    assert_eq!(hold_val["target"], "lane:pr-44");
+
+    // Coordinator leaves normally; hold remains active and visible in brief, task list, and board.
+    assert_eq!(run_parley(&repo, &["--agent", "coord", "leave"]).0, 0);
+
+    let (code, worker_brief_out, err) =
+        run_parley(&repo, &["--format", "json", "--agent", "worker", "brief"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let worker_brief: Value = serde_json::from_str(&worker_brief_out).unwrap();
+    assert!(
+        worker_brief["holds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["target"] == "lane:pr-44" && h["holder"] == "coord"),
+        "{worker_brief}"
+    );
+    let (code, brief_md, _) = run_parley(&repo, &["--agent", "worker", "brief"]);
+    assert_eq!(code, 0);
+    assert!(brief_md.contains("### Active Holds"), "{brief_md}");
+    assert!(brief_md.contains("9 of 12 checks failed"), "{brief_md}");
+
+    let (code, task_list_md, _) = run_parley(&repo, &["task", "list"]);
+    assert_eq!(code, 0);
+    assert!(task_list_md.contains("HELD by @coord"), "{task_list_md}");
+    let (code, board_md, _) = run_parley(&repo, &["board"]);
+    assert_eq!(code, 0);
+    assert!(board_md.contains("HELD by @coord"), "{board_md}");
+
+    // 2. Claiming held target fails by default and notifies @coord.
+    let (code, _, err) = run_parley(&repo, &["--agent", "worker", "claim", "lane:pr-44"]);
+    assert_ne!(code, 0, "claim on held target must fail without override");
+    assert!(err.contains("durable hold"), "err={err}");
+    assert!(err.contains("--override-hold"), "err={err}");
+
+    // `act` on held PR fails by default and notifies @coord.
+    let (code, _, err) = run_parley(&repo, &["--agent", "worker", "act", "pr-merge", "pr:44"]);
+    assert_ne!(code, 0, "act on held target must fail without override");
+    assert!(err.contains("durable hold"), "err={err}");
+    assert!(err.contains("--override-hold"), "err={err}");
+
+    // 3. Overriding hold on claim & act succeeds with warning AND notifies @coord.
+    let (code, claim_ok, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "worker",
+            "claim",
+            "lane:pr-44",
+            "--override-hold",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let claim_val: Value = serde_json::from_str(&claim_ok).unwrap();
+    assert!(
+        claim_val["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("durable hold active")),
+        "{claim_val}"
+    );
+
+    let (code, act_ok, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "worker",
+            "act",
+            "pr-merge",
+            "pr:44",
+            "--override-hold",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let act_val: Value = serde_json::from_str(&act_ok).unwrap();
+    assert!(
+        act_val["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("durable hold overridden")),
+        "{act_val}"
+    );
+
+    // 4. Moving held task to `review` warns and notifies @coord.
+    let (code, task_upd, err) = run_parley(
+        &repo,
+        &[
+            "--format", "json", "--agent", "worker", "task", "update", "T-PR44", "--status",
+            "review",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let task_val: Value = serde_json::from_str(&task_upd).unwrap();
+    assert!(
+        task_val["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("while held")),
+        "{task_val}"
+    );
+
+    // Confirm @coord received notifications on rejoin.
+    let (code, coord_brief, err) =
+        run_parley(&repo, &["--format", "json", "--agent", "coord", "brief"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let coord_val: Value = serde_json::from_str(&coord_brief).unwrap();
+    let unread = coord_val["unread_messages"].as_array().unwrap();
+    assert!(
+        unread.iter().any(|m| {
+            m["body"].as_str().unwrap().contains("attempted")
+                || m["body"].as_str().unwrap().contains("overrode")
+        }),
+        "{coord_val}"
+    );
+    assert!(
+        unread.iter().any(|m| m["body"]
+            .as_str()
+            .unwrap()
+            .contains("moved held task `T-PR44`")),
+        "{coord_val}"
+    );
+
+    // 5. `task --status blocked --note "..."` automatically creates a durable hold.
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "coord",
+                "task",
+                "add",
+                "--id",
+                "T-BLK",
+                "--title",
+                "Blocked migration",
+                "--status",
+                "blocked",
+                "--note",
+                "Waiting for DB review",
+            ]
+        )
+        .0,
+        0
+    );
+    let (code, holds_json, err) = run_parley(&repo, &["--format", "json", "hold", "--list"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let holds: Value = serde_json::from_str(&holds_json).unwrap();
+    assert!(
+        holds
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["target"] == "T-BLK" && h["reason"] == "Waiting for DB review"),
+        "{holds}"
+    );
+
+    // 6. MCP `parley_hold` set, list, release + `release` unlocks claim.
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "coord", "mcp"],
+        &[
+            mcp_call(
+                1,
+                "parley_hold",
+                json!({
+                    "action": "set",
+                    "target": "lane:docs",
+                    "reason": "Hold docs until schema settles",
+                    "until": "4h"
+                }),
+            ),
+            mcp_call(2, "parley_hold", json!({ "action": "list" })),
+            mcp_call(
+                3,
+                "parley_hold",
+                json!({ "action": "release", "target": "lane:pr-44" }),
+            ),
+        ],
+    );
+    assert!(mcp_text(&resps[0]).contains("ok hold"), "{}", resps[0]);
+    assert!(mcp_text(&resps[1]).contains("lane:docs"), "{}", resps[1]);
+    assert!(
+        mcp_text(&resps[2]).contains("ok cleared 1 hold"),
+        "{}",
+        resps[2]
+    );
+
+    // Clearing hold on lane:pr-44 allows worker action without --override-hold.
+    let (code, _, err) = run_parley(&repo, &["--agent", "worker", "act", "pr-merge", "pr:44"]);
+    assert_eq!(code, 0, "act should succeed after hold release: {err}");
 }

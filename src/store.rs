@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::git::GitContext;
 use crate::model::{
     ActionRecord, ActionRecordResult, BoardColumn, BoardEntry, BoardReport, Claim,
-    ClaimReleaseRequest, Conflict, Event, Fact, FactEvidence, Handoff, Message,
+    ClaimReleaseRequest, Conflict, Event, Fact, FactEvidence, Handoff, Hold, Message,
     OrphanHandoffSummary, OrphanRequestSummary, Proposal, ProposalVote, ProposalVoteOutcome,
     ReplaceResult, ResourceQueueEntry, Session, StoppedPeerSummary, Task, TaskNote,
     VerifiedCommand,
@@ -262,6 +262,7 @@ pub struct ClaimAcquireRequest {
     pub strict: bool,
     pub check_only: bool,
     pub held_by: Option<String>,
+    pub override_hold: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +312,7 @@ pub struct TaskUpsertRequest {
     pub owner_only: Option<bool>,
     pub updated_by: String,
     pub allow_secret_like: bool,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -832,6 +834,19 @@ impl Store {
               updated_at  TEXT NOT NULL,
               PRIMARY KEY (agent_id, surface)
             );
+
+            CREATE TABLE IF NOT EXISTS holds (
+              id          TEXT PRIMARY KEY,
+              target      TEXT NOT NULL,
+              holder      TEXT NOT NULL,
+              reason      TEXT NOT NULL,
+              until_at    TEXT,
+              status      TEXT NOT NULL,
+              created_at  TEXT NOT NULL,
+              cleared_at  TEXT,
+              cleared_by  TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_holds_status_target ON holds(status, target);
             "#,
         )?;
 
@@ -1954,11 +1969,58 @@ impl Store {
         let now = now_utc();
         self.sweep_leases(now)?;
 
+        let mut warnings = Vec::new();
+        let peer_holds =
+            self.holds_matching_targets(&norm_globs, Some(&req.agent_id), repo_root)?;
+        if !peer_holds.is_empty() {
+            let mut summary_parts = Vec::new();
+            let mut notified_holders = BTreeSet::new();
+            for h in &peer_holds {
+                summary_parts.push(format!(
+                    "`{}` on `{}` held by @{} ({}: {})",
+                    h.id, h.target, h.holder, h.age, h.reason
+                ));
+                if !req.check_only && notified_holders.insert(h.holder.clone()) {
+                    let action_desc = if req.override_hold {
+                        "overrode durable hold"
+                    } else {
+                        "attempted claim on held target"
+                    };
+                    let _ = self.send_message(MessageSendRequest {
+                        from: req.agent_id.clone(),
+                        to: vec![format!("@{}", h.holder)],
+                        kind: "warning".to_string(),
+                        body: format!(
+                            "@{} `{}` {action_desc} `{}` (your hold `{}` on `{}`: {})",
+                            h.holder,
+                            req.agent_id,
+                            norm_globs.join(", "),
+                            h.id,
+                            h.target,
+                            h.reason
+                        ),
+                        refs: norm_globs.clone(),
+                        thread_id: None,
+                        reply_to: None,
+                        allow_secret_like: true,
+                        allow_unknown_recipient: true,
+                        ..Default::default()
+                    });
+                }
+            }
+            let joined = summary_parts.join("; ");
+            if !req.check_only && !req.override_hold {
+                return Err(AppError::InvalidInput(format!(
+                    "target is under durable hold: {joined}; pass `--override-hold` to proceed (holder will be notified)"
+                )));
+            }
+            warnings.push(format!("durable hold active on target: {joined}"));
+        }
+
         let conflicts = self.find_conflicts_for_globs(&req.agent_id, &norm_globs, &mode)?;
         let lane_warnings = self.compute_lane_warnings(&req.agent_id, &norm_globs, repo_root)?;
         let takeover_hints =
             self.same_worktree_takeover_hints(&req.agent_id, &req.worktree, &conflicts, req.force)?;
-        let mut warnings = Vec::new();
         if norm_globs.iter().any(|g| g.starts_with("lane:"))
             && req
                 .intent
@@ -3485,6 +3547,59 @@ impl Store {
             &serde_json::json!({ "kind": kind, "status": status, "owner": owner }),
         )?;
 
+        let auto_note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(note_body) = auto_note {
+            let _ = self.add_task_note(&id, &req.updated_by, note_body, req.allow_secret_like)?;
+            if status == "blocked" {
+                let _ = self.set_hold(
+                    &req.updated_by,
+                    &id,
+                    note_body,
+                    None,
+                    req.allow_secret_like,
+                    repo_root,
+                )?;
+            }
+        }
+
+        let mut warnings = Vec::new();
+        if matches!(status.as_str(), "review" | "done") {
+            let mut hold_targets = vec![id.clone()];
+            if let Some(ref u) = url {
+                hold_targets.push(u.clone());
+            }
+            hold_targets.extend(scope.iter().cloned());
+            let active_holds =
+                self.holds_matching_targets(&hold_targets, Some(&req.updated_by), repo_root)?;
+            let mut notified_holders = BTreeSet::new();
+            for h in &active_holds {
+                warnings.push(format!(
+                    "task `{id}` moved to `{status}` while held (`{}` on `{}` by @{}: {})",
+                    h.id, h.target, h.holder, h.reason
+                ));
+                if notified_holders.insert(h.holder.clone()) {
+                    let _ = self.send_message(MessageSendRequest {
+                        from: req.updated_by.clone(),
+                        to: vec![format!("@{}", h.holder)],
+                        kind: "warning".to_string(),
+                        body: format!(
+                            "@{} `{}` moved held task `{id}` to `{status}` (your hold `{}` on `{}`: {})",
+                            h.holder, req.updated_by, h.id, h.target, h.reason
+                        ),
+                        refs: vec![id.clone()],
+                        thread_id: None,
+                        reply_to: None,
+                        allow_secret_like: true,
+                        allow_unknown_recipient: true,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        let active_holds =
+            self.active_holds_for_task_parts(&id, url.as_deref(), &scope, repo_root)?;
+
         Ok(Task {
             id,
             kind,
@@ -3509,6 +3624,8 @@ impl Store {
             owner_only,
             updated_at,
             updated_by: req.updated_by,
+            active_holds,
+            warnings,
         })
     }
 
@@ -3820,6 +3937,8 @@ impl Store {
                 .map(|ts| (now - ts).num_seconds().max(0))
                 .unwrap_or(0);
             let latest_note = latest_notes.get(&t.id).cloned();
+            let active_holds =
+                self.active_holds_for_task_parts(&t.id, t.url.as_deref(), &t.scope, None)?;
             by_col
                 .entry(t.status.clone())
                 .or_default()
@@ -3829,6 +3948,7 @@ impl Store {
                     owner_status,
                     latest_note,
                     age_seconds,
+                    active_holds,
                 });
         }
 
@@ -3904,6 +4024,11 @@ impl Store {
             }
         }
         let remaining = total_matched.saturating_sub(matched.len());
+        for t in &mut matched {
+            t.active_holds = self
+                .active_holds_for_task_parts(&t.id, t.url.as_deref(), &t.scope, None)
+                .unwrap_or_default();
+        }
 
         Ok(TaskListResult {
             tasks: matched,
@@ -7362,6 +7487,49 @@ impl Store {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+        let mut hold_warnings = Vec::new();
+        let peer_holds =
+            self.holds_matching_targets(std::slice::from_ref(&target), Some(&req.actor), None)?;
+        if !peer_holds.is_empty() {
+            let mut summary_parts = Vec::new();
+            let mut notified_hold_owners = BTreeSet::new();
+            for h in &peer_holds {
+                summary_parts.push(format!(
+                    "`{}` on `{}` held by @{} ({}: {})",
+                    h.id, h.target, h.holder, h.age, h.reason
+                ));
+                if notified_hold_owners.insert(h.holder.clone()) {
+                    let verb = if req.override_hold {
+                        format!("overrode hold with `{kind}`")
+                    } else {
+                        format!("attempted `{kind}` on held target")
+                    };
+                    let _ = self.send_message(MessageSendRequest {
+                        from: req.actor.clone(),
+                        to: vec![format!("@{}", h.holder)],
+                        kind: "warning".to_string(),
+                        body: format!(
+                            "@{} `{}` {verb} `{target}` (your hold `{}` on `{}`: {})",
+                            h.holder, req.actor, h.id, h.target, h.reason
+                        ),
+                        refs: vec![target.clone()],
+                        thread_id: None,
+                        reply_to: None,
+                        allow_secret_like: true,
+                        allow_unknown_recipient: true,
+                        ..Default::default()
+                    });
+                }
+            }
+            let joined = summary_parts.join("; ");
+            if !req.override_hold {
+                return Err(AppError::InvalidInput(format!(
+                    "action `{kind}` on `{target}` is blocked by durable hold: {joined}; pass `--override-hold` to proceed (holder will be notified)"
+                )));
+            }
+            hold_warnings.push(format!("durable hold overridden on `{target}`: {joined}"));
+        }
+
         let now = fmt_ts(now_utc());
         let status = if req.planned { "planned" } else { "recorded" }.to_string();
         let planned_at = if req.planned { Some(now.clone()) } else { None };
@@ -7431,7 +7599,7 @@ impl Store {
         )?;
 
         // Warn when target overlaps active peer claims (directly or via a linked open task's url/scope).
-        let mut warnings = Vec::new();
+        let mut warnings = hold_warnings;
         let mut notified_holders: BTreeSet<String> = BTreeSet::new();
         let active_claims = self.list_claims(false)?;
         let open_tasks = self.list_tasks(false)?;
@@ -7687,6 +7855,8 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         owner_only: owner_only != 0,
         updated_at: row.get(11)?,
         updated_by: row.get(12)?,
+        active_holds: Vec::new(),
+        warnings: Vec::new(),
     })
 }
 
@@ -7762,6 +7932,291 @@ fn row_to_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
     })
 }
 
+impl Store {
+    pub fn set_hold(
+        &self,
+        holder: &str,
+        raw_target: &str,
+        raw_reason: &str,
+        until: Option<&str>,
+        allow_secret_like: bool,
+        repo_root: Option<&Path>,
+    ) -> Result<Hold, AppError> {
+        let target = Self::normalize_hold_target(raw_target, repo_root)?;
+        let reason = guard_text(
+            "reason",
+            raw_reason.trim(),
+            &self.config.security,
+            allow_secret_like,
+        )?;
+        if reason.is_empty() {
+            return Err(AppError::InvalidInput(
+                "hold `--reason` cannot be empty".into(),
+            ));
+        }
+        let now = now_utc();
+        let now_str = fmt_ts(now);
+        let until_at = until
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| Self::parse_hold_until(u, now))
+            .transpose()?;
+
+        self.expire_lapsed_holds(now)?;
+
+        // Update existing active hold by the same holder on the same target if present.
+        let existing_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM holds WHERE status = 'active' AND target = ?1 AND holder = ?2 LIMIT 1",
+                params![target, holder],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let id = match existing_id {
+            Some(eid) => {
+                self.conn.execute(
+                    "UPDATE holds SET reason = ?2, until_at = ?3 WHERE id = ?1",
+                    params![eid, reason, until_at],
+                )?;
+                eid
+            }
+            None => {
+                let nid = new_ulid();
+                self.conn.execute(
+                    "INSERT INTO holds (id, target, holder, reason, until_at, status, created_at, cleared_at, cleared_by)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, NULL, NULL)",
+                    params![nid, target, holder, reason, until_at, now_str],
+                )?;
+                nid
+            }
+        };
+
+        self.append_event(
+            holder,
+            "hold.set",
+            Some(&id),
+            &serde_json::json!({
+                "id": id,
+                "target": target,
+                "holder": holder,
+                "reason": reason,
+                "until_at": until_at,
+            }),
+        )?;
+
+        Ok(Hold {
+            id,
+            target,
+            holder: holder.to_string(),
+            reason,
+            until_at,
+            status: "active".to_string(),
+            created_at: now_str.clone(),
+            cleared_at: None,
+            cleared_by: None,
+            age: format_relative_age(&now_str, now),
+        })
+    }
+
+    pub fn release_hold(
+        &self,
+        actor: &str,
+        target_or_id: &str,
+        repo_root: Option<&Path>,
+    ) -> Result<usize, AppError> {
+        let trimmed = target_or_id.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "hold target or id cannot be empty".into(),
+            ));
+        }
+        let now = now_utc();
+        let now_str = fmt_ts(now);
+        self.expire_lapsed_holds(now)?;
+
+        let norm =
+            Self::normalize_hold_target(trimmed, repo_root).unwrap_or_else(|_| trimmed.to_string());
+        let active = self.list_holds(false, None, repo_root)?;
+        let mut released = 0usize;
+        for h in active {
+            if h.id == trimmed || action_targets_match(&h.target, &norm) {
+                let n = self.conn.execute(
+                    "UPDATE holds SET status = 'cleared', cleared_at = ?2, cleared_by = ?3 WHERE id = ?1 AND status = 'active'",
+                    params![h.id, now_str, actor],
+                )?;
+                if n > 0 {
+                    released += n;
+                    self.append_event(
+                        actor,
+                        "hold.cleared",
+                        Some(&h.id),
+                        &serde_json::json!({ "id": h.id, "target": h.target, "cleared_by": actor }),
+                    )?;
+                }
+            }
+        }
+        Ok(released)
+    }
+
+    pub fn list_holds(
+        &self,
+        include_inactive: bool,
+        target_filter: Option<&str>,
+        repo_root: Option<&Path>,
+    ) -> Result<Vec<Hold>, AppError> {
+        let now = now_utc();
+        self.expire_lapsed_holds(now)?;
+
+        let sql = if include_inactive {
+            "SELECT id, target, holder, reason, until_at, status, created_at, cleared_at, cleared_by FROM holds ORDER BY created_at DESC"
+        } else {
+            "SELECT id, target, holder, reason, until_at, status, created_at, cleared_at, cleared_by FROM holds WHERE status = 'active' ORDER BY created_at DESC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt
+            .query_map([], |row| {
+                let created_at: String = row.get(6)?;
+                let age = format_relative_age(&created_at, now);
+                Ok(Hold {
+                    id: row.get(0)?,
+                    target: row.get(1)?,
+                    holder: row.get(2)?,
+                    reason: row.get(3)?,
+                    until_at: row.get(4)?,
+                    status: row.get(5)?,
+                    created_at,
+                    cleared_at: row.get(7)?,
+                    cleared_by: row.get(8)?,
+                    age,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if let Some(raw_filter) = target_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = Self::normalize_hold_target(raw_filter, repo_root)
+                .unwrap_or_else(|_| raw_filter.to_string());
+            rows.retain(|h| h.id == raw_filter || action_targets_match(&h.target, &norm));
+        }
+        Ok(rows)
+    }
+
+    pub fn holds_matching_targets(
+        &self,
+        targets: &[String],
+        exclude_holder: Option<&str>,
+        repo_root: Option<&Path>,
+    ) -> Result<Vec<Hold>, AppError> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let active = self.list_holds(false, None, repo_root)?;
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut expanded: Vec<String> = targets.to_vec();
+        if let Ok(open_tasks) = self.list_tasks(false) {
+            for t in open_tasks {
+                let linked = targets.iter().any(|cand| {
+                    cand == &t.id
+                        || t.url
+                            .as_deref()
+                            .is_some_and(|u| action_targets_match(u, cand))
+                        || t.scope.iter().any(|s| action_targets_match(s, cand))
+                });
+                if linked {
+                    expanded.push(t.id.clone());
+                    if let Some(ref u) = t.url {
+                        expanded.push(u.clone());
+                    }
+                    expanded.extend(t.scope);
+                }
+            }
+        }
+
+        let excl = exclude_holder.map(|h| h.trim().trim_start_matches('@'));
+        let mut matched = Vec::new();
+        for h in active {
+            if let Some(eh) = excl {
+                if h.holder.trim().trim_start_matches('@') == eh {
+                    continue;
+                }
+            }
+            if expanded.iter().any(|t| action_targets_match(&h.target, t)) {
+                matched.push(h);
+            }
+        }
+        Ok(matched)
+    }
+
+    fn active_holds_for_task_parts(
+        &self,
+        task_id: &str,
+        url: Option<&str>,
+        scope: &[String],
+        repo_root: Option<&Path>,
+    ) -> Result<Vec<Hold>, AppError> {
+        let mut targets = vec![task_id.to_string()];
+        if let Some(u) = url {
+            targets.push(u.to_string());
+        }
+        targets.extend(scope.iter().cloned());
+        self.holds_matching_targets(&targets, None, repo_root)
+    }
+
+    fn expire_lapsed_holds(&self, now: DateTime<Utc>) -> Result<(), AppError> {
+        let now_str = fmt_ts(now);
+        self.conn.execute(
+            "UPDATE holds SET status = 'expired' WHERE status = 'active' AND until_at IS NOT NULL AND until_at < ?1",
+            params![now_str],
+        )?;
+        Ok(())
+    }
+
+    fn normalize_hold_target(raw: &str, repo_root: Option<&Path>) -> Result<String, AppError> {
+        let t = raw.trim();
+        if t.is_empty() {
+            return Err(AppError::InvalidInput("hold target cannot be empty".into()));
+        }
+        if let Some(num) = t.strip_prefix("pr#") {
+            let trimmed = num.trim();
+            if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                return Ok(format!("pr:{trimmed}"));
+            }
+        }
+        normalize_scope_target(t, repo_root)
+    }
+
+    fn parse_hold_until(raw: &str, now: DateTime<Utc>) -> Result<String, AppError> {
+        let trimmed = raw.trim();
+        if let Ok(ts) = parse_ts(trimmed) {
+            return Ok(fmt_ts(ts));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let (num_part, unit) = lower.split_at(lower.len().saturating_sub(1));
+        if let Ok(val) = num_part.parse::<i64>() {
+            if val > 0 {
+                let dur = match unit {
+                    "s" => Some(Duration::seconds(val)),
+                    "m" => Some(Duration::minutes(val)),
+                    "h" => Some(Duration::hours(val)),
+                    "d" => Some(Duration::days(val)),
+                    "w" => Some(Duration::weeks(val)),
+                    _ => None,
+                };
+                if let Some(d) = dur {
+                    return Ok(fmt_ts(now + d));
+                }
+            }
+        }
+        Err(AppError::InvalidInput(format!(
+            "invalid hold `--until` value `{raw}`; expected RFC3339 timestamp or duration like `30m`, `4h`, `2d`"
+        )))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ActionRecordRequest {
     pub kind: String,
@@ -7773,6 +8228,7 @@ pub struct ActionRecordRequest {
     pub by_request: Option<String>,
     pub planned: bool,
     pub allow_secret_like: bool,
+    pub override_hold: bool,
 }
 
 fn row_to_action(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionRecord> {

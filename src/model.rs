@@ -162,6 +162,10 @@ pub struct Task {
     pub owner_only: bool,
     pub updated_at: String,
     pub updated_by: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_holds: Vec<Hold>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +188,8 @@ pub struct BoardEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_note: Option<TaskNote>,
     pub age_seconds: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_holds: Vec<Hold>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -621,6 +627,8 @@ pub struct BriefResponse {
     pub release_requests: Vec<ClaimReleaseRequest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_queues: Vec<ResourceQueueEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<Hold>,
     #[serde(default)]
     pub pinned_facts: Vec<BriefFact>,
     /// Pinned invariants left out of a delta brief because this session already has them.
@@ -732,4 +740,24 @@ pub struct ReplaceResult {
     pub new_agent_id: String,
     pub reassigned_tasks: usize,
     pub reassigned_handoffs: usize,
+}
+
+/// Durable session-independent hold ("do not act") on a lane, task, PR, or scope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hold {
+    pub id: String,
+    pub target: String,
+    pub holder: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_at: Option<String>,
+    /// `"active"` | `"cleared"` | `"expired"`
+    pub status: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_by: Option<String>,
+    #[serde(default)]
+    pub age: String,
 }

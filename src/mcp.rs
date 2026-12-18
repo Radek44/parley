@@ -1036,7 +1036,11 @@ fn call_tool(
                         let reason = opt_str(&args, "reason");
                         let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
                         let held_by = opt_str(&args, "held_by");
-                        let r = engine.claim_with_options(
+                        let override_hold = args
+                            .get("override_hold")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let r = engine.claim_with_hold_override(
                             agent_override,
                             harness_override,
                             globs,
@@ -1049,6 +1053,7 @@ fn call_tool(
                             strict,
                             false,
                             held_by,
+                            override_hold,
                         )?;
                         if !r.conflicts.is_empty() {
                             op_signals.insert("conflicts_detected".into(), r.conflicts.len());
@@ -1169,10 +1174,16 @@ fn call_tool(
                                 observed_at: opt_str(&args, "observed_at"),
                                 owner_only: args.get("owner_only").and_then(|v| v.as_bool()),
                                 allow_secret_like: false,
+                                note: opt_str(&args, "note"),
                                 ..Default::default()
                             },
                         )?;
-                        Ok(json!({ "task": task }))
+                        let warnings = task.warnings.clone();
+                        let mut out = json!({ "task": task });
+                        if !warnings.is_empty() {
+                            out["warnings"] = json!(warnings);
+                        }
+                        Ok(out)
                     }
                     "list" => {
                         let include_done = args
@@ -1711,6 +1722,10 @@ fn call_tool(
                             .get("allow_secret_like")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        let override_hold = args
+                            .get("override_hold")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         let res = engine.record_action(
                             agent_override,
                             harness_override,
@@ -1723,12 +1738,58 @@ fn call_tool(
                                 by_request: by_request.as_deref(),
                                 planned,
                                 allow_secret_like,
+                                override_hold,
                             },
                         )?;
                         Ok(json!(res))
                     }
                     other => Err(AppError::InvalidInput(format!(
                         "invalid parley_act action `{other}`; expected record|list"
+                    ))),
+                }
+            }
+            "parley_hold" => {
+                let action = opt_str(&args, "action").unwrap_or_else(|| "set".to_string());
+                match action.as_str() {
+                    "set" => {
+                        let target = opt_str(&args, "target")
+                            .ok_or_else(|| AppError::InvalidInput("`target` is required".into()))?;
+                        let reason = opt_str(&args, "reason")
+                            .ok_or_else(|| AppError::InvalidInput("`reason` is required".into()))?;
+                        let until = opt_str(&args, "until");
+                        let allow_secret_like = args
+                            .get("allow_secret_like")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let hold = engine.set_hold(
+                            agent_override,
+                            harness_override,
+                            &target,
+                            &reason,
+                            until.as_deref(),
+                            allow_secret_like,
+                        )?;
+                        Ok(json!({ "hold": hold }))
+                    }
+                    "release" => {
+                        let target = opt_str(&args, "target")
+                            .or_else(|| opt_str(&args, "hold_id"))
+                            .ok_or_else(|| {
+                                AppError::InvalidInput("`target` (or `hold_id`) is required".into())
+                            })?;
+                        let released =
+                            engine.release_hold(agent_override, harness_override, &target)?;
+                        Ok(json!({ "released": released, "target": target }))
+                    }
+                    "list" => {
+                        let include_inactive =
+                            args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let target = opt_str(&args, "target");
+                        let holds = engine.list_holds(include_inactive, target.as_deref())?;
+                        Ok(json!({ "holds": holds }))
+                    }
+                    other => Err(AppError::InvalidInput(format!(
+                        "invalid parley_hold action `{other}`; expected set|release|list"
                     ))),
                 }
             }
@@ -2382,6 +2443,7 @@ fn tool_definitions() -> Value {
                     "force": { "type": "boolean" },
                     "reason": { "type": "string", "description": "Required when force=true against an active peer claim, or reason for request_release/decline_release" },
                     "strict": { "type": "boolean" },
+                    "override_hold": { "type": "boolean", "description": "Override an active durable hold on a target (holder is notified)" },
                     "held_by": { "type": "string", "description": "External runner/writer id owning this claim across normal leave" },
                     "claim_id": { "type": "string", "description": "Target claim ID for request_release or release_part" },
                     "request_id": { "type": "string", "description": "Release request ID for accept_release or decline_release" },
@@ -2555,6 +2617,26 @@ fn tool_definitions() -> Value {
                     "by_request": { "type": "string" },
                     "planned": { "type": "boolean" },
                     "limit": { "type": "integer" },
+                    "allow_secret_like": { "type": "boolean" },
+                    "override_hold": { "type": "boolean", "description": "Override an active durable hold on target (holder is notified)" }
+                }
+            }
+        }),
+        json!({
+            "name": "parley_hold",
+            "description": "Set, release, or list durable session-independent holds (\"do not act\") on lanes, tasks, PRs, or file scopes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": ws_prop,
+                    "action": { "type": "string", "enum": ["set", "release", "list"] },
+                    "agent_id": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "target": { "type": "string", "description": "Hold target (`lane:<slug>`, task id, `pr:<n>`, URL, or path), or hold ID for release" },
+                    "hold_id": { "type": "string", "description": "Alias for target when action=release" },
+                    "reason": { "type": "string", "description": "Why agents must not act while this hold is active (required for set)" },
+                    "until": { "type": "string", "description": "Optional expiry timestamp (RFC3339) or relative duration (`30m`, `4h`, `2d`)" },
+                    "all": { "type": "boolean", "description": "Include cleared and expired holds when action=list" },
                     "allow_secret_like": { "type": "boolean" }
                 }
             }
