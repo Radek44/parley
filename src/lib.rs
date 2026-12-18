@@ -26,7 +26,7 @@ use crate::git::{detect_git_context, GitContext};
 use crate::identity::{detect_harness_from_env, normalize_harness, resolve_agent_id};
 use crate::model::{
     ActionRecord, ActionRecordResult, BoardReport, BriefResponse, Claim, ClaimReleaseRequest,
-    Event, Fact, Handoff, McpServerRecord, Message, Proposal, ProposalVoteOutcome,
+    Event, Fact, Handoff, Hold, McpServerRecord, Message, Proposal, ProposalVoteOutcome,
     ResourceQueueEntry, Session, Task, TaskNote, TaskSyncItem, TaskSyncReport,
 };
 use crate::store::{
@@ -49,6 +49,7 @@ pub struct RecordActionInput<'a> {
     pub by_request: Option<&'a str>,
     pub planned: bool,
     pub allow_secret_like: bool,
+    pub override_hold: bool,
 }
 
 /// High-level coordination engine shared by the `parley` CLI and stdio MCP server.
@@ -150,6 +151,8 @@ pub struct StatusReport {
     pub claims: Vec<crate::model::Claim>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_queues: Vec<ResourceQueueEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<Hold>,
     pub tasks: Vec<Task>,
     pub facts: Vec<Fact>,
     pub proposals: Vec<Proposal>,
@@ -176,6 +179,8 @@ pub struct WatchSnapshot {
     pub claims: Vec<crate::model::Claim>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_queues: Vec<ResourceQueueEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<Hold>,
     pub tasks: Vec<Task>,
     pub board: BoardReport,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -611,6 +616,40 @@ impl Engine {
         check_only: bool,
         held_by: Option<String>,
     ) -> Result<ClaimAcquireResult, AppError> {
+        self.claim_with_hold_override(
+            agent_override,
+            harness,
+            globs,
+            mode,
+            capacity,
+            intent,
+            ttl_seconds,
+            force,
+            reason,
+            strict,
+            check_only,
+            held_by,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_with_hold_override(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        globs: Vec<String>,
+        mode: String,
+        capacity: Option<u32>,
+        intent: Option<String>,
+        ttl_seconds: Option<i64>,
+        force: bool,
+        reason: Option<String>,
+        strict: bool,
+        check_only: bool,
+        held_by: Option<String>,
+        override_hold: bool,
+    ) -> Result<ClaimAcquireResult, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         if !check_only {
             self.touch_session(&agent_id, &norm_h)?;
@@ -629,6 +668,7 @@ impl Engine {
                 strict,
                 check_only,
                 held_by,
+                override_hold,
             },
             self.repo_root(),
         )?;
@@ -1470,9 +1510,57 @@ impl Engine {
             by_request: input.by_request.map(ToString::to_string),
             planned: input.planned,
             allow_secret_like: input.allow_secret_like,
+            override_hold: input.override_hold,
         })?;
         self.touch_registry();
         Ok(res)
+    }
+
+    pub fn set_hold(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        target: &str,
+        reason: &str,
+        until: Option<&str>,
+        allow_secret_like: bool,
+    ) -> Result<Hold, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let hold = self.store.set_hold(
+            &agent_id,
+            target,
+            reason,
+            until,
+            allow_secret_like,
+            self.repo_root(),
+        )?;
+        self.touch_registry();
+        Ok(hold)
+    }
+
+    pub fn release_hold(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        target_or_id: &str,
+    ) -> Result<usize, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let n = self
+            .store
+            .release_hold(&agent_id, target_or_id, self.repo_root())?;
+        self.touch_registry();
+        Ok(n)
+    }
+
+    pub fn list_holds(
+        &self,
+        include_inactive: bool,
+        target: Option<&str>,
+    ) -> Result<Vec<Hold>, AppError> {
+        self.store
+            .list_holds(include_inactive, target, self.repo_root())
     }
 
     pub fn list_actions(
@@ -1703,6 +1791,7 @@ impl Engine {
             sessions,
             claims: self.store.list_claims(true)?,
             resource_queues: self.store.list_resource_queues(true)?,
+            holds: self.store.list_holds(false, target, self.repo_root())?,
             tasks: self.store.list_tasks(true)?,
             facts: self.store.list_active_facts()?,
             proposals: self.store.list_proposals(false)?,
@@ -1754,6 +1843,7 @@ impl Engine {
             sessions,
             claims: self.store.list_claims(true)?,
             resource_queues: self.store.list_resource_queues(true)?,
+            holds: self.store.list_holds(false, None, self.repo_root())?,
             tasks: self.store.list_tasks(true)?,
             board: self.store.build_board(&self.project_id, None, true, None)?,
             task_notes: self.store.all_task_notes_map(20)?,
@@ -2121,8 +2211,18 @@ pub fn format_board_markdown(b: &BoardReport) -> String {
                 .as_ref()
                 .map(|n| format!(" — {}: {}", n.author, n.body))
                 .unwrap_or_default();
+            let hold_str = if e.active_holds.is_empty() {
+                String::new()
+            } else {
+                let parts: Vec<String> = e
+                    .active_holds
+                    .iter()
+                    .map(|h| format!("HELD by @{} ({}): {}", h.holder, h.age, h.reason))
+                    .collect();
+                format!(" [{}]", parts.join("; "))
+            };
             out.push_str(&format!(
-                "- `{}` **{}** (owner: {owner}{unatt}, {}){meta_str}{note_str}\n",
+                "- `{}` **{}** (owner: {owner}{unatt}, {}){meta_str}{hold_str}{note_str}\n",
                 e.task.id,
                 e.task.title,
                 format_board_age(e.age_seconds)
@@ -2240,6 +2340,7 @@ fn parse_batch_task_item(
             .get("allow_secret_like")
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
+        note: opt_json_str(v, "note"),
     })
 }
 

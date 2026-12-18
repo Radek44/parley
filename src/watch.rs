@@ -2145,6 +2145,12 @@ fn render_board(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Wat
                         .add_modifier(Modifier::BOLD),
                 ));
             }
+            if !e.active_holds.is_empty() {
+                row_spans.push(Span::styled(
+                    "[HELD] ",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ));
+            }
             row_spans.push(Span::styled(
                 format!(
                     "{} ({owner}{ci_tag}){note_hint}",
@@ -2212,6 +2218,15 @@ fn render_board(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Wat
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
+            )));
+        }
+        for h in &e.active_holds {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "HOLD `{}` on `{}` by @{} ({}): {}",
+                    h.id, h.target, h.holder, h.age, h.reason
+                ),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             )));
         }
         if let Some(ref cmd) = t.repro_cmd {

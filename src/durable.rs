@@ -267,6 +267,7 @@ pub fn ingest_durable(store: &Store, repo_root: &Path) -> Result<usize, AppError
                                 owner_only: fm.owner_only.then_some(true),
                                 updated_by: fm.updated_by,
                                 allow_secret_like: true,
+                                note: None,
                             },
                             Some(repo_root),
                         )?;

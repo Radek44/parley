@@ -757,6 +757,11 @@ pub fn build_brief_with_meta(
 
     let release_requests = store.list_pending_release_requests(Some(&req.agent_id))?;
     let resource_queues = store.list_resource_queues(true)?;
+    let holds = if mode == "full" || cursor == 0 {
+        store.list_holds(false, None, repo_root)?
+    } else {
+        Vec::new()
+    };
 
     let mut resp = BriefResponse {
         project_id: req.project_id.clone(),
@@ -773,6 +778,7 @@ pub fn build_brief_with_meta(
         conflicts,
         release_requests,
         resource_queues,
+        holds,
         pinned_facts,
         pinned_unchanged,
         open_proposals: tier1_needs_human,
@@ -1556,6 +1562,21 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
                 r.expires_at,
                 r.id,
                 r.id
+            ));
+        }
+    }
+
+    if !b.holds.is_empty() {
+        out.push_str("\n### Active Holds\n");
+        for h in &b.holds {
+            let until = h
+                .until_at
+                .as_deref()
+                .map(|u| format!(", until {u}"))
+                .unwrap_or_else(|| ", until cleared".to_string());
+            out.push_str(&format!(
+                "- `{}` `{}` held by **{}** ({}{until}): {}\n",
+                h.id, h.target, h.holder, h.age, h.reason
             ));
         }
     }

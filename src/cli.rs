@@ -97,6 +97,9 @@ pub enum Commands {
     /// Record or list external action receipts and planned intents (commits, pushes, PR edits/merges)
     Act(ActArgs),
 
+    /// Place, release, or list durable session-independent holds ("do not act") on lanes, tasks, or PRs
+    Hold(HoldArgs),
+
     /// End session cleanly and release active claims
     Leave(LeaveArgs),
 
@@ -457,6 +460,9 @@ pub struct ClaimArgs {
     /// When used with `--list`, filter to claims held by the calling agent
     #[arg(long)]
     pub mine: bool,
+    /// Override an active durable hold on a target (holder is notified)
+    #[arg(long)]
+    pub override_hold: bool,
 }
 
 #[derive(Debug, Args)]
@@ -517,6 +523,9 @@ pub enum TaskSubcommand {
         owner_only: bool,
         #[arg(long)]
         allow_secret_like: bool,
+        /// Optional initial progress note (if status=blocked, also creates a durable hold with this note)
+        #[arg(long)]
+        note: Option<String>,
     },
     Update {
         id: String,
@@ -560,6 +569,9 @@ pub enum TaskSubcommand {
         owner_only: Option<bool>,
         #[arg(long)]
         allow_secret_like: bool,
+        /// Optional progress note (if status=blocked, also creates a durable hold with this note)
+        #[arg(long)]
+        note: Option<String>,
     },
     List {
         #[arg(long)]
@@ -892,6 +904,35 @@ pub struct ActArgs {
     /// Maximum actions to show when listing
     #[arg(long, default_value_t = 20)]
     pub limit: usize,
+    #[arg(long)]
+    pub allow_secret_like: bool,
+    /// Override an active durable hold on this target (holder is notified)
+    #[arg(long)]
+    pub override_hold: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HoldArgs {
+    /// Hold target (`lane:<slug>`, task id, `pr:<n>`, PR URL, or repo path), or hold ID/target when using `--release` or `--list`
+    pub target: Option<String>,
+    /// Reason explaining why agents must not act on this target
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// Optional expiry timestamp (RFC3339) or relative duration (`30m`, `4h`, `2d`)
+    #[arg(long, conflicts_with = "until_cleared")]
+    pub until: Option<String>,
+    /// Keep hold active until explicitly cleared (default)
+    #[arg(long = "until-cleared")]
+    pub until_cleared: bool,
+    /// Clear/release an active hold by hold ID or target
+    #[arg(long)]
+    pub release: Option<String>,
+    /// List active holds
+    #[arg(long)]
+    pub list: bool,
+    /// Include cleared and expired holds when listing
+    #[arg(long)]
+    pub all: bool,
     #[arg(long)]
     pub allow_secret_like: bool,
 }
@@ -1411,7 +1452,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 return Ok(rendered);
             }
 
-            let res = match engine.claim_with_options(
+            let res = match engine.claim_with_hold_override(
                 agent,
                 harness,
                 args.globs,
@@ -1424,6 +1465,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.strict,
                 args.check_only,
                 args.held_by,
+                args.override_hold,
             ) {
                 Ok(r) => r,
                 Err(err @ AppError::StrictConflict { .. }) => {
@@ -1570,6 +1612,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 observed_at,
                 owner_only,
                 allow_secret_like,
+                note,
             } => {
                 let task = engine.upsert_task_req(
                     agent,
@@ -1596,11 +1639,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                         observed_at,
                         owner_only: owner_only.then_some(true),
                         allow_secret_like,
+                        note,
                         ..Default::default()
                     },
                 )?;
                 let rendered = format_output(cli.format, &task, || {
-                    format!(
+                    let mut out = format!(
                         "Task `{}` ({}) [{}]: {}{}\n",
                         task.id,
                         task.kind,
@@ -1610,7 +1654,11 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                             .as_deref()
                             .map(|p| format!(" (durable: {p})"))
                             .unwrap_or_default()
-                    )
+                    );
+                    for w in &task.warnings {
+                        out.push_str(&format!("Warning: {w}\n"));
+                    }
+                    out
                 })?;
                 record_cli_simple(&engine, agent, harness, "cli.task", &rendered, "ok", &[]);
                 Ok(rendered)
@@ -1637,6 +1685,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 observed_at,
                 owner_only,
                 allow_secret_like,
+                note,
             } => {
                 let task = engine.upsert_task_req(
                     agent,
@@ -1663,11 +1712,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                         observed_at,
                         owner_only,
                         allow_secret_like,
+                        note,
                         ..Default::default()
                     },
                 )?;
                 let rendered = format_output(cli.format, &task, || {
-                    format!(
+                    let mut out = format!(
                         "Task `{}` ({}) [{}]: {}{}\n",
                         task.id,
                         task.kind,
@@ -1677,7 +1727,11 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                             .as_deref()
                             .map(|p| format!(" (durable: {p})"))
                             .unwrap_or_default()
-                    )
+                    );
+                    for w in &task.warnings {
+                        out.push_str(&format!("Warning: {w}\n"));
+                    }
+                    out
                 })?;
                 record_cli_simple(&engine, agent, harness, "cli.task", &rendered, "ok", &[]);
                 Ok(rendered)
@@ -1728,8 +1782,20 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                                 .map(|r| format!(" review={r}"))
                                 .unwrap_or_default();
                             let lock_s = if t.owner_only { " [owner-only]" } else { "" };
+                            let hold_s = if t.active_holds.is_empty() {
+                                String::new()
+                            } else {
+                                let parts: Vec<String> = t
+                                    .active_holds
+                                    .iter()
+                                    .map(|h| {
+                                        format!("HELD by @{} ({}): {}", h.holder, h.age, h.reason)
+                                    })
+                                    .collect();
+                                format!(" [{}]", parts.join("; "))
+                            };
                             out.push_str(&format!(
-                                "- `{}` {tag}[{}] {} (owner: {}{ci_s}{rev_s}){lock_s}\n",
+                                "- `{}` {tag}[{}] {} (owner: {}{ci_s}{rev_s}){lock_s}{hold_s}\n",
                                 t.id,
                                 t.status,
                                 t.title,
@@ -2390,6 +2456,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     by_request: args.by_request.as_deref(),
                     planned: args.planned,
                     allow_secret_like: args.allow_secret_like,
+                    override_hold: args.override_hold,
                 },
             )?;
             let rendered = format_output(cli.format, &res, || {
@@ -2418,6 +2485,77 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 out
             })?;
             record_cli_simple(&engine, agent, harness, "cli.act", &rendered, "ok", &[]);
+            Ok(rendered)
+        }
+        Commands::Hold(args) => {
+            if args.list || (args.release.is_none() && args.target.is_none()) {
+                let holds = engine.list_holds(args.all, args.target.as_deref())?;
+                return format_output(cli.format, &holds, || {
+                    if holds.is_empty() {
+                        return "No holds.\n".to_string();
+                    }
+                    let mut out = format!("## Durable Holds ({})\n", holds.len());
+                    for h in &holds {
+                        let until = h
+                            .until_at
+                            .as_deref()
+                            .map(|u| format!(", until {u}"))
+                            .unwrap_or_else(|| ", until cleared".to_string());
+                        out.push_str(&format!(
+                            "- `{}` [{}] `{}` held by @{} ({}{until}): {}\n",
+                            h.id, h.status, h.target, h.holder, h.age, h.reason
+                        ));
+                    }
+                    out
+                });
+            }
+            if let Some(ref target_or_id) = args.release {
+                let released = engine.release_hold(agent, harness, target_or_id)?;
+                let payload = serde_json::json!({
+                    "released": released,
+                    "target": target_or_id,
+                });
+                let rendered = format_output(cli.format, &payload, || {
+                    format!("Cleared {released} hold(s) matching `{target_or_id}`.\n")
+                })?;
+                record_cli_simple(&engine, agent, harness, "cli.hold", &rendered, "ok", &[]);
+                return Ok(rendered);
+            }
+            let target = args.target.as_deref().ok_or_else(|| {
+                AppError::InvalidInput(
+                    "`<target>` is required unless `--list` or `--release` is passed".into(),
+                )
+            })?;
+            let reason = args.reason.as_deref().ok_or_else(|| {
+                AppError::InvalidInput(
+                    "`--reason \"<why>\"` is required when setting a hold".into(),
+                )
+            })?;
+            let until = if args.until_cleared {
+                None
+            } else {
+                args.until.as_deref()
+            };
+            let hold = engine.set_hold(
+                agent,
+                harness,
+                target,
+                reason,
+                until,
+                args.allow_secret_like,
+            )?;
+            let rendered = format_output(cli.format, &hold, || {
+                let until_s = hold
+                    .until_at
+                    .as_deref()
+                    .map(|u| format!(" (until {u})"))
+                    .unwrap_or_else(|| " (until cleared)".to_string());
+                format!(
+                    "Hold `{}` set on `{}` by @{}{until_s}: {}\n",
+                    hold.id, hold.target, hold.holder, hold.reason
+                )
+            })?;
+            record_cli_simple(&engine, agent, harness, "cli.hold", &rendered, "ok", &[]);
             Ok(rendered)
         }
         Commands::Leave(args) => {
