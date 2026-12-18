@@ -11762,3 +11762,367 @@ fn test_recipient_validation_handoff_at_strip_placeholders_lease_expiry_and_orph
     assert!(ok_text.contains("warn:"), "{ok_text}");
     assert!(ok_text.contains("@unknown-mcp"), "{ok_text}");
 }
+
+#[test]
+fn test_stopped_sessions_successor_inference_replaces_orphans_and_stale_cursor() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let fake_home = tmp.path().join("parley-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let home_str = fake_home.to_string_lossy().into_owned();
+    assert_eq!(
+        run_parley_env(&repo, &["enable"], &[("PARLEY_HOME", &home_str)]).0,
+        0
+    );
+
+    // 1. Stopped (`leave --final --reason`) vs turn-end `leave`, plus rejoin clearing `stopped`.
+    assert_eq!(run_parley(&repo, &["--agent", "coord-old", "join"]).0, 0);
+    assert_eq!(
+        run_parley(&repo, &["--agent", "coord-old", "claim", "lane:pr-12"]).0,
+        0
+    );
+    let (code, leave_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "coord-old",
+            "leave",
+            "--final",
+            "--reason",
+            "budget stop",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let leave_val: Value = serde_json::from_str(&leave_out).unwrap();
+    assert_eq!(leave_val["status"], "stopped");
+    assert_eq!(leave_val["final"], true);
+    assert_eq!(leave_val["returning"], false);
+    assert_eq!(leave_val["stop_reason"], "budget stop");
+
+    assert_eq!(run_parley(&repo, &["--agent", "coord-turn", "join"]).0, 0);
+    let (code, turn_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "coord-turn",
+            "leave",
+            "--summary",
+            "turn done",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let turn_val: Value = serde_json::from_str(&turn_out).unwrap();
+    assert_eq!(turn_val["status"], "left");
+    assert_eq!(turn_val["returning"], true);
+
+    let (code, obs_brief, err) = run_parley(
+        &repo,
+        &["--format", "json", "--agent", "observer-peer", "brief"],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let obs_val: Value = serde_json::from_str(&obs_brief).unwrap();
+    let stopped_peers = obs_val["stopped_peers"].as_array().unwrap();
+    assert!(
+        stopped_peers
+            .iter()
+            .any(|p| p["agent_id"] == "coord-old" && p["reason"] == "budget stop"),
+        "{obs_val}"
+    );
+    assert!(
+        !stopped_peers.iter().any(|p| p["agent_id"] == "coord-turn"),
+        "turn-end leave must not be listed as stopped: {obs_val}"
+    );
+
+    let (code, disc_md, err) = run_parley(&repo, &["discover", "--home", &home_str]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(disc_md.contains("coord-old"), "{disc_md}");
+    assert!(disc_md.contains("budget stop"), "{disc_md}");
+
+    // Rejoining clears stopped status back to active.
+    assert_eq!(run_parley(&repo, &["--agent", "coord-old", "join"]).0, 0);
+    assert_eq!(
+        run_parley(&repo, &["--agent", "coord-old", "claim", "lane:pr-12"]).0,
+        0
+    );
+    let (code, brief_after_rejoin, err) = run_parley(
+        &repo,
+        &["--format", "json", "--agent", "observer-peer", "brief"],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let rejoined_val: Value = serde_json::from_str(&brief_after_rejoin).unwrap();
+    assert!(
+        rejoined_val.get("stopped_peers").is_none()
+            || rejoined_val["stopped_peers"].as_array().unwrap().is_empty(),
+        "{rejoined_val}"
+    );
+
+    // Final stop again for successor & orphan checks.
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "coord-old",
+                "leave",
+                "--final",
+                "--reason",
+                "budget stop",
+            ]
+        )
+        .0,
+        0
+    );
+
+    // 2. Successor inference: `coord-new` takes `lane:pr-12`, and warnings to `@coord-old` name it.
+    assert_eq!(run_parley(&repo, &["--agent", "coord-new", "join"]).0, 0);
+    assert_eq!(
+        run_parley(&repo, &["--agent", "coord-new", "claim", "lane:pr-12"]).0,
+        0
+    );
+
+    let (code, q_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "worker",
+            "msg",
+            "--to",
+            "@coord-old",
+            "--kind",
+            "question",
+            "Should pr-12 merge now?",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let q_val: Value = serde_json::from_str(&q_out).unwrap();
+    let msg_warnings = q_val["warnings"].as_array().unwrap();
+    assert!(
+        msg_warnings.iter().any(|w| {
+            let s = w.as_str().unwrap();
+            s.contains("stopped") && s.contains("budget stop") && s.contains("@coord-new")
+        }),
+        "expected stopped + successor warning: {q_val}"
+    );
+
+    let (code, h_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "worker",
+            "handoff",
+            "create",
+            "--to",
+            "@coord-old",
+            "--summary",
+            "PR 12 ready for coord-old",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let h_val: Value = serde_json::from_str(&h_out).unwrap();
+    assert!(
+        h_val["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("@coord-new")),
+        "expected successor in handoff warning: {h_val}"
+    );
+
+    // 3. Another agent's full brief surfaces orphaned handoffs and unanswered requests for `coord-old`.
+    let (code, b_md, err) = run_parley(&repo, &["--agent", "coord-new", "brief", "--mode", "full"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(b_md.contains("### Stopped Peers"), "{b_md}");
+    assert!(b_md.contains("### Orphaned Handoffs"), "{b_md}");
+    assert!(b_md.contains("PR 12 ready for coord-old"), "{b_md}");
+    assert!(
+        b_md.contains("### Unanswered Requests to Stopped/Expired Peers"),
+        "{b_md}"
+    );
+    assert!(b_md.contains("Should pr-12 merge now?"), "{b_md}");
+
+    // 4. `join --replaces` and `brief --replaces` reassign open tasks & pending handoffs.
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "worker",
+                "task",
+                "add",
+                "--id",
+                "T-LEGACY",
+                "--title",
+                "Own legacy lane",
+                "--owner",
+                "coord-old",
+            ]
+        )
+        .0,
+        0
+    );
+    let (code, join_rep_out, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "coord-replacement",
+            "join",
+            "--replaces",
+            "coord-old",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(
+        join_rep_out.contains("replaces `coord-old`"),
+        "{join_rep_out}"
+    );
+    assert!(
+        join_rep_out.contains("reassigned 1 task(s), 1 pending handoff(s)"),
+        "{join_rep_out}"
+    );
+
+    let (code, rep_brief_out, err) = run_parley(
+        &repo,
+        &["--format", "json", "--agent", "coord-replacement", "brief"],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let rep_brief: Value = serde_json::from_str(&rep_brief_out).unwrap();
+    assert!(
+        rep_brief["pending_handoffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["summary"] == "PR 12 ready for coord-old"),
+        "{rep_brief}"
+    );
+    assert!(
+        rep_brief["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "T-LEGACY" && t["owner"] == "coord-replacement"),
+        "{rep_brief}"
+    );
+
+    // Verify `brief --replaces` also works via MCP `parley_brief`.
+    assert_eq!(run_parley(&repo, &["--agent", "retired-peer", "join"]).0, 0);
+    assert_eq!(
+        run_parley(
+            &repo,
+            &[
+                "--agent",
+                "worker",
+                "handoff",
+                "create",
+                "--to",
+                "retired-peer",
+                "--summary",
+                "Handoff for retired-peer",
+            ]
+        )
+        .0,
+        0
+    );
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "retired-peer",
+            "leave",
+            "--final",
+            "--reason",
+            "done",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "fresh-mcp", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_brief",
+            json!({ "replaces": "retired-peer", "format": "json" }),
+        )],
+    );
+    let mcp_brief: Value = serde_json::from_str(mcp_text(&resps[0]).trim()).unwrap();
+    assert!(
+        mcp_brief["pending_handoffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["summary"] == "Handoff for retired-peer"),
+        "{mcp_brief}"
+    );
+
+    // 5. Replying to a message past read cursor updates `message_reads` & triggers `stale_cursor`.
+    assert_eq!(run_parley(&repo, &["--agent", "worker", "brief"]).0, 0);
+    let (code, ask_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "coord-replacement",
+            "msg",
+            "--to",
+            "@worker",
+            "--kind",
+            "question",
+            "Cursor check ping",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let ask_seq = serde_json::from_str::<Value>(&ask_out).unwrap()["seq"]
+        .as_i64()
+        .unwrap()
+        .to_string();
+
+    // Worker replies directly without running `brief --ack` first.
+    let (code, reply_out, err) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "worker",
+            "msg",
+            "--to",
+            "@coord-replacement",
+            "--reply-to",
+            &ask_seq,
+            "Acked via reply without advancing cursor",
+        ],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let reply_val: Value = serde_json::from_str(&reply_out).unwrap();
+    assert!(
+        reply_val["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("read cursor is at seq")),
+        "{reply_val}"
+    );
+
+    let (code, worker_brief_out, err) = run_parley(
+        &repo,
+        &["--format", "json", "--agent", "worker", "brief", "--no-ack"],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let worker_brief: Value = serde_json::from_str(&worker_brief_out).unwrap();
+    assert!(
+        worker_brief["reality_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "stale_cursor"),
+        "expected stale_cursor reality warning: {worker_brief}"
+    );
+}

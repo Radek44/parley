@@ -1,7 +1,8 @@
 use crate::config::Config;
 use crate::git::detect_git_context;
+use crate::model::StoppedPeerSummary;
 use crate::store::{derive_project_id, resolve_home_dir, resolve_store_dir};
-use crate::util::{atomic_write, fmt_ts, now_utc, parse_ts};
+use crate::util::{atomic_write, fmt_ts, format_relative_age, now_utc, parse_ts};
 use chrono::Duration;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,8 @@ pub struct DiscoveredProject {
     pub open_tasks: usize,
     pub latest_seq: i64,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_peers: Vec<StoppedPeerSummary>,
 }
 
 pub fn resolve_registry_home(home_override: Option<&Path>) -> Option<PathBuf> {
@@ -110,20 +113,20 @@ fn is_entry_enabled(repo_root: &Path, store_dir: &Path) -> bool {
         || repo_root.join(".parley").join("config.toml").is_file()
 }
 
-fn refresh_entry_read_only(entry: &mut RegistryEntry) {
+fn refresh_entry_read_only(entry: &mut RegistryEntry) -> Vec<StoppedPeerSummary> {
     let db_path = Path::new(&entry.store_dir).join("state.db");
     if !db_path.is_file() {
         entry.active_peers = 0;
         entry.open_proposals = 0;
         entry.open_tasks = 0;
         entry.latest_seq = 0;
-        return;
+        return Vec::new();
     }
     let Ok(conn) = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
-        return;
+        return Vec::new();
     };
     let now = now_utc();
     let cfg = crate::config::Config::load(Some(Path::new(&entry.repo_root))).unwrap_or_default();
@@ -157,6 +160,32 @@ fn refresh_entry_read_only(entry: &mut RegistryEntry) {
     }) {
         entry.latest_seq = seq;
     }
+    let mut stopped_peers = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT agent_id, COALESCE(stopped_at, last_seen_at), COALESCE(stop_reason, summary)
+         FROM sessions
+         WHERE status = 'stopped'
+         ORDER BY COALESCE(stopped_at, last_seen_at) DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        }) {
+            for (agent_id, stopped_at, reason) in rows.flatten() {
+                let age = format_relative_age(&stopped_at, now);
+                stopped_peers.push(StoppedPeerSummary {
+                    agent_id,
+                    stopped_at,
+                    reason,
+                    age,
+                });
+            }
+        }
+    }
+    stopped_peers
 }
 
 fn relation_for(cwd_abs: &Path, root_str: &str) -> &'static str {
@@ -260,7 +289,7 @@ pub fn discover_projects(
         if !root_path.is_dir() || !is_entry_enabled(root_path, store_path) {
             continue;
         }
-        refresh_entry_read_only(&mut entry);
+        let stopped_peers = refresh_entry_read_only(&mut entry);
         let rel = relation_for(&cwd_abs, &entry.repo_root);
         if !include_all && rel == "other" {
             continue;
@@ -276,6 +305,7 @@ pub fn discover_projects(
             open_tasks: entry.open_tasks,
             latest_seq: entry.latest_seq,
             updated_at: entry.updated_at,
+            stopped_peers,
         });
     }
 
@@ -318,6 +348,17 @@ pub fn format_discovered_md(cwd: &Path, projects: &[DiscoveredProject]) -> Strin
             p.open_tasks,
             p.latest_seq
         ));
+        for sp in &p.stopped_peers {
+            let reason = sp
+                .reason
+                .as_deref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  - stopped peer `{}` (stopped {}{reason})\n",
+                sp.agent_id, sp.age
+            ));
+        }
     }
     out
 }

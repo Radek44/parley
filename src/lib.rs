@@ -472,6 +472,7 @@ impl Engine {
             since_seq,
             max_tokens,
             ack,
+            None,
         )
         .map(|(resp, _)| resp)
     }
@@ -490,6 +491,7 @@ impl Engine {
         since_seq: Option<i64>,
         max_tokens: Option<usize>,
         ack: bool,
+        replaces: Option<String>,
     ) -> Result<(BriefResponse, BriefTelemetryMeta), AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         let res = build_brief_with_meta(
@@ -512,6 +514,7 @@ impl Engine {
                 since_seq,
                 max_tokens,
                 ack,
+                replaces,
             },
         )?;
         self.touch_registry();
@@ -546,6 +549,19 @@ impl Engine {
         )?;
         self.touch_registry();
         Ok(sess)
+    }
+
+    pub fn replace_agent(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        old_agent_id: &str,
+    ) -> Result<crate::model::ReplaceResult, AppError> {
+        let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.touch_session(&agent_id, &norm_h)?;
+        let res = self.store.replace_agent(&agent_id, old_agent_id)?;
+        self.touch_registry();
+        Ok(res)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1505,6 +1521,32 @@ impl Engine {
         task_status: Option<&str>,
         task_note: Option<&str>,
     ) -> Result<(String, usize), AppError> {
+        self.leave_detailed(
+            agent_override,
+            harness,
+            summary,
+            keep_claims,
+            false,
+            None,
+            task_id,
+            task_status,
+            task_note,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn leave_detailed(
+        &self,
+        agent_override: Option<&str>,
+        harness: Option<&str>,
+        summary: Option<&str>,
+        keep_claims: bool,
+        final_stop: bool,
+        reason: Option<&str>,
+        task_id: Option<&str>,
+        task_status: Option<&str>,
+        task_note: Option<&str>,
+    ) -> Result<(String, usize), AppError> {
         let (agent_id, _) = self.identity(agent_override, harness)?;
         if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(st) = task_status.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1526,9 +1568,13 @@ impl Engine {
                 "`--status` or `--note` on `parley leave` requires `--task <ID>`".into(),
             ));
         }
-        let released = self
-            .store
-            .leave_session_with_options(&agent_id, summary, keep_claims)?;
+        let released = self.store.leave_session_detailed(
+            &agent_id,
+            summary,
+            keep_claims,
+            final_stop,
+            reason,
+        )?;
         self.touch_registry();
         Ok((agent_id, released))
     }
@@ -1849,7 +1895,10 @@ impl Engine {
             let has_outdated_server = outdated_server_by_agent.contains_key(&s.agent_id);
             let state = if is_live {
                 "live".to_string()
-            } else if s.status == "left" && s.build_id.is_some() && !has_outdated_server {
+            } else if matches!(s.status.as_str(), "left" | "stopped")
+                && s.build_id.is_some()
+                && !has_outdated_server
+            {
                 "finished".to_string()
             } else {
                 s.status.clone()
