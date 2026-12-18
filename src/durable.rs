@@ -300,6 +300,7 @@ pub fn ingest_durable(store: &Store, repo_root: &Path) -> Result<usize, AppError
                                     supersedes: None,
                                     created_at: Some(fm.created_at),
                                     allow_secret_like: true,
+                                    allow_unknown_recipient: true,
                                 },
                                 Some(repo_root),
                             )?;

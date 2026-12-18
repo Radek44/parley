@@ -339,6 +339,7 @@ pub struct MessageSendRequest {
     pub corrects: Vec<String>,
     pub retracts: Vec<String>,
     pub allow_secret_like: bool,
+    pub allow_unknown_recipient: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -400,6 +401,7 @@ pub struct HandoffCreateRequest {
     pub supersedes: Option<String>,
     pub created_at: Option<String>,
     pub allow_secret_like: bool,
+    pub allow_unknown_recipient: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -415,6 +417,7 @@ pub struct HandoffAmendRequest {
     pub risks: Option<Vec<String>>,
     pub durable: Option<bool>,
     pub allow_secret_like: bool,
+    pub allow_unknown_recipient: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2080,6 +2083,7 @@ impl Store {
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
+                    allow_unknown_recipient: true,
                     ..Default::default()
                 });
             }
@@ -2251,6 +2255,7 @@ impl Store {
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
+                    allow_unknown_recipient: true,
                     ..Default::default()
                 });
             }
@@ -2610,6 +2615,7 @@ impl Store {
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
+                    allow_unknown_recipient: true,
                     ..Default::default()
                 });
             }
@@ -2826,6 +2832,7 @@ impl Store {
             thread_id: None,
             reply_to: None,
             allow_secret_like: true,
+            allow_unknown_recipient: true,
             ..Default::default()
         });
 
@@ -2912,6 +2919,7 @@ impl Store {
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
+                    allow_unknown_recipient: true,
                     ..Default::default()
                 });
             }
@@ -3042,6 +3050,7 @@ impl Store {
             thread_id: None,
             reply_to: None,
             allow_secret_like: true,
+            allow_unknown_recipient: true,
             ..Default::default()
         });
         req.status = "declined".to_string();
@@ -3171,6 +3180,7 @@ impl Store {
                 thread_id: None,
                 reply_to: None,
                 allow_secret_like: true,
+                allow_unknown_recipient: true,
                 ..Default::default()
             });
         }
@@ -4127,62 +4137,56 @@ impl Store {
             ));
         }
 
-        let mut to: Vec<String> = Vec::new();
+        let mut raw_to: Vec<String> = Vec::new();
         for entry in &req.to {
+            if entry.trim().is_empty() {
+                return Err(AppError::InvalidInput("recipient cannot be empty".into()));
+            }
             for part in entry.split(',') {
                 let p = part.trim();
-                if !p.is_empty() && !to.iter().any(|existing| existing == p) {
-                    to.push(p.to_string());
+                if p.is_empty() {
+                    return Err(AppError::InvalidInput("recipient cannot be empty".into()));
+                }
+                if !raw_to.iter().any(|existing| existing == p) {
+                    raw_to.push(p.to_string());
                 }
             }
         }
-        if to.is_empty() && !target_details.is_empty() {
+        if raw_to.is_empty() && !target_details.is_empty() {
             for (_, orig_to, _) in &target_details {
                 for r in orig_to {
-                    if !to.iter().any(|existing| existing == r) {
-                        to.push(r.clone());
+                    if !raw_to.iter().any(|existing| existing == r) {
+                        raw_to.push(r.clone());
                     }
                 }
+            }
+        }
+        let now = now_utc();
+        let allow_unknown = req.allow_unknown_recipient || req.from == "system";
+        let mut to: Vec<String> = Vec::new();
+        let mut warnings = Vec::new();
+        for recipient in raw_to {
+            if recipient.starts_with('#') {
+                if recipient == "#" || recipient.chars().any(char::is_whitespace) {
+                    return Err(AppError::InvalidInput(format!(
+                        "invalid topic recipient `{recipient}`"
+                    )));
+                }
+                if !to.iter().any(|existing| existing == &recipient) {
+                    to.push(recipient);
+                }
+                continue;
+            }
+            let (canonical_id, warns) =
+                self.validate_recipient_agent(&recipient, allow_unknown, now)?;
+            warnings.extend(warns);
+            let normalized = format!("@{canonical_id}");
+            if !to.iter().any(|existing| existing == &normalized) {
+                to.push(normalized);
             }
         }
         if to.is_empty() {
             to.push("#all".to_string());
-        }
-
-        let mut warnings = Vec::new();
-        for recipient in &to {
-            if recipient.starts_with('#') {
-                continue;
-            }
-            let target_id = recipient.trim_start_matches('@');
-            if target_id.is_empty() {
-                continue;
-            }
-            let known: Option<(String, String, Option<String>)> = self
-                .conn
-                .query_row(
-                    "SELECT status, lease_expires_at, blocked_reason FROM sessions WHERE agent_id = ?1 LIMIT 1",
-                    params![target_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            match known {
-                None => warnings.push(format!(
-                    "recipient `{recipient}` matches no known session in this store"
-                )),
-                Some((raw_status, lease_exp, reason)) => {
-                    let eff = self.effective_status(&raw_status, &lease_exp, now_utc());
-                    if matches!(eff.as_str(), "away" | "blocked" | "expired" | "left") {
-                        let reason_note = reason
-                            .as_deref()
-                            .map(|r| format!(" ({r})"))
-                            .unwrap_or_default();
-                        warnings.push(format!(
-                            "recipient `{recipient}` is currently `{eff}`{reason_note}"
-                        ));
-                    }
-                }
-            }
         }
 
         // Ensure every prior reader whose cursor or read state had already passed an updated
@@ -4451,6 +4455,7 @@ impl Store {
             thread_id: Some(thread_id.clone()),
             reply_to: None,
             allow_secret_like: true,
+            allow_unknown_recipient: true,
             ..Default::default()
         });
 
@@ -4596,6 +4601,7 @@ impl Store {
             thread_id: Some(p.thread_id.clone()),
             reply_to: None,
             allow_secret_like: true,
+            allow_unknown_recipient: true,
             ..Default::default()
         });
 
@@ -5093,6 +5099,7 @@ impl Store {
                 thread_id: None,
                 reply_to: None,
                 allow_secret_like: true,
+                allow_unknown_recipient: true,
                 ..Default::default()
             });
         }
@@ -5154,6 +5161,121 @@ impl Store {
             h.dismissed_by = row.dismissed_by;
         }
         Ok(h)
+    }
+
+    fn sanitize_recipient_id(raw: &str) -> Result<String, AppError> {
+        let trimmed = raw.trim();
+        let stripped = trimmed.trim_start_matches('@').trim();
+        if stripped.is_empty() {
+            return Err(AppError::InvalidInput(
+                "recipient cannot be empty or `@` alone".into(),
+            ));
+        }
+        if trimmed.starts_with('/')
+            || stripped.contains('/')
+            || stripped.contains('\\')
+            || stripped.chars().any(char::is_whitespace)
+        {
+            return Err(AppError::InvalidInput(format!(
+                "invalid recipient `{trimmed}`: placeholder or path-like ids are not allowed; pass a known agent id (see `parley status`)"
+            )));
+        }
+        Ok(stripped.to_string())
+    }
+
+    fn closest_agent_ids(&self, target: &str, limit: usize) -> Result<Vec<String>, AppError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT agent_id FROM sessions ORDER BY last_seen_at DESC")?;
+        let mut all = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let needle = target.to_ascii_lowercase();
+        all.sort_by_key(|aid| {
+            let low = aid.to_ascii_lowercase();
+            let contains = low.contains(&needle) || needle.contains(&low);
+            let dist = Self::str_edit_distance(&needle, &low);
+            (!contains, dist, low)
+        });
+        all.truncate(limit);
+        Ok(all)
+    }
+
+    fn validate_recipient_agent(
+        &self,
+        raw: &str,
+        allow_unknown: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(String, Vec<String>), AppError> {
+        let agent_id = Self::sanitize_recipient_id(raw)?;
+        let known: Option<(String, String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT status, lease_expires_at, blocked_reason FROM sessions WHERE agent_id = ?1 LIMIT 1",
+                params![agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let mut warnings = Vec::new();
+        match known {
+            None => {
+                if !allow_unknown {
+                    let suggestions = self.closest_agent_ids(&agent_id, 3)?;
+                    let hint = if suggestions.is_empty() {
+                        "no sessions have joined this store yet".to_string()
+                    } else {
+                        format!(
+                            "closest known agent(s): {}",
+                            suggestions
+                                .iter()
+                                .map(|s| format!("`{s}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    return Err(AppError::InvalidInput(format!(
+                        "unknown recipient `{agent_id}`; {hint}. Pass `--allow-unknown-recipient` if the agent is planned"
+                    )));
+                }
+                warnings.push(format!(
+                    "recipient `@{agent_id}` matches no known session in this store"
+                ));
+            }
+            Some((raw_status, lease_exp, reason)) => {
+                let eff = self.effective_status(&raw_status, &lease_exp, now);
+                if raw_status == "active" && matches!(eff.as_str(), "stale" | "expired") {
+                    warnings.push(format!(
+                        "recipient `@{agent_id}` lease has expired (effective status `{eff}`, un-swept)"
+                    ));
+                } else if matches!(eff.as_str(), "away" | "blocked" | "expired" | "left") {
+                    let reason_note = reason
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
+                    warnings.push(format!(
+                        "recipient `@{agent_id}` is currently `{eff}`{reason_note}"
+                    ));
+                }
+            }
+        }
+        Ok((agent_id, warnings))
+    }
+
+    pub fn list_orphan_pending_handoffs(&self) -> Result<Vec<Handoff>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT h.payload_json, h.status, h.durable, h.accepted_by, h.dismissed_by
+             FROM handoffs h
+             WHERE h.status = 'pending'
+               AND h.recipient IS NOT NULL
+               AND TRIM(h.recipient) != ''
+               AND TRIM(h.recipient) != '#all'
+               AND LTRIM(TRIM(h.recipient), '@') NOT IN (SELECT agent_id FROM sessions)
+             ORDER BY h.created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::read_handoff_tuple)?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter().map(Self::decode_handoff_row).collect()
     }
 
     fn normalize_recipient_key(to: Option<&str>) -> Option<String> {
@@ -5265,10 +5387,25 @@ impl Store {
             Some(tid) if is_fresh => Some(self.validate_handoff_task_id(&tid)?),
             other => other,
         };
-        let normalized_to = req
-            .to
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
+        let mut warnings = Vec::new();
+        let normalized_to = match req.to {
+            Some(raw_to) => {
+                if raw_to.trim() == "#all" {
+                    Some("#all".to_string())
+                } else if is_fresh {
+                    let (canonical, warns) = self.validate_recipient_agent(
+                        &raw_to,
+                        req.allow_unknown_recipient,
+                        now_utc(),
+                    )?;
+                    warnings.extend(warns);
+                    Some(canonical)
+                } else {
+                    Self::sanitize_recipient_id(&raw_to).ok()
+                }
+            }
+            None => None,
+        };
 
         let id = req.id.unwrap_or_else(new_ulid);
         let created_at = req.created_at.unwrap_or_else(|| fmt_ts(now_utc()));
@@ -5284,7 +5421,6 @@ impl Store {
             )?;
         }
 
-        let mut warnings = Vec::new();
         if is_fresh && normalized_to.is_none() {
             if let Some(ref tid) = task_id {
                 warnings.push(format!(
@@ -5375,10 +5511,24 @@ impl Store {
             )));
         }
 
+        let mut extra_warnings = Vec::new();
         if let Some(new_to) = req.to {
-            h.to = new_to
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty());
+            h.to = match new_to {
+                Some(raw_to) => {
+                    if raw_to.trim() == "#all" {
+                        Some("#all".to_string())
+                    } else {
+                        let (canonical, warns) = self.validate_recipient_agent(
+                            &raw_to,
+                            req.allow_unknown_recipient,
+                            now_utc(),
+                        )?;
+                        extra_warnings.extend(warns);
+                        Some(canonical)
+                    }
+                }
+                None => None,
+            };
         }
         if let Some(new_task) = req.task_id {
             h.task_id = match new_task {
@@ -5457,6 +5607,7 @@ impl Store {
             Some(&h.id),
             &serde_json::json!({ "to": h.to, "task_id": h.task_id }),
         )?;
+        h.warnings = extra_warnings;
         Ok(h)
     }
 
@@ -6829,6 +6980,7 @@ impl Store {
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
+                    allow_unknown_recipient: true,
                     ..Default::default()
                 });
             }

@@ -647,6 +647,9 @@ pub struct MsgArgs {
     pub retracts: Vec<String>,
     #[arg(long)]
     pub allow_secret_like: bool,
+    /// Allow targeting an agent id that has not joined this store yet
+    #[arg(long)]
+    pub allow_unknown_recipient: bool,
 }
 
 #[derive(Debug, Args)]
@@ -741,6 +744,9 @@ pub enum HandoffSubcommand {
         supersedes: Option<String>,
         #[arg(long)]
         allow_secret_like: bool,
+        /// Allow targeting an agent id that has not joined this store yet
+        #[arg(long)]
+        allow_unknown_recipient: bool,
     },
     Amend {
         id: String,
@@ -766,6 +772,9 @@ pub enum HandoffSubcommand {
         durable: bool,
         #[arg(long)]
         allow_secret_like: bool,
+        /// Allow targeting an agent id that has not joined this store yet
+        #[arg(long)]
+        allow_unknown_recipient: bool,
     },
     Accept {
         id: String,
@@ -1919,6 +1928,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.corrects,
                 args.retracts,
                 args.allow_secret_like,
+                args.allow_unknown_recipient,
             )?;
             let rendered = format_output(cli.format, &msg, || {
                 let tags = crate::brief::format_msg_correction_tags(
@@ -2127,6 +2137,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 durable,
                 supersedes,
                 allow_secret_like,
+                allow_unknown_recipient,
             } => {
                 let verified: Vec<VerifiedCommand> = verified_cmds
                     .into_iter()
@@ -2149,6 +2160,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     durable,
                     supersedes,
                     allow_secret_like,
+                    allow_unknown_recipient,
                 )?;
                 let rendered = format_output(cli.format, &h, || {
                     let mut out = format!(
@@ -2182,6 +2194,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 risk,
                 durable,
                 allow_secret_like,
+                allow_unknown_recipient,
             } => {
                 let verified = (!verified_cmds.is_empty()).then(|| {
                     verified_cmds
@@ -2206,9 +2219,14 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     (!risk.is_empty()).then_some(risk),
                     durable.then_some(true),
                     allow_secret_like,
+                    allow_unknown_recipient,
                 )?;
                 let rendered = format_output(cli.format, &h, || {
-                    format!("Amended handoff `{}`: {}\n", h.id, h.summary)
+                    let mut out = format!("Amended handoff `{}`: {}\n", h.id, h.summary);
+                    for w in &h.warnings {
+                        out.push_str(&format!("Warning: {w}\n"));
+                    }
+                    out
                 })?;
                 record_cli_simple(&engine, agent, harness, "cli.handoff", &rendered, "ok", &[]);
                 Ok(rendered)
@@ -2829,6 +2847,19 @@ fn format_doctor_md(d: &DoctorReport) -> String {
     }
     if let Some(ref warn) = d.hooks_warning {
         out.push_str(&format!("- WARNING: {warn}\n"));
+    }
+    if !d.orphan_pending_handoffs.is_empty() {
+        out.push_str(&format!(
+            "- WARNING: {} orphan pending handoff(s) addressed to unknown recipient(s):\n",
+            d.orphan_pending_handoffs.len()
+        ));
+        for h in &d.orphan_pending_handoffs {
+            let to_label = h.to.as_deref().unwrap_or("-");
+            out.push_str(&format!(
+                "  - `{}` -> `{}` (from `{}`): {} — retarget via `parley handoff amend {} --to <agent>` or `parley handoff dismiss {}`\n",
+                h.id, to_label, h.from, h.summary, h.id, h.id
+            ));
+        }
     }
     if !d.outdated_mcp_servers.is_empty() {
         out.push_str(&format!(

@@ -1383,6 +1383,10 @@ fn call_tool(
                         reply_to = None;
                     }
                 }
+                let allow_unknown_recipient = args
+                    .get("allow_unknown_recipient")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let msg = engine.send_message_with_corrections(
                     agent_override,
                     harness_override,
@@ -1395,6 +1399,7 @@ fn call_tool(
                     corrects,
                     retracts,
                     false,
+                    allow_unknown_recipient,
                 )?;
                 let acked = if !ack_seqs.is_empty() {
                     Some(
@@ -1547,6 +1552,10 @@ fn call_tool(
                                 serde_json::from_value::<Vec<VerifiedCommand>>(v.clone()).ok()
                             })
                             .unwrap_or_default();
+                        let allow_unknown_recipient = args
+                            .get("allow_unknown_recipient")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         let h = engine.create_handoff(
                             agent_override,
                             harness_override,
@@ -1562,8 +1571,14 @@ fn call_tool(
                                 .unwrap_or(false),
                             opt_str(&args, "supersedes"),
                             false,
+                            allow_unknown_recipient,
                         )?;
-                        Ok(json!({ "handoff": h }))
+                        let warnings = h.warnings.clone();
+                        let mut out = json!({ "handoff": h });
+                        if !warnings.is_empty() {
+                            out["warnings"] = json!(warnings);
+                        }
+                        Ok(out)
                     }
                     "accept" => {
                         let handoff_id = opt_str(&args, "handoff_id").ok_or_else(|| {
@@ -1615,6 +1630,10 @@ fn call_tool(
                             .map(|_| str_array(&args, "remaining"));
                         let risks = args.get("risks").map(|_| str_array(&args, "risks"));
                         let durable = args.get("durable").and_then(|v| v.as_bool());
+                        let allow_unknown_recipient = args
+                            .get("allow_unknown_recipient")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         let h = engine.amend_handoff(
                             agent_override,
                             harness_override,
@@ -1628,8 +1647,14 @@ fn call_tool(
                             risks,
                             durable,
                             false,
+                            allow_unknown_recipient,
                         )?;
-                        Ok(json!({ "handoff": h }))
+                        let warnings = h.warnings.clone();
+                        let mut out = json!({ "handoff": h });
+                        if !warnings.is_empty() {
+                            out["warnings"] = json!(warnings);
+                        }
+                        Ok(out)
                     }
                     other => Err(AppError::InvalidInput(format!(
                         "invalid parley_handoff action `{other}`; expected create|accept|dismiss|amend"
@@ -2395,7 +2420,8 @@ fn tool_definitions() -> Value {
                     "answers": { "type": "string", "description": "Mark a question/request seq or id as answered (sets reply_to)" },
                     "corrects": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "Message id(s) or seq(s) sent by caller that this message corrects" },
                     "retracts": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "Message id(s) or seq(s) sent by caller to mark retracted/ignored" },
-                    "ack_seqs": { "type": "array", "items": { "type": "integer" }, "description": "Message seq numbers to structured-ack" }
+                    "ack_seqs": { "type": "array", "items": { "type": "integer" }, "description": "Message seq numbers to structured-ack" },
+                    "allow_unknown_recipient": { "type": "boolean", "description": "Allow targeting an agent id that has not joined this store yet" }
                 }
             }
         }),
@@ -2473,7 +2499,8 @@ fn tool_definitions() -> Value {
                     "remaining": { "type": "array", "items": { "type": "string" } },
                     "risks": { "type": "array", "items": { "type": "string" } },
                     "supersedes": { "type": "string" },
-                    "durable": { "type": "boolean" }
+                    "durable": { "type": "boolean" },
+                    "allow_unknown_recipient": { "type": "boolean", "description": "Allow targeting an agent id that has not joined this store yet" }
                 }
             }
         }),
