@@ -23,6 +23,15 @@ pub struct Config {
     pub docs: Vec<DocRef>,
     pub telemetry: TelemetryConfig,
     pub hooks: HooksConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_resources: BTreeMap<String, SharedResourceConfig>,
+}
+
+/// Cross-project shared resource pool configuration (`[shared_resources."resource:<name>"]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedResourceConfig {
+    pub store: String,
+    pub capacity: u32,
 }
 
 impl Default for Config {
@@ -42,6 +51,7 @@ impl Default for Config {
             docs: Vec::new(),
             telemetry: TelemetryConfig::default(),
             hooks: HooksConfig::default(),
+            shared_resources: BTreeMap::new(),
         }
     }
 }
@@ -245,7 +255,31 @@ impl Config {
         let raw = std::fs::read_to_string(&path)?;
         let cfg: Config = toml::from_str(&raw)
             .map_err(|e| AppError::InvalidInput(format!("invalid {}: {e}", path.display())))?;
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Validates cross-field and section invariants in loaded config.
+    pub fn validate(&self) -> Result<(), AppError> {
+        for (resource, entry) in &self.shared_resources {
+            let slug = resource.strip_prefix("resource:").unwrap_or("");
+            if slug.trim().is_empty() || !resource.starts_with("resource:") {
+                return Err(AppError::InvalidInput(format!(
+                    "invalid shared_resources key `{resource}`: expected `resource:<slug>`"
+                )));
+            }
+            if entry.store.trim().is_empty() {
+                return Err(AppError::InvalidInput(format!(
+                    "invalid shared_resources.`{resource}`.store: path must not be empty"
+                )));
+            }
+            if entry.capacity == 0 {
+                return Err(AppError::InvalidInput(format!(
+                    "invalid shared_resources.`{resource}`.capacity: must be >= 1"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Serializes config to TOML.

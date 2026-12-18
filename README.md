@@ -243,6 +243,10 @@ parley claim "src/auth/jwt.rs" --force --reason "Urgent hotfix"
 # Counted resource pool (e.g. 2 GPU workers max; 3rd caller queues FIFO & gets notified when freed):
 parley claim resource:gpu-worker --capacity 2 --intent "Eval shard 1"
 parley wait --watch-glob resource:gpu-worker --timeout 60
+
+# Cross-project shared pool (opt-in in .parley/config.toml under [shared_resources."resource:gpu-worker"]):
+#   store = "~/.local/share/parley/pools/gpu-worker.sqlite", capacity = 1
+# Admits across independent repos, exposes only minimal holder/queue info, and fails closed on capacity mismatch or unavailable store.
 ```
 
 ### Board, Task Notes, External Actions & Clean Leave Updates

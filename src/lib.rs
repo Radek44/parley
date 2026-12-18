@@ -14,6 +14,7 @@ pub mod model;
 pub mod registry;
 pub mod security;
 pub mod setup;
+pub mod shared_pool;
 pub mod store;
 pub mod telemetry;
 pub mod util;
@@ -27,8 +28,10 @@ use crate::identity::{detect_harness_from_env, normalize_harness, resolve_agent_
 use crate::model::{
     ActionRecord, ActionRecordResult, BoardReport, BriefResponse, Claim, ClaimReleaseRequest,
     Event, Fact, Handoff, Hold, McpServerRecord, Message, Proposal, ProposalVoteOutcome,
-    ResourceQueueEntry, Session, Task, TaskNote, TaskSyncItem, TaskSyncReport,
+    ResourceQueueEntry, Session, SharedResourceSummary, Task, TaskNote, TaskSyncItem,
+    TaskSyncReport,
 };
+use crate::shared_pool::SharedAcquireRequest;
 use crate::store::{
     derive_project_id, resolve_store_dir, ActionRecordRequest, BoardQuery, ClaimAcquireRequest,
     ClaimAcquireResult, FactRecordRequest, HandoffCreateRequest, MessageSendRequest,
@@ -152,6 +155,8 @@ pub struct StatusReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_queues: Vec<ResourceQueueEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_resources: Vec<SharedResourceSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<Hold>,
     pub tasks: Vec<Task>,
     pub facts: Vec<Fact>,
@@ -179,6 +184,8 @@ pub struct WatchSnapshot {
     pub claims: Vec<crate::model::Claim>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_queues: Vec<ResourceQueueEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_resources: Vec<SharedResourceSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<Hold>,
     pub tasks: Vec<Task>,
@@ -300,7 +307,7 @@ impl Engine {
         let cwd_abs = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let git = detect_git_context(&cwd_abs);
         let repo_root = git.as_ref().map(|g| g.repo_root.as_path());
-        let config = Config::load(repo_root)?;
+        let config = Config::load(repo_root.or(Some(&cwd_abs)))?;
         let project_id = derive_project_id(&config, git.as_ref(), repo_root.unwrap_or(&cwd_abs));
         let store_dir = resolve_store_dir(
             store_override,
@@ -653,6 +660,53 @@ impl Engine {
         ack_expired: bool,
     ) -> Result<ClaimAcquireResult, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        if !self.config.shared_resources.is_empty() {
+            let mut norm_targets = Vec::with_capacity(globs.len());
+            for g in &globs {
+                norm_targets.push(crate::util::normalize_claim_target(g, self.repo_root())?);
+            }
+            let mut shared_targets = Vec::new();
+            let mut local_targets = Vec::new();
+            for target in &norm_targets {
+                if self.config.shared_resources.contains_key(target) {
+                    if !shared_targets.contains(target) {
+                        shared_targets.push(target.clone());
+                    }
+                } else {
+                    local_targets.push(target);
+                }
+            }
+            if !shared_targets.is_empty() {
+                if !local_targets.is_empty() || shared_targets.len() > 1 {
+                    return Err(AppError::InvalidInput(
+                        "configured `[shared_resources]` targets must be claimed individually without mixing local paths or multiple shared pools"
+                            .to_string(),
+                    ));
+                }
+                let res_name = &shared_targets[0];
+                let cfg = &self.config.shared_resources[res_name];
+                if !check_only {
+                    self.touch_session(&agent_id, &norm_h)?;
+                }
+                let res = crate::shared_pool::acquire(SharedAcquireRequest {
+                    resource: res_name,
+                    cfg,
+                    base_dir: self.durable_root(),
+                    project_id: &self.project_id,
+                    agent_id: &agent_id,
+                    intent: intent.as_deref(),
+                    explicit_capacity: capacity,
+                    ttl_seconds: ttl_seconds.unwrap_or(self.config.leases.claim_ttl_seconds),
+                    strict,
+                    force,
+                    check_only,
+                })?;
+                if !check_only {
+                    self.touch_registry();
+                }
+                return Ok(res);
+            }
+        }
         if !check_only {
             self.touch_session(&agent_id, &norm_h)?;
         }
@@ -815,8 +869,66 @@ impl Engine {
         release_all: bool,
     ) -> Result<Vec<String>, AppError> {
         let (agent_id, _) = self.identity(agent_override, harness)?;
-        self.store
-            .release_claims(&agent_id, globs.as_deref(), release_all, self.repo_root())
+        if self.config.shared_resources.is_empty() {
+            return self.store.release_claims(
+                &agent_id,
+                globs.as_deref(),
+                release_all,
+                self.repo_root(),
+            );
+        }
+        if release_all {
+            let mut ids = self
+                .store
+                .release_claims(&agent_id, None, true, self.repo_root())?;
+            for (res, cfg) in &self.config.shared_resources {
+                ids.extend(crate::shared_pool::release_by_resource(
+                    res,
+                    cfg,
+                    self.durable_root(),
+                    &self.project_id,
+                    &agent_id,
+                )?);
+            }
+            return Ok(ids);
+        }
+        let Some(raw_globs) = globs else {
+            return self
+                .store
+                .release_claims(&agent_id, None, false, self.repo_root());
+        };
+        let mut shared_targets = Vec::new();
+        let mut local_targets = Vec::new();
+        for g in &raw_globs {
+            let norm = crate::util::normalize_claim_target(g, self.repo_root())?;
+            if self.config.shared_resources.contains_key(&norm) {
+                if !shared_targets.contains(&norm) {
+                    shared_targets.push(norm);
+                }
+            } else {
+                local_targets.push(g.clone());
+            }
+        }
+        let mut ids = Vec::new();
+        for res in &shared_targets {
+            let cfg = &self.config.shared_resources[res];
+            ids.extend(crate::shared_pool::release_by_resource(
+                res,
+                cfg,
+                self.durable_root(),
+                &self.project_id,
+                &agent_id,
+            )?);
+        }
+        if !local_targets.is_empty() {
+            ids.extend(self.store.release_claims(
+                &agent_id,
+                Some(&local_targets),
+                false,
+                self.repo_root(),
+            )?);
+        }
+        Ok(ids)
     }
 
     /// Releases one claim of the caller by id, leaving its other claims alone.
@@ -827,7 +939,24 @@ impl Engine {
         claim_id: &str,
     ) -> Result<Vec<String>, AppError> {
         let (agent_id, _) = self.identity(agent_override, harness)?;
-        self.store.release_claim_by_id(&agent_id, claim_id)
+        let local = self.store.release_claim_by_id(&agent_id, claim_id)?;
+        if !local.is_empty() || self.config.shared_resources.is_empty() {
+            return Ok(local);
+        }
+        for (res, cfg) in &self.config.shared_resources {
+            let released = crate::shared_pool::release_by_id(
+                res,
+                cfg,
+                self.durable_root(),
+                &self.project_id,
+                &agent_id,
+                claim_id,
+            )?;
+            if !released.is_empty() {
+                return Ok(released);
+            }
+        }
+        Ok(Vec::new())
     }
 
     pub fn upsert_task_req(
@@ -1290,22 +1419,129 @@ impl Engine {
             Some(s) => s,
             None => self.store.latest_seq()?,
         };
-        let res = self.store.wait_for_activity(
-            &agent_id,
-            thread_id,
-            seq,
-            timeout_secs,
-            watch_globs,
-            on_handoff,
-            self.repo_root(),
-        )?;
-        if res.woke_up && !res.messages.is_empty() {
-            let delivered_seqs: Vec<i64> = res.messages.iter().map(|m| m.seq).collect();
-            let max_returned = *delivered_seqs.iter().max().unwrap_or(&seq);
-            self.store
-                .ack_delivered_messages(&agent_id, &delivered_seqs, max_returned)?;
+        if self.config.shared_resources.is_empty() || watch_globs.is_empty() {
+            let res = self.store.wait_for_activity(
+                &agent_id,
+                thread_id,
+                seq,
+                timeout_secs,
+                watch_globs,
+                on_handoff,
+                self.repo_root(),
+            )?;
+            if res.woke_up && !res.messages.is_empty() {
+                let delivered_seqs: Vec<i64> = res.messages.iter().map(|m| m.seq).collect();
+                let max_returned = *delivered_seqs.iter().max().unwrap_or(&seq);
+                self.store
+                    .ack_delivered_messages(&agent_id, &delivered_seqs, max_returned)?;
+            }
+            return Ok(res);
         }
-        Ok(res)
+
+        let mut shared_watch = Vec::new();
+        let mut local_watch = Vec::new();
+        for g in watch_globs {
+            let norm = crate::util::normalize_claim_target(g, self.repo_root())?;
+            if let Some(cfg) = self.config.shared_resources.get(&norm) {
+                let start_seq =
+                    crate::shared_pool::latest_event_seq(&norm, cfg, self.durable_root())?;
+                shared_watch.push((norm, cfg, start_seq));
+            } else {
+                local_watch.push(norm);
+            }
+        }
+
+        if shared_watch.is_empty() {
+            let res = self.store.wait_for_activity(
+                &agent_id,
+                thread_id,
+                seq,
+                timeout_secs,
+                watch_globs,
+                on_handoff,
+                self.repo_root(),
+            )?;
+            if res.woke_up && !res.messages.is_empty() {
+                let delivered_seqs: Vec<i64> = res.messages.iter().map(|m| m.seq).collect();
+                let max_returned = *delivered_seqs.iter().max().unwrap_or(&seq);
+                self.store
+                    .ack_delivered_messages(&agent_id, &delivered_seqs, max_returned)?;
+            }
+            return Ok(res);
+        }
+
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
+        loop {
+            for (res_name, cfg, start_seq) in &shared_watch {
+                if crate::shared_pool::poll_wait_wake(
+                    res_name,
+                    cfg,
+                    self.durable_root(),
+                    &self.project_id,
+                    &agent_id,
+                    *start_seq,
+                )?
+                .is_some()
+                {
+                    let latest_seq = self.store.latest_seq()?;
+                    let proposals = if let Some(tid) = thread_id {
+                        self.store
+                            .list_proposals(false)?
+                            .into_iter()
+                            .filter(|p| p.thread_id == tid)
+                            .collect()
+                    } else {
+                        self.store.list_proposals(true)?
+                    };
+                    let upgrade_notice = self.store.upgrade_notice_for_current_build()?;
+                    return Ok(WaitResult {
+                        woke_up: true,
+                        timed_out: false,
+                        since_seq: seq,
+                        latest_seq,
+                        messages: Vec::new(),
+                        proposals,
+                        released_claims: vec![res_name.clone()],
+                        handoffs: Vec::new(),
+                        upgrade_notice,
+                    });
+                }
+            }
+
+            let step = self.store.poll_activity_once(
+                &agent_id,
+                thread_id,
+                seq,
+                &local_watch,
+                on_handoff,
+            )?;
+            if let Some(res) = step.ready {
+                if res.woke_up && !res.messages.is_empty() {
+                    let delivered_seqs: Vec<i64> = res.messages.iter().map(|m| m.seq).collect();
+                    let max_returned = *delivered_seqs.iter().max().unwrap_or(&seq);
+                    self.store
+                        .ack_delivered_messages(&agent_id, &delivered_seqs, max_returned)?;
+                }
+                return Ok(res);
+            }
+
+            if std::time::Instant::now() >= deadline {
+                return Ok(WaitResult {
+                    woke_up: false,
+                    timed_out: true,
+                    since_seq: seq,
+                    latest_seq: step.latest_seq,
+                    messages: Vec::new(),
+                    proposals: step.proposals,
+                    released_claims: Vec::new(),
+                    handoffs: Vec::new(),
+                    upgrade_notice: step.upgrade_notice,
+                });
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1676,13 +1912,26 @@ impl Engine {
                 "`--status` or `--note` on `parley leave` requires `--task <ID>`".into(),
             ));
         }
-        let released = self.store.leave_session_detailed(
+        let mut released = self.store.leave_session_detailed(
             &agent_id,
             summary,
             keep_claims,
             final_stop,
             reason,
         )?;
+        if !keep_claims && !self.config.shared_resources.is_empty() {
+            for (res, cfg) in &self.config.shared_resources {
+                if let Ok(ids) = crate::shared_pool::release_by_resource(
+                    res,
+                    cfg,
+                    self.durable_root(),
+                    &self.project_id,
+                    &agent_id,
+                ) {
+                    released += ids.len();
+                }
+            }
+        }
         self.touch_registry();
         Ok((agent_id, released))
     }
@@ -1783,6 +2032,16 @@ impl Engine {
         )
     }
 
+    pub fn list_active_claims(&self) -> Result<Vec<Claim>, AppError> {
+        let mut claims = self.store.list_claims(false)?;
+        for (res, cfg) in &self.config.shared_resources {
+            let (_, shared_claims, _) =
+                crate::shared_pool::summary(res, cfg, self.durable_root(), &self.project_id)?;
+            claims.extend(shared_claims);
+        }
+        Ok(claims)
+    }
+
     pub fn status(&self) -> Result<StatusReport, AppError> {
         self.status_for_target(None)
     }
@@ -1798,6 +2057,27 @@ impl Engine {
         let since_24h = crate::telemetry::parse_since_window(Some("24h"))
             .ok()
             .flatten();
+        let mut claims = self.store.list_claims(true)?;
+        let mut resource_queues = self.store.list_resource_queues(true)?;
+        let mut shared_resources = Vec::new();
+        if !self.config.shared_resources.is_empty() {
+            let norm_filter = match target {
+                Some(t) => Some(crate::util::normalize_claim_target(t, self.repo_root())?),
+                None => None,
+            };
+            for (res, cfg) in &self.config.shared_resources {
+                if let Some(ref f) = norm_filter {
+                    if f != res {
+                        continue;
+                    }
+                }
+                let (summary, shared_claims, shared_queue) =
+                    crate::shared_pool::summary(res, cfg, self.durable_root(), &self.project_id)?;
+                shared_resources.push(summary);
+                claims.extend(shared_claims);
+                resource_queues.extend(shared_queue);
+            }
+        }
         Ok(StatusReport {
             project_id: self.project_id.clone(),
             build_version: current_build,
@@ -1809,8 +2089,9 @@ impl Engine {
             branch: self.branch(),
             latest_seq,
             sessions,
-            claims: self.store.list_claims(true)?,
-            resource_queues: self.store.list_resource_queues(true)?,
+            claims,
+            resource_queues,
+            shared_resources,
             holds: self.store.list_holds(false, target, self.repo_root())?,
             tasks: self.store.list_tasks(true)?,
             facts: self.store.list_active_facts()?,
@@ -1852,6 +2133,16 @@ impl Engine {
             .filter(|(status, _)| status == "partial")
             .map(|(_, missing)| missing)
             .unwrap_or_default();
+        let mut claims = self.store.list_claims(true)?;
+        let mut resource_queues = self.store.list_resource_queues(true)?;
+        let mut shared_resources = Vec::new();
+        for (res, cfg) in &self.config.shared_resources {
+            let (summary, shared_claims, shared_queue) =
+                crate::shared_pool::summary(res, cfg, self.durable_root(), &self.project_id)?;
+            shared_resources.push(summary);
+            claims.extend(shared_claims);
+            resource_queues.extend(shared_queue);
+        }
         Ok(WatchSnapshot {
             project_id: self.project_id.clone(),
             build_version: current_build,
@@ -1861,8 +2152,9 @@ impl Engine {
             branch: self.branch(),
             latest_seq,
             sessions,
-            claims: self.store.list_claims(true)?,
-            resource_queues: self.store.list_resource_queues(true)?,
+            claims,
+            resource_queues,
+            shared_resources,
             holds: self.store.list_holds(false, None, self.repo_root())?,
             tasks: self.store.list_tasks(true)?,
             board: self.store.build_board(&self.project_id, None, true, None)?,
