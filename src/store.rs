@@ -3961,23 +3961,79 @@ impl Store {
         include_done: bool,
         since_seq: Option<i64>,
     ) -> Result<BoardReport, AppError> {
+        self.build_board_with_query(BoardQuery {
+            project_id,
+            owner,
+            include_done,
+            since_seq,
+            include_unattended_changes: false,
+            limit: None,
+        })
+    }
+
+    pub fn build_board_with_query(&self, q: BoardQuery<'_>) -> Result<BoardReport, AppError> {
         let now = now_utc();
-        let tasks = self.list_tasks(include_done)?;
+        let tasks = self.list_tasks(q.include_done)?;
         let sessions = self.list_sessions(true)?;
         let session_status: BTreeMap<String, String> = sessions
             .into_iter()
             .map(|s| (s.agent_id, s.status))
             .collect();
         let latest_notes = self.latest_task_notes_map()?;
-        let changed_ids = match since_seq {
-            Some(seq) => Some(self.list_task_ids_changed_since(seq)?),
+
+        let task_change_seqs: Option<BTreeMap<String, i64>> = match q.since_seq {
+            Some(since) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT entity_id, MAX(seq)
+                     FROM events
+                     WHERE seq > ?1
+                       AND type IN ('task.upserted', 'task.noted')
+                       AND entity_id IS NOT NULL
+                     GROUP BY entity_id",
+                )?;
+                let map = stmt
+                    .query_map(params![since], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })?
+                    .collect::<Result<BTreeMap<_, _>, _>>()?;
+                Some(map)
+            }
             None => None,
         };
-        let owner_filter = owner
+
+        let owner_transition_seqs: Option<BTreeMap<String, i64>> =
+            match (q.since_seq, q.include_unattended_changes) {
+                (Some(since), true) => {
+                    let mut stmt = self.conn.prepare(
+                        "SELECT entity_id, MAX(seq)
+                         FROM events
+                         WHERE seq > ?1
+                           AND type IN ('session.left', 'session.expired', 'session.joined')
+                           AND entity_id IS NOT NULL
+                         GROUP BY entity_id",
+                    )?;
+                    let map = stmt
+                        .query_map(params![since], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?
+                                    .trim()
+                                    .trim_start_matches('@')
+                                    .to_string(),
+                                row.get::<_, i64>(1)?,
+                            ))
+                        })?
+                        .collect::<Result<BTreeMap<_, _>, _>>()?;
+                    Some(map)
+                }
+                _ => None,
+            };
+
+        let owner_filter = q
+            .owner
             .map(|o| o.trim().trim_start_matches('@').to_string())
             .filter(|o| !o.is_empty());
 
-        let column_order: Vec<&str> = if include_done {
+        let column_order: Vec<&str> = if q.include_done {
             vec![
                 "in_progress",
                 "review",
@@ -3989,62 +4045,129 @@ impl Store {
         } else {
             vec!["in_progress", "review", "blocked", "open"]
         };
-        let mut by_col: BTreeMap<String, Vec<BoardEntry>> = BTreeMap::new();
-        for col in &column_order {
-            by_col.insert((*col).to_string(), Vec::new());
-        }
 
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        let mut total_open = 0usize;
-        let mut unattended_count = 0usize;
-
+        let mut matched: Vec<(BoardEntry, i64)> = Vec::new();
         for t in tasks {
+            let norm_owner = t
+                .owner
+                .as_deref()
+                .map(|o| o.trim().trim_start_matches('@'))
+                .filter(|o| !o.is_empty());
             if let Some(ref of) = owner_filter {
-                if t.owner.as_deref() != Some(of.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(ref cids) = changed_ids {
-                if !cids.contains(&t.id) {
+                if norm_owner != Some(of.as_str()) {
                     continue;
                 }
             }
             let is_open = t.status != "done" && t.status != "cancelled";
-            let owner_status = t
-                .owner
-                .as_ref()
-                .and_then(|o| session_status.get(o))
-                .cloned();
+            let change_seq = if let Some(ref tseqs) = task_change_seqs {
+                let t_seq = tseqs.get(&t.id).copied();
+                let o_seq = if is_open {
+                    norm_owner.and_then(|o| {
+                        owner_transition_seqs
+                            .as_ref()
+                            .and_then(|m| m.get(o).copied())
+                    })
+                } else {
+                    None
+                };
+                match (t_seq, o_seq) {
+                    (Some(a), Some(b)) => a.max(b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => continue,
+                }
+            } else {
+                0
+            };
+
+            let owner_status = norm_owner.and_then(|o| session_status.get(o)).cloned();
             let unattended = is_open
-                && t.owner.is_some()
+                && norm_owner.is_some()
                 && !matches!(
                     owner_status.as_deref(),
                     Some("active" | "stale" | "blocked" | "away")
                 );
-            if is_open {
-                total_open += 1;
-                if unattended {
-                    unattended_count += 1;
-                }
-            }
-            *counts.entry(t.status.clone()).or_insert(0) += 1;
             let age_seconds = parse_ts(&t.updated_at)
                 .map(|ts| (now - ts).num_seconds().max(0))
                 .unwrap_or(0);
             let latest_note = latest_notes.get(&t.id).cloned();
             let active_holds =
                 self.active_holds_for_task_parts(&t.id, t.url.as_deref(), &t.scope, None)?;
-            by_col
-                .entry(t.status.clone())
-                .or_default()
-                .push(BoardEntry {
+            matched.push((
+                BoardEntry {
                     task: t,
                     unattended,
                     owner_status,
                     latest_note,
                     age_seconds,
                     active_holds,
-                });
+                },
+                change_seq,
+            ));
+        }
+
+        let use_pagination_meta = q.since_seq.is_some() || q.limit.is_some();
+        let (kept_entries, next_cursor, has_more, total_matched) = if use_pagination_meta {
+            matched.sort_by(|(a, sa), (b, sb)| sa.cmp(sb).then_with(|| a.task.id.cmp(&b.task.id)));
+            let total = matched.len();
+            if let Some(lim) = q.limit.filter(|&n| n > 0) {
+                if total > lim {
+                    let cutoff_seq = matched[lim].1;
+                    if q.since_seq.is_some() {
+                        let any_strictly_before =
+                            matched[..lim].iter().any(|(_, s)| *s < cutoff_seq);
+                        let split_idx = if any_strictly_before {
+                            matched.iter().take_while(|(_, s)| *s < cutoff_seq).count()
+                        } else {
+                            matched.iter().take_while(|(_, s)| *s <= cutoff_seq).count()
+                        };
+                        let has_more = split_idx < total;
+                        matched.truncate(split_idx);
+                        let next_c = matched.last().map(|(_, s)| *s).or(q.since_seq);
+                        let entries: Vec<BoardEntry> =
+                            matched.into_iter().map(|(e, _)| e).collect();
+                        (entries, next_c, has_more, Some(total))
+                    } else {
+                        matched.truncate(lim);
+                        let entries: Vec<BoardEntry> =
+                            matched.into_iter().map(|(e, _)| e).collect();
+                        (entries, Some(self.latest_seq()?), true, Some(total))
+                    }
+                } else {
+                    let next_c = matched.last().map(|(_, s)| *s).or(q.since_seq);
+                    let entries: Vec<BoardEntry> = matched.into_iter().map(|(e, _)| e).collect();
+                    (entries, next_c, false, Some(total))
+                }
+            } else {
+                let next_c = matched.last().map(|(_, s)| *s).or(q.since_seq);
+                let entries: Vec<BoardEntry> = matched.into_iter().map(|(e, _)| e).collect();
+                (entries, next_c, false, Some(total))
+            }
+        } else {
+            let entries: Vec<BoardEntry> = matched.into_iter().map(|(e, _)| e).collect();
+            (entries, None, false, None)
+        };
+
+        let mut by_col: BTreeMap<String, Vec<BoardEntry>> = BTreeMap::new();
+        for col in &column_order {
+            by_col.insert((*col).to_string(), Vec::new());
+        }
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut total_open = 0usize;
+        let mut unattended_count = 0usize;
+        for entry in kept_entries {
+            let is_open = entry.task.status != "done" && entry.task.status != "cancelled";
+            if is_open {
+                total_open += 1;
+                if entry.unattended {
+                    unattended_count += 1;
+                }
+            }
+            *counts.entry(entry.task.status.clone()).or_insert(0) += 1;
+            by_col
+                .entry(entry.task.status.clone())
+                .or_default()
+                .push(entry);
         }
 
         let mut columns = Vec::new();
@@ -4065,11 +4188,14 @@ impl Store {
         }
 
         Ok(BoardReport {
-            project_id: project_id.to_string(),
+            project_id: q.project_id.to_string(),
             total_open,
             unattended_count,
             counts,
             columns,
+            next_cursor,
+            has_more,
+            total_matched,
         })
     }
 
@@ -8310,6 +8436,16 @@ impl Store {
             "invalid hold `--until` value `{raw}`; expected RFC3339 timestamp or duration like `30m`, `4h`, `2d`"
         )))
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct BoardQuery<'a> {
+    pub project_id: &'a str,
+    pub owner: Option<&'a str>,
+    pub include_done: bool,
+    pub since_seq: Option<i64>,
+    pub include_unattended_changes: bool,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
