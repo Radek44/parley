@@ -200,6 +200,11 @@ fn claim(out: &mut String, rest: &mut Map<String, Value>) {
             }
         }
     }
+    if let Some(Value::Array(items)) = rest.remove("expired_external_advisories") {
+        for a in &items {
+            push_line(out, &format!("advisory: {}", str_of(a, "message")));
+        }
+    }
     if let Some(Value::Array(items)) = rest.remove("lane_warnings") {
         for w in items.iter().take(MAX_LANE_WARNINGS) {
             push_line(out, &format!("lane: {}", scalar(w)));

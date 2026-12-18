@@ -3,10 +3,10 @@ use crate::error::AppError;
 use crate::git::GitContext;
 use crate::model::{
     ActionRecord, ActionRecordResult, BoardColumn, BoardEntry, BoardReport, Claim,
-    ClaimReleaseRequest, Conflict, Event, Fact, FactEvidence, Handoff, Hold, Message,
-    OrphanHandoffSummary, OrphanRequestSummary, Proposal, ProposalVote, ProposalVoteOutcome,
-    ReplaceResult, ResourceQueueEntry, Session, StoppedPeerSummary, Task, TaskNote,
-    VerifiedCommand,
+    ClaimReleaseRequest, Conflict, Event, ExternalWriterAdvisory, Fact, FactEvidence, Handoff,
+    Hold, Message, OrphanHandoffSummary, OrphanRequestSummary, Proposal, ProposalVote,
+    ProposalVoteOutcome, ReplaceResult, ResourceQueueEntry, Session, StoppedPeerSummary, Task,
+    TaskNote, VerifiedCommand,
 };
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
@@ -263,6 +263,7 @@ pub struct ClaimAcquireRequest {
     pub check_only: bool,
     pub held_by: Option<String>,
     pub override_hold: bool,
+    pub ack_expired: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +287,8 @@ pub struct ClaimAcquireResult {
     pub takeover_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expired_external_advisories: Vec<ExternalWriterAdvisory>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -859,6 +862,8 @@ impl Store {
         self.ensure_column("claims", "ended_by", "TEXT")?;
         self.ensure_column("claims", "loss_reported_at", "TEXT")?;
         self.ensure_column("claims", "takeover_notified_at", "TEXT")?;
+        self.ensure_column("claims", "external_advisory_acked_at", "TEXT")?;
+        self.ensure_column("claims", "external_advisory_acked_by", "TEXT")?;
         self.ensure_column("tasks", "kind", "TEXT NOT NULL DEFAULT 'task'")?;
         self.ensure_column("tasks", "scope_json", "TEXT NOT NULL DEFAULT '[]'")?;
         self.ensure_column("tasks", "repro_cmd", "TEXT")?;
@@ -1969,6 +1974,13 @@ impl Store {
         let now = now_utc();
         self.sweep_leases(now)?;
 
+        let expired_external_advisories = self.collect_expired_external_advisories(
+            &req.agent_id,
+            &norm_globs,
+            req.ack_expired,
+            now,
+        )?;
+
         let mut warnings = Vec::new();
         let peer_holds =
             self.holds_matching_targets(&norm_globs, Some(&req.agent_id), repo_root)?;
@@ -2083,6 +2095,7 @@ impl Store {
                             lane_warnings,
                             takeover_hints,
                             warnings,
+                            expired_external_advisories,
                         });
                     }
                     let (entry, pos) = self.enqueue_resource_waiter(
@@ -2113,6 +2126,7 @@ impl Store {
                         lane_warnings,
                         takeover_hints,
                         warnings,
+                        expired_external_advisories,
                     });
                 }
                 // Check FIFO head if someone else is already waiting? Grant anyway if seats are open,
@@ -2142,6 +2156,7 @@ impl Store {
                 lane_warnings,
                 takeover_hints,
                 warnings,
+                expired_external_advisories,
             });
         }
 
@@ -2413,7 +2428,87 @@ impl Store {
             lane_warnings,
             takeover_hints,
             warnings,
+            expired_external_advisories,
         })
+    }
+
+    fn collect_expired_external_advisories(
+        &self,
+        agent_id: &str,
+        norm_globs: &[String],
+        ack_expired: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ExternalWriterAdvisory>, AppError> {
+        let hours = self.config.leases.external_expiry_advisory_hours;
+        if hours <= 0 {
+            return Ok(Vec::new());
+        }
+        let cutoff = fmt_ts(now - Duration::hours(hours));
+        let now_str = fmt_ts(now);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, agent_id, globs_json, exclusions_json, held_by, COALESCE(ended_at, lease_expires_at)
+             FROM claims
+             WHERE status = 'expired'
+               AND held_by IS NOT NULL
+               AND external_advisory_acked_at IS NULL
+               AND COALESCE(ended_at, lease_expires_at) >= ?1
+             ORDER BY COALESCE(ended_at, lease_expires_at) DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![cutoff], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut matched_ids = Vec::new();
+        let mut advisories = Vec::new();
+        for (claim_id, owner, globs_json, exclusions_json, held_by, expired_at) in rows {
+            let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
+            let exclusions: Vec<String> =
+                serde_json::from_str(&exclusions_json).unwrap_or_default();
+            let overlap = globs_overlap_with_exclusions(norm_globs, &[], &globs, &exclusions);
+            if overlap.is_empty() {
+                continue;
+            }
+            matched_ids.push(claim_id.clone());
+            let scope_desc = overlap.join(", ");
+            let message = format!(
+                "earlier external writer `{held_by}` (claimed by `@{owner}`) held [{scope_desc}] and expired at {expired_at}; external process state is unknown (pass `--ack-expired` once confirmed finished)"
+            );
+            advisories.push(ExternalWriterAdvisory {
+                claim_id,
+                agent_id: owner,
+                held_by,
+                overlapping_globs: overlap,
+                expired_at,
+                message,
+            });
+        }
+
+        if ack_expired && !matched_ids.is_empty() {
+            for id in &matched_ids {
+                self.conn.execute(
+                    "UPDATE claims SET external_advisory_acked_at = ?2, external_advisory_acked_by = ?3 WHERE id = ?1",
+                    params![id, now_str, agent_id],
+                )?;
+            }
+            self.append_event(
+                agent_id,
+                "claim.external_advisory_acked",
+                None,
+                &serde_json::json!({ "claim_ids": matched_ids }),
+            )?;
+            return Ok(Vec::new());
+        }
+
+        Ok(advisories)
     }
 
     fn same_worktree_takeover_hints(

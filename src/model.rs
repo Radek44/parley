@@ -761,3 +761,14 @@ pub struct Hold {
     #[serde(default)]
     pub age: String,
 }
+
+/// Advisory surfaced on check/acquire when a recently expired claim was held by an external runner/writer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalWriterAdvisory {
+    pub claim_id: String,
+    pub agent_id: String,
+    pub held_by: String,
+    pub overlapping_globs: Vec<String>,
+    pub expired_at: String,
+    pub message: String,
+}
