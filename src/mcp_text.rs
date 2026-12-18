@@ -447,11 +447,16 @@ fn act(out: &mut String, rest: &mut Map<String, Value>) {
 }
 
 fn leave(out: &mut String, rest: &mut Map<String, Value>) {
-    if rest.get("status").and_then(Value::as_str) != Some("left") {
+    let status = rest.get("status").and_then(Value::as_str);
+    if !matches!(status, Some("left") | Some("stopped")) {
         return;
     }
+    let is_final =
+        status == Some("stopped") || rest.remove("final").and_then(|v| v.as_bool()) == Some(true);
+    let stop_reason = take_str(rest, "stop_reason");
     rest.remove("status");
     rest.remove("agent_id");
+    rest.remove("returning");
     let released = rest
         .remove("released_claims")
         .and_then(|v| v.as_u64())
@@ -460,7 +465,14 @@ fn leave(out: &mut String, rest: &mut Map<String, Value>) {
         .remove("keep_claims")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let mut line = format!("ok left; released {released} claim(s)");
+    let mut line = if is_final {
+        format!("ok stopped (final); released {released} claim(s)")
+    } else {
+        format!("ok left; released {released} claim(s)")
+    };
+    if let Some(r) = stop_reason {
+        line.push_str(&format!(" — {r}"));
+    }
     if kept {
         line.push_str(", kept the rest");
     }
@@ -493,6 +505,24 @@ fn discover(out: &mut String, rest: &mut Map<String, Value>) {
                     num_of(p, "latest_seq"),
                 ),
             );
+            if let Some(Value::Array(stopped)) = p.get("stopped_peers") {
+                for sp in stopped {
+                    let reason = sp
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default();
+                    push_line(
+                        out,
+                        &format!(
+                            "  - stopped {} ({}{reason})",
+                            str_of(sp, "agent_id"),
+                            str_of(sp, "age")
+                        ),
+                    );
+                }
+            }
         }
     }
 }

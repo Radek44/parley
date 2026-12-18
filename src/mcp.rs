@@ -995,6 +995,7 @@ fn call_tool(
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize);
                 let ack = args.get("ack").and_then(|v| v.as_bool()).unwrap_or(true);
+                let replaces = opt_str(&args, "replaces");
                 let (brief, meta) = engine.brief_with_meta(
                     agent_override,
                     harness_override,
@@ -1007,6 +1008,7 @@ fn call_tool(
                     since_seq,
                     max_tokens,
                     ack,
+                    replaces,
                 )?;
                 let norm_h = caller_identity
                     .as_ref()
@@ -1736,6 +1738,9 @@ fn call_tool(
                     .get("keep_claims")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let is_final = args.get("final").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || args.get("returning").and_then(|v| v.as_bool()) == Some(false);
+                let reason = opt_str(&args, "reason");
                 let task_id = opt_str(&args, "task_id");
                 let task_status = opt_str(&args, "task_status");
                 let task_note = opt_str(&args, "task_note");
@@ -1744,22 +1749,33 @@ fn call_tool(
                     .inbox_hint(agent_override, harness_override)
                     .ok()
                     .flatten();
-                let (agent_id, released) = engine.leave_with_task(
+                let (agent_id, released) = engine.leave_detailed(
                     agent_override,
                     harness_override,
                     summary.as_deref(),
                     keep_claims,
+                    is_final,
+                    reason.as_deref(),
                     task_id.as_deref(),
                     task_status.as_deref(),
                     task_note.as_deref(),
                 )?;
+                let stop_reason = if is_final {
+                    reason.or_else(|| summary.clone())
+                } else {
+                    None
+                };
+                let status_label = if is_final { "stopped" } else { "left" };
                 let mut left = json!({
                     "agent_id": agent_id,
                     "released_claims": released,
                     "keep_claims": keep_claims,
+                    "final": is_final,
+                    "returning": !is_final,
+                    "stop_reason": stop_reason,
                     "task_id": task_id,
                     "task_status": task_status,
-                    "status": "left"
+                    "status": status_label,
                 });
                 if let Some(hint) = unread_at_leave {
                     left["unread_at_leave"] = json!(hint);
@@ -2342,7 +2358,8 @@ fn tool_definitions() -> Value {
                     "mode": { "type": "string", "enum": ["full", "delta"] },
                     "since_seq": { "type": "integer" },
                     "max_tokens": { "type": "integer" },
-                    "ack": { "type": "boolean" }
+                    "ack": { "type": "boolean" },
+                    "replaces": { "type": "string", "description": "Stopped/expired agent_id this session replaces; reassigns its open tasks and pending handoffs" }
                 }
             }
         }),
@@ -2553,6 +2570,9 @@ fn tool_definitions() -> Value {
                     "harness": { "type": "string" },
                     "summary": { "type": "string" },
                     "keep_claims": { "type": "boolean", "description": "Keep active claims alive on leave" },
+                    "final": { "type": "boolean", "description": "Mark this session permanently stopped (not returning) instead of a turn-end leave" },
+                    "returning": { "type": "boolean", "description": "Whether the agent expects to return (`false` is equivalent to `final: true`)" },
+                    "reason": { "type": "string", "description": "Reason recorded when stopping permanently" },
                     "task_id": { "type": "string", "description": "Optional task ID to update/note before leaving" },
                     "task_status": { "type": "string", "enum": ["open", "in_progress", "blocked", "review", "done", "cancelled"] },
                     "task_note": { "type": "string", "description": "Progress note appended to task_id on leave" }

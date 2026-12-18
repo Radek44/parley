@@ -26,6 +26,27 @@ pub fn parse_ts(s: &str) -> Result<DateTime<Utc>, AppError> {
         .map_err(|e| AppError::InvalidInput(format!("invalid timestamp `{s}`: {e}")))
 }
 
+/// Formats a past timestamp relative to `now` (e.g., `5m ago`, `20h ago`, `2d ago`).
+pub fn format_relative_age(ts: &str, now: DateTime<Utc>) -> String {
+    let Ok(parsed) = parse_ts(ts) else {
+        return "unknown age".to_string();
+    };
+    let secs = (now - parsed).num_seconds().max(0);
+    if secs < 60 {
+        if secs < 5 {
+            "just now".to_string()
+        } else {
+            format!("{secs}s ago")
+        }
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 48 * 3600 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    }
+}
+
 /// Estimates token count using a deterministic ~4-chars-per-token heuristic.
 pub fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)

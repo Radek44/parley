@@ -3,15 +3,16 @@ use crate::error::AppError;
 use crate::git::GitContext;
 use crate::model::{
     ActionRecord, ActionRecordResult, BoardColumn, BoardEntry, BoardReport, Claim,
-    ClaimReleaseRequest, Conflict, Event, Fact, FactEvidence, Handoff, Message, Proposal,
-    ProposalVote, ProposalVoteOutcome, ResourceQueueEntry, Session, Task, TaskNote,
+    ClaimReleaseRequest, Conflict, Event, Fact, FactEvidence, Handoff, Message,
+    OrphanHandoffSummary, OrphanRequestSummary, Proposal, ProposalVote, ProposalVoteOutcome,
+    ReplaceResult, ResourceQueueEntry, Session, StoppedPeerSummary, Task, TaskNote,
     VerifiedCommand,
 };
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
-    atomic_write, canonical_str, fmt_ts, glob_covers, globs_overlap, globs_overlap_with_exclusions,
-    is_url, is_virtual_target, new_ulid, normalize_claim_target, normalize_repo_path,
-    normalize_scope_target, now_utc, parse_ts,
+    atomic_write, canonical_str, fmt_ts, format_relative_age, glob_covers, globs_overlap,
+    globs_overlap_with_exclusions, is_url, is_virtual_target, new_ulid, normalize_claim_target,
+    normalize_repo_path, normalize_scope_target, now_utc, parse_ts,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -579,6 +580,10 @@ impl Store {
               build_id         TEXT,
               observer         INTEGER NOT NULL DEFAULT 0,
               status           TEXT NOT NULL,
+              is_returning     INTEGER NOT NULL DEFAULT 1,
+              stop_reason      TEXT,
+              stopped_at       TEXT,
+              replaces_agent_id TEXT,
               blocked_reason   TEXT,
               blocked_since    TEXT,
               summary          TEXT,
@@ -859,6 +864,10 @@ impl Store {
         self.ensure_column("sessions", "observer", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("sessions", "blocked_reason", "TEXT")?;
         self.ensure_column("sessions", "blocked_since", "TEXT")?;
+        self.ensure_column("sessions", "is_returning", "INTEGER NOT NULL DEFAULT 1")?;
+        self.ensure_column("sessions", "stop_reason", "TEXT")?;
+        self.ensure_column("sessions", "stopped_at", "TEXT")?;
+        self.ensure_column("sessions", "replaces_agent_id", "TEXT")?;
         self.ensure_column("mcp_servers", "sweep_version", "INTEGER")?;
         self.ensure_column("mcp_servers", "proc_started_at", "TEXT")?;
         self.ensure_column("messages", "thread_id", "TEXT")?;
@@ -1213,11 +1222,12 @@ impl Store {
             observer: bool,
             worktree: String,
             branch: Option<String>,
+            replaces_agent_id: Option<String>,
         }
         let existing: Option<ExistingSessionRow> = self
             .conn
             .query_row(
-                "SELECT harness, status, joined_at, model, task_id, summary, parent_agent_id, observer, worktree, branch FROM sessions WHERE agent_id = ?1",
+                "SELECT harness, status, joined_at, model, task_id, summary, parent_agent_id, observer, worktree, branch, replaces_agent_id FROM sessions WHERE agent_id = ?1",
                 params![agent_id],
                 |row| {
                     Ok(ExistingSessionRow {
@@ -1231,6 +1241,7 @@ impl Store {
                         observer: row.get::<_, i64>(7)? != 0,
                         worktree: row.get(8)?,
                         branch: row.get(9)?,
+                        replaces_agent_id: row.get(10)?,
                     })
                 },
             )
@@ -1253,17 +1264,19 @@ impl Store {
             final_summary,
             final_parent,
             final_observer,
+            final_replaces,
         ) = match existing {
             Some(prev) => {
-                let rejoined = prev.status == "left" || prev.status == "expired";
+                let rejoined =
+                    prev.status == "left" || prev.status == "expired" || prev.status == "stopped";
                 let kept_harness = if harness == "other" && prev.harness != "other" {
                     prev.harness
                 } else {
                     harness.to_string()
                 };
                 // Preserve `task_id` and `parent_agent_id` across leaves/expirations so subagents
-                // keep their hierarchy and proposal quorum role; clear exit summary on explicit leave.
-                let next_summary = if prev.status == "left" {
+                // keep their hierarchy and proposal quorum role; clear exit summary on explicit leave/stop.
+                let next_summary = if prev.status == "left" || prev.status == "stopped" {
                     summary.map(str::to_string)
                 } else {
                     summary.map(str::to_string).or(prev.summary)
@@ -1286,6 +1299,7 @@ impl Store {
                     next_summary,
                     parent_agent_id.map(str::to_string).or(prev.parent_agent_id),
                     next_observer,
+                    prev.replaces_agent_id,
                 )
             }
             None => (
@@ -1297,6 +1311,7 @@ impl Store {
                 summary.map(str::to_string),
                 parent_agent_id.map(str::to_string),
                 observer.unwrap_or(false),
+                None,
             ),
         };
 
@@ -1304,8 +1319,8 @@ impl Store {
         let observer_int: i64 = i64::from(final_observer);
         self.conn.execute(
             r#"
-            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, parent_agent_id, build_id, observer, status, blocked_reason, blocked_since, summary, joined_at, last_seen_at, lease_expires_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?12, ?13, 'active', NULL, NULL, ?8, ?9, ?10, ?11)
+            INSERT INTO sessions (agent_id, harness, model, worktree, branch, task_id, parent_agent_id, build_id, observer, status, is_returning, stop_reason, stopped_at, blocked_reason, blocked_since, summary, joined_at, last_seen_at, lease_expires_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?12, ?13, 'active', 1, NULL, NULL, NULL, NULL, ?8, ?9, ?10, ?11)
             ON CONFLICT(agent_id) DO UPDATE SET
               harness = excluded.harness,
               model = excluded.model,
@@ -1316,6 +1331,9 @@ impl Store {
               build_id = excluded.build_id,
               observer = excluded.observer,
               status = 'active',
+              is_returning = 1,
+              stop_reason = NULL,
+              stopped_at = NULL,
               blocked_reason = NULL,
               blocked_since = NULL,
               summary = excluded.summary,
@@ -1382,6 +1400,10 @@ impl Store {
             build_id: Some(build_id),
             observer: final_observer,
             status: "active".to_string(),
+            returning: true,
+            stop_reason: None,
+            stopped_at: None,
+            replaces_agent_id: final_replaces,
             blocked_reason: None,
             blocked_since: None,
             summary: final_summary,
@@ -1392,7 +1414,7 @@ impl Store {
     }
 
     pub fn leave_session(&self, agent_id: &str, summary: Option<&str>) -> Result<usize, AppError> {
-        self.leave_session_with_options(agent_id, summary, false)
+        self.leave_session_detailed(agent_id, summary, false, false, None)
     }
 
     pub fn leave_session_with_options(
@@ -1401,7 +1423,30 @@ impl Store {
         summary: Option<&str>,
         keep_claims: bool,
     ) -> Result<usize, AppError> {
+        self.leave_session_detailed(agent_id, summary, keep_claims, false, None)
+    }
+
+    pub fn leave_session_detailed(
+        &self,
+        agent_id: &str,
+        summary: Option<&str>,
+        keep_claims: bool,
+        final_stop: bool,
+        reason: Option<&str>,
+    ) -> Result<usize, AppError> {
         let now_str = fmt_ts(now_utc());
+        let stop_reason = if final_stop {
+            reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| summary.map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let next_status = if final_stop { "stopped" } else { "left" };
+        let returning_int: i64 = i64::from(!final_stop);
+        let stopped_at = final_stop.then(|| now_str.clone());
         self.conn.execute_batch("SAVEPOINT sp_leave;")?;
         let mut released_globs: Vec<String> = Vec::new();
         let res = (|| -> Result<usize, AppError> {
@@ -1440,14 +1485,33 @@ impl Store {
                 params![agent_id],
             )?;
             self.conn.execute(
-                "UPDATE sessions SET status = 'left', blocked_reason = NULL, blocked_since = NULL, last_seen_at = ?2, summary = COALESCE(?3, summary) WHERE agent_id = ?1",
-                params![agent_id, now_str, summary],
+                "UPDATE sessions
+                 SET status = ?4, is_returning = ?5, stop_reason = ?6, stopped_at = ?7,
+                     blocked_reason = NULL, blocked_since = NULL, last_seen_at = ?2,
+                     summary = COALESCE(?3, summary)
+                 WHERE agent_id = ?1",
+                params![
+                    agent_id,
+                    now_str,
+                    summary,
+                    next_status,
+                    returning_int,
+                    stop_reason,
+                    stopped_at,
+                ],
             )?;
             self.append_event(
                 agent_id,
                 "session.left",
                 Some(agent_id),
-                &serde_json::json!({ "released_claims": released, "keep_claims": keep_claims, "summary": summary }),
+                &serde_json::json!({
+                    "released_claims": released,
+                    "keep_claims": keep_claims,
+                    "summary": summary,
+                    "final": final_stop,
+                    "returning": !final_stop,
+                    "stop_reason": stop_reason,
+                }),
             )?;
             Ok(released)
         })();
@@ -1471,7 +1535,7 @@ impl Store {
         let mut s: Option<Session> = self
             .conn
             .query_row(
-                "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since FROM sessions WHERE agent_id = ?1",
+                "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since, is_returning, stop_reason, stopped_at, replaces_agent_id FROM sessions WHERE agent_id = ?1",
                 params![agent_id],
                 |row| {
                     Ok(Session {
@@ -1482,6 +1546,10 @@ impl Store {
                         branch: row.get(4)?,
                         task_id: row.get(5)?,
                         status: row.get(6)?,
+                        returning: row.get::<_, i64>(16)? != 0,
+                        stop_reason: row.get(17)?,
+                        stopped_at: row.get(18)?,
+                        replaces_agent_id: row.get(19)?,
                         blocked_reason: row.get(14)?,
                         blocked_since: row.get(15)?,
                         summary: row.get(7)?,
@@ -1616,9 +1684,9 @@ impl Store {
         self.sweep_leases(now)?;
 
         let sql = if include_inactive {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since FROM sessions ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since, is_returning, stop_reason, stopped_at, replaces_agent_id FROM sessions ORDER BY last_seen_at DESC"
         } else {
-            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since FROM sessions WHERE status IN ('active', 'stale', 'blocked', 'away') ORDER BY last_seen_at DESC"
+            "SELECT agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at, parent_agent_id, build_id, observer, blocked_reason, blocked_since, is_returning, stop_reason, stopped_at, replaces_agent_id FROM sessions WHERE status IN ('active', 'stale', 'blocked', 'away') ORDER BY last_seen_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt
@@ -1631,6 +1699,10 @@ impl Store {
                     branch: row.get(4)?,
                     task_id: row.get(5)?,
                     status: row.get(6)?,
+                    returning: row.get::<_, i64>(16)? != 0,
+                    stop_reason: row.get(17)?,
+                    stopped_at: row.get(18)?,
+                    replaces_agent_id: row.get(19)?,
                     blocked_reason: row.get(14)?,
                     blocked_since: row.get(15)?,
                     summary: row.get(7)?,
@@ -4222,31 +4294,33 @@ impl Store {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let mut replied_parent_seq: Option<i64> = None;
         if let Some(ref target) = reply_to {
             let parsed_seq: Option<i64> = target.trim_start_matches('#').parse().ok();
-            let parent_thread: Option<Option<String>> = match parsed_seq {
+            let parent_row: Option<(i64, Option<String>)> = match parsed_seq {
                 Some(seq_num) => self
                     .conn
                     .query_row(
-                        "SELECT thread_id FROM messages WHERE id = ?1 OR seq = ?2 LIMIT 1",
+                        "SELECT seq, thread_id FROM messages WHERE id = ?1 OR seq = ?2 LIMIT 1",
                         params![target, seq_num],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?,
                 None => self
                     .conn
                     .query_row(
-                        "SELECT thread_id FROM messages WHERE id = ?1 LIMIT 1",
+                        "SELECT seq, thread_id FROM messages WHERE id = ?1 LIMIT 1",
                         params![target],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?,
             };
-            let parent_thread = parent_thread.ok_or_else(|| {
+            let (parent_seq, parent_thread) = parent_row.ok_or_else(|| {
                 AppError::InvalidInput(format!(
                     "reply_to `{target}` does not match any existing message id or seq"
                 ))
             })?;
+            replied_parent_seq = Some(parent_seq);
             if thread_id.is_none() {
                 thread_id = parent_thread;
             }
@@ -4309,6 +4383,25 @@ impl Store {
                 "UPDATE messages SET retracted_by = ?1 WHERE seq = ?2",
                 params![seq, orig_seq],
             )?;
+        }
+
+        if let Some(parent_seq) = replied_parent_seq {
+            if req.from != "system" {
+                let _ = self.record_message_reads(&req.from, &[parent_seq]);
+                let cursor: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT COALESCE((SELECT last_seq FROM cursors WHERE agent_id = ?1), 0)",
+                        params![req.from],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                if cursor < parent_seq {
+                    warnings.push(format!(
+                        "your read cursor is at seq {cursor}, behind replied message #{parent_seq}; run `parley brief --ack` to advance it"
+                    ));
+                }
+            }
         }
 
         Ok(Message {
@@ -5201,6 +5294,228 @@ impl Store {
         Ok(all)
     }
 
+    pub fn find_likely_successor(
+        &self,
+        old_agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(String, String)>, AppError> {
+        let sessions = self.list_sessions(false)?;
+        let live_ids: BTreeSet<String> = sessions
+            .iter()
+            .filter(|s| {
+                s.agent_id != old_agent_id
+                    && matches!(s.status.as_str(), "active" | "stale" | "blocked")
+            })
+            .map(|s| s.agent_id.clone())
+            .collect();
+        if live_ids.is_empty() {
+            return Ok(None);
+        }
+
+        // 1. Explicit `--replaces <old_agent_id>` declaration wins first.
+        if let Some(s) = sessions.iter().find(|s| {
+            live_ids.contains(&s.agent_id) && s.replaces_agent_id.as_deref() == Some(old_agent_id)
+        }) {
+            return Ok(Some((
+                s.agent_id.clone(),
+                "declared replacement via `--replaces`".to_string(),
+            )));
+        }
+
+        // 2. Live agent now holding a `lane:` or path claim overlapping `old_agent_id`'s latest claims.
+        let mut old_claim_stmt = self.conn.prepare(
+            "SELECT globs_json, exclusions_json FROM claims WHERE agent_id = ?1 ORDER BY created_at DESC LIMIT 10",
+        )?;
+        let old_claims: Vec<(Vec<String>, Vec<String>)> = old_claim_stmt
+            .query_map(params![old_agent_id], |row| {
+                let g: String = row.get(0)?;
+                let e: String = row.get(1)?;
+                Ok((
+                    serde_json::from_str::<Vec<String>>(&g).unwrap_or_default(),
+                    serde_json::from_str::<Vec<String>>(&e).unwrap_or_default(),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut old_lanes: Vec<String> = Vec::new();
+        let mut old_all_globs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        for (globs, excls) in old_claims {
+            for g in &globs {
+                if g.starts_with("lane:") && !old_lanes.contains(g) {
+                    old_lanes.push(g.clone());
+                }
+            }
+            old_all_globs.push((globs, excls));
+        }
+
+        let live_claims = self.list_claims(false)?;
+        // Check `lane:` claim overlap before arbitrary path overlap.
+        if !old_lanes.is_empty() {
+            for c in &live_claims {
+                if !live_ids.contains(&c.agent_id) {
+                    continue;
+                }
+                let matched_lanes: Vec<String> = c
+                    .globs
+                    .iter()
+                    .filter(|g| {
+                        g.starts_with("lane:") && old_lanes.iter().any(|og| globs_overlap(og, g))
+                    })
+                    .cloned()
+                    .collect();
+                if !matched_lanes.is_empty() {
+                    return Ok(Some((
+                        c.agent_id.clone(),
+                        format!("now holds its lane claim(s) `{}`", matched_lanes.join(", ")),
+                    )));
+                }
+            }
+        }
+        for c in &live_claims {
+            if !live_ids.contains(&c.agent_id) {
+                continue;
+            }
+            for (og, oe) in &old_all_globs {
+                let overlap = globs_overlap_with_exclusions(og, oe, &c.globs, &c.exclusions);
+                if !overlap.is_empty() {
+                    return Ok(Some((
+                        c.agent_id.clone(),
+                        format!("now holds overlapping claim `{}`", overlap.join(", ")),
+                    )));
+                }
+            }
+        }
+
+        // 3. Live agent owning open tasks in `old_agent_id`'s task/claim scope.
+        let tasks = self.list_tasks(true)?;
+        let mut old_scopes: Vec<String> = old_lanes;
+        for (og, _) in &old_all_globs {
+            for g in og {
+                if !old_scopes.contains(g) {
+                    old_scopes.push(g.clone());
+                }
+            }
+        }
+        for t in &tasks {
+            let owned_by_old = t
+                .owner
+                .as_deref()
+                .map(|o| o.trim().trim_start_matches('@') == old_agent_id)
+                .unwrap_or(false);
+            if owned_by_old {
+                for s in &t.scope {
+                    if !old_scopes.contains(s) {
+                        old_scopes.push(s.clone());
+                    }
+                }
+            }
+        }
+        if !old_scopes.is_empty() {
+            for t in &tasks {
+                if matches!(t.status.as_str(), "done" | "cancelled") {
+                    continue;
+                }
+                let Some(owner) = t.owner.as_deref().map(|o| o.trim().trim_start_matches('@'))
+                else {
+                    continue;
+                };
+                if !live_ids.contains(owner) {
+                    continue;
+                }
+                if t.scope
+                    .iter()
+                    .any(|s| old_scopes.iter().any(|os| globs_overlap(os, s)))
+                {
+                    return Ok(Some((
+                        owner.to_string(),
+                        format!("now owns open task `{}` in its scope", t.id),
+                    )));
+                }
+            }
+        }
+        let _ = now;
+        Ok(None)
+    }
+
+    pub fn replace_agent(
+        &self,
+        new_agent_id: &str,
+        old_agent_id: &str,
+    ) -> Result<ReplaceResult, AppError> {
+        let old = Self::sanitize_recipient_id(old_agent_id)?;
+        if old == new_agent_id {
+            return Err(AppError::InvalidInput(format!(
+                "`--replaces` agent `{old}` cannot be the same as caller `{new_agent_id}`"
+            )));
+        }
+        let now_str = fmt_ts(now_utc());
+        self.conn.execute(
+            "UPDATE sessions SET replaces_agent_id = ?2 WHERE agent_id = ?1",
+            params![new_agent_id, old],
+        )?;
+
+        let mut task_stmt = self.conn.prepare(
+            "SELECT id, owner FROM tasks WHERE status NOT IN ('done', 'cancelled') AND owner IS NOT NULL",
+        )?;
+        let task_ids: Vec<String> = task_stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|(_, owner)| owner.trim().trim_start_matches('@') == old)
+            .map(|(id, _)| id)
+            .collect();
+        let mut reassigned_tasks = 0usize;
+        for tid in &task_ids {
+            reassigned_tasks += self.conn.execute(
+                "UPDATE tasks SET owner = ?2, updated_at = ?3 WHERE id = ?1",
+                params![tid, new_agent_id, now_str],
+            )?;
+        }
+
+        let mut h_stmt = self.conn.prepare(
+            "SELECT payload_json, status, durable, accepted_by, dismissed_by
+             FROM handoffs
+             WHERE status = 'pending' AND recipient IS NOT NULL",
+        )?;
+        let h_rows = h_stmt
+            .query_map([], Self::read_handoff_tuple)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut reassigned_handoffs = 0usize;
+        for raw in h_rows {
+            let mut h = Self::decode_handoff_row(raw)?;
+            if h.to.as_deref().map(|t| t.trim().trim_start_matches('@')) == Some(old.as_str()) {
+                h.to = Some(new_agent_id.to_string());
+                let payload_json = serde_json::to_string(&h)
+                    .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+                reassigned_handoffs += self.conn.execute(
+                    "UPDATE handoffs SET recipient = ?2, payload_json = ?3 WHERE id = ?1",
+                    params![h.id, new_agent_id, payload_json],
+                )?;
+            }
+        }
+
+        self.append_event(
+            new_agent_id,
+            "session.replaces",
+            Some(&old),
+            &serde_json::json!({
+                "old_agent_id": old,
+                "new_agent_id": new_agent_id,
+                "reassigned_tasks": reassigned_tasks,
+                "reassigned_handoffs": reassigned_handoffs,
+            }),
+        )?;
+
+        Ok(ReplaceResult {
+            old_agent_id: old,
+            new_agent_id: new_agent_id.to_string(),
+            reassigned_tasks,
+            reassigned_handoffs,
+        })
+    }
+
     fn validate_recipient_agent(
         &self,
         raw: &str,
@@ -5208,12 +5523,13 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<(String, Vec<String>), AppError> {
         let agent_id = Self::sanitize_recipient_id(raw)?;
-        let known: Option<(String, String, Option<String>)> = self
+        #[allow(clippy::type_complexity)]
+        let known: Option<(String, String, Option<String>, Option<String>, Option<String>, String)> = self
             .conn
             .query_row(
-                "SELECT status, lease_expires_at, blocked_reason FROM sessions WHERE agent_id = ?1 LIMIT 1",
+                "SELECT status, lease_expires_at, blocked_reason, stop_reason, stopped_at, last_seen_at FROM sessions WHERE agent_id = ?1 LIMIT 1",
                 params![agent_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
             )
             .optional()?;
         let mut warnings = Vec::new();
@@ -5241,24 +5557,239 @@ impl Store {
                     "recipient `@{agent_id}` matches no known session in this store"
                 ));
             }
-            Some((raw_status, lease_exp, reason)) => {
+            Some((
+                raw_status,
+                lease_exp,
+                blocked_reason,
+                stop_reason,
+                stopped_at,
+                last_seen_at,
+            )) => {
                 let eff = self.effective_status(&raw_status, &lease_exp, now);
+                let successor_note =
+                    if matches!(eff.as_str(), "stopped" | "left" | "expired" | "stale") {
+                        self.find_likely_successor(&agent_id, now)?
+                            .map(|(succ, why)| format!("; likely successor: @{succ} ({why})"))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                 if raw_status == "active" && matches!(eff.as_str(), "stale" | "expired") {
+                    let age = format_relative_age(&lease_exp, now);
                     warnings.push(format!(
-                        "recipient `@{agent_id}` lease has expired (effective status `{eff}`, un-swept)"
+                        "recipient `@{agent_id}` lease has expired ({age}, effective status `{eff}`, un-swept){successor_note}"
                     ));
-                } else if matches!(eff.as_str(), "away" | "blocked" | "expired" | "left") {
-                    let reason_note = reason
+                } else if eff == "stopped" {
+                    let anchor = stopped_at.as_deref().unwrap_or(&last_seen_at);
+                    let age = format_relative_age(anchor, now);
+                    let reason_note = stop_reason
+                        .as_deref()
+                        .or(blocked_reason.as_deref())
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
+                    warnings.push(format!(
+                        "recipient `@{agent_id}` stopped {age}{reason_note}{successor_note}"
+                    ));
+                } else if matches!(eff.as_str(), "away" | "blocked") {
+                    let reason_note = blocked_reason
                         .as_deref()
                         .map(|r| format!(" ({r})"))
                         .unwrap_or_default();
                     warnings.push(format!(
                         "recipient `@{agent_id}` is currently `{eff}`{reason_note}"
                     ));
+                } else if matches!(eff.as_str(), "expired" | "left") {
+                    let anchor = if eff == "expired" {
+                        &lease_exp
+                    } else {
+                        &last_seen_at
+                    };
+                    let age = format_relative_age(anchor, now);
+                    let reason_note = blocked_reason
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
+                    warnings.push(format!(
+                        "recipient `@{agent_id}` is `{eff}` ({age}){reason_note}{successor_note}"
+                    ));
                 }
             }
         }
         Ok((agent_id, warnings))
+    }
+
+    pub fn list_stopped_peer_summaries(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoppedPeerSummary>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT agent_id, COALESCE(stopped_at, last_seen_at), COALESCE(stop_reason, summary)
+             FROM sessions
+             WHERE status = 'stopped'
+             ORDER BY COALESCE(stopped_at, last_seen_at) DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(agent_id, stopped_at, reason)| {
+                let age = format_relative_age(&stopped_at, now);
+                StoppedPeerSummary {
+                    agent_id,
+                    stopped_at,
+                    reason,
+                    age,
+                }
+            })
+            .collect())
+    }
+
+    pub fn list_orphaned_handoffs(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<OrphanHandoffSummary>, AppError> {
+        let sessions = self.list_sessions(true)?;
+        let mut status_by_agent: BTreeMap<String, String> = BTreeMap::new();
+        for mut s in sessions {
+            s.status = self.effective_status(&s.status, &s.lease_expires_at, now);
+            status_by_agent.insert(s.agent_id, s.status);
+        }
+        let mut out = Vec::new();
+        for h in self.list_handoffs(false)? {
+            let Some(raw_to) = h.to.as_deref() else {
+                continue;
+            };
+            let to = raw_to.trim().trim_start_matches('@');
+            if to.is_empty() || to == "#all" {
+                continue;
+            }
+            let st = status_by_agent
+                .get(to)
+                .map(String::as_str)
+                .unwrap_or("unknown");
+            if matches!(st, "stopped" | "expired" | "unknown") {
+                out.push(OrphanHandoffSummary {
+                    id: h.id,
+                    from: h.from,
+                    to: to.to_string(),
+                    recipient_status: st.to_string(),
+                    summary: h.summary,
+                    task_id: h.task_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_orphaned_requests(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<OrphanRequestSummary>, AppError> {
+        let sessions = self.list_sessions(true)?;
+        let mut status_by_agent: BTreeMap<String, String> = BTreeMap::new();
+        for mut s in sessions {
+            s.status = self.effective_status(&s.status, &s.lease_expires_at, now);
+            status_by_agent.insert(s.agent_id, s.status);
+        }
+        let mut out = Vec::new();
+        for m in self.list_open_questions(None)? {
+            if m.from == "system" {
+                continue;
+            }
+            let direct_targets: Vec<String> =
+                m.to.iter()
+                    .filter(|t| !t.starts_with('#'))
+                    .map(|t| t.trim().trim_start_matches('@').to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+            if direct_targets.is_empty() {
+                continue;
+            }
+            let has_live_target = direct_targets.iter().any(|t| {
+                status_by_agent.get(t).is_some_and(|st| {
+                    matches!(st.as_str(), "active" | "stale" | "away" | "blocked")
+                })
+            });
+            if has_live_target {
+                continue;
+            }
+            let worst_status = direct_targets
+                .iter()
+                .filter_map(|t| {
+                    status_by_agent
+                        .get(t)
+                        .map(String::as_str)
+                        .or(Some("unknown"))
+                })
+                .find(|st| matches!(*st, "stopped" | "expired" | "unknown"))
+                .unwrap_or("unknown");
+            let single_line = m.body.replace('\n', " ");
+            let preview: String = single_line.chars().take(120).collect();
+            let body_preview = if single_line.chars().count() > 120 {
+                format!("{preview}...")
+            } else {
+                preview
+            };
+            out.push(OrphanRequestSummary {
+                seq: m.seq,
+                from: m.from,
+                to: m.to,
+                recipient_status: worst_status.to_string(),
+                body_preview,
+                thread_id: m.thread_id,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn stale_cursor_detail(
+        &self,
+        agent_id: &str,
+        cursor: i64,
+    ) -> Result<Option<String>, AppError> {
+        let max_read: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(seq) FROM message_reads WHERE agent_id = ?1",
+                params![agent_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(mr) = max_read.filter(|&s| s > cursor) {
+            return Ok(Some(format!(
+                "read cursor is at seq {cursor}, behind already-read/replied message #{mr}; run `parley brief --ack` to advance it"
+            )));
+        }
+        let max_write: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(seq) FROM events WHERE actor = ?1",
+                params![agent_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(mw) = max_write.filter(|&s| s > cursor) {
+            let unread_before_write: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE seq > ?1 AND seq <= ?2 AND sender != ?3 AND corrected_by IS NULL AND retracted_by IS NULL",
+                params![cursor, mw, agent_id],
+                |row| row.get(0),
+            )?;
+            if unread_before_write >= 3 {
+                return Ok(Some(format!(
+                    "read cursor has been stuck at seq {cursor} while you posted up to seq {mw} ({unread_before_write} earlier message(s) remain un-acked); pass `--ack` on `parley brief`"
+                )));
+            }
+        }
+        Ok(None)
     }
 
     pub fn list_orphan_pending_handoffs(&self) -> Result<Vec<Handoff>, AppError> {

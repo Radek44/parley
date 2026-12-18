@@ -66,6 +66,7 @@ pub fn run_hook_session_start(
         None,
         None,
         ack,
+        None,
     )?;
     let out = format_brief_markdown(&brief);
     engine.record_telemetry(TelemetryRecord::from_brief(
@@ -317,7 +318,7 @@ pub fn run_hook_notification(
     if engine
         .store
         .get_session(&agent_id)?
-        .is_some_and(|s| s.status == "left")
+        .is_some_and(|s| matches!(s.status.as_str(), "left" | "stopped"))
     {
         return Ok(String::new());
     }
@@ -642,7 +643,7 @@ pub fn run_hook_stop(
     if engine
         .store
         .get_session(&agent_id)?
-        .is_some_and(|s| s.status == "left")
+        .is_some_and(|s| matches!(s.status.as_str(), "left" | "stopped"))
     {
         return Ok(String::new());
     }

@@ -5,6 +5,14 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 /// Scoped pointer to a shared reference document (`[[docs]]` in `.parley/config.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DocRef {
@@ -48,8 +56,16 @@ pub struct Session {
     pub build_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observer: bool,
-    /// `"active"` | `"stale"` | `"expired"` | `"left"` | `"blocked"`
+    /// `"active"` | `"stale"` | `"expired"` | `"left"` | `"stopped"` | `"blocked"`
     pub status: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub returning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -613,6 +629,12 @@ pub struct BriefResponse {
     #[serde(default)]
     pub open_proposals: Vec<BriefProposal>,
     pub peers: Vec<PeerSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_peers: Vec<StoppedPeerSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphaned_handoffs: Vec<OrphanHandoffSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphaned_requests: Vec<OrphanRequestSummary>,
     pub unread_messages: Vec<BriefMessage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_questions: Vec<BriefMessage>,
@@ -671,4 +693,43 @@ pub struct McpServerRecord {
     pub last_agent_id: Option<String>,
     #[serde(default)]
     pub up_to_date: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoppedPeerSummary {
+    pub agent_id: String,
+    pub stopped_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub age: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrphanHandoffSummary {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub recipient_status: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrphanRequestSummary {
+    pub seq: i64,
+    pub from: String,
+    pub to: Vec<String>,
+    pub recipient_status: String,
+    pub body_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaceResult {
+    pub old_agent_id: String,
+    pub new_agent_id: String,
+    pub reassigned_tasks: usize,
+    pub reassigned_handoffs: usize,
 }

@@ -4,8 +4,9 @@ use crate::error::AppError;
 use crate::git::{changed_files_since_commit, worktree_dirty_paths, GitContext};
 use crate::model::{
     ActionRecord, BriefBoardSummary, BriefFact, BriefHandoff, BriefMessage, BriefProposal,
-    BriefResponse, BriefTask, Claim, ClaimSummary, Conflict, DocRef, Fact, Message, PeerSummary,
-    Proposal, RealityWarning, Session, Task,
+    BriefResponse, BriefTask, Claim, ClaimSummary, Conflict, DocRef, Fact, Message,
+    OrphanHandoffSummary, OrphanRequestSummary, PeerSummary, Proposal, RealityWarning, Session,
+    StoppedPeerSummary, Task,
 };
 use crate::store::Store;
 use crate::util::{
@@ -31,6 +32,7 @@ pub struct BriefRequest {
     pub since_seq: Option<i64>,
     pub max_tokens: Option<usize>,
     pub ack: bool,
+    pub replaces: Option<String>,
 }
 
 /// Measured token/impact metadata captured when building one `BriefResponse`.
@@ -90,6 +92,10 @@ pub fn build_brief_with_meta(
         true,
         None,
     )?;
+
+    if let Some(ref old_id) = req.replaces {
+        store.replace_agent(&req.agent_id, old_id)?;
+    }
 
     let is_fresh_cursor = req.since_seq.is_none() && store.get_cursor_opt(&req.agent_id)?.is_none();
     let cursor = match req.since_seq {
@@ -649,7 +655,12 @@ pub fn build_brief_with_meta(
     });
 
     let mut ws_warnings = lost_claim_warnings;
-    if mode == "full" || cursor == 0 {
+    let (stopped_peers, orphaned_handoffs, orphaned_requests): (
+        Vec<StoppedPeerSummary>,
+        Vec<OrphanHandoffSummary>,
+        Vec<OrphanRequestSummary>,
+    ) = if mode == "full" || cursor == 0 {
+        let now = now_utc();
         let orphans = store.list_orphan_pending_handoffs()?;
         if !orphans.is_empty() {
             let preview: Vec<String> = orphans
@@ -669,6 +680,22 @@ pub fn build_brief_with_meta(
                 )),
             });
         }
+        (
+            store.list_stopped_peer_summaries(now)?,
+            store.list_orphaned_handoffs(now)?,
+            store.list_orphaned_requests(now)?,
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    if let Some(detail) = store.stale_cursor_detail(&req.agent_id, cursor)? {
+        ws_warnings.push(RealityWarning {
+            kind: "stale_cursor".to_string(),
+            worktree: None,
+            paths: Vec::new(),
+            total_count: 0,
+            detail: Some(detail),
+        });
     }
     ws_warnings.extend(workspace_warnings(
         store,
@@ -750,6 +777,9 @@ pub fn build_brief_with_meta(
         pinned_unchanged,
         open_proposals: tier1_needs_human,
         peers: Vec::new(),
+        stopped_peers,
+        orphaned_handoffs,
+        orphaned_requests,
         unread_messages: tier1_blockers,
         open_questions: Vec::new(),
         pending_handoffs: Vec::new(),
@@ -1754,6 +1784,50 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
             out.push_str(&format!(
                 "- **{}** ({}{obs_note}, status: `{}`, branch: `{}`, task: `{}`{blk_note}): {}\n",
                 p.agent_id, p.harness, p.status, branch, task, claims_str
+            ));
+        }
+    }
+
+    if !b.stopped_peers.is_empty() {
+        out.push_str("\n### Stopped Peers\n");
+        for sp in &b.stopped_peers {
+            let reason = sp
+                .reason
+                .as_deref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- **{}** (stopped {}{reason})\n",
+                sp.agent_id, sp.age
+            ));
+        }
+    }
+
+    if !b.orphaned_handoffs.is_empty() {
+        out.push_str("\n### Orphaned Handoffs (Stopped/Expired/Unknown Recipients)\n");
+        for oh in &b.orphaned_handoffs {
+            let task_note = oh
+                .task_id
+                .as_deref()
+                .map(|t| format!(" (task `{t}`)"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{}` -> **{}** ({}) from **{}**{task_note}: {}\n",
+                oh.id, oh.to, oh.recipient_status, oh.from, oh.summary
+            ));
+        }
+    }
+
+    if !b.orphaned_requests.is_empty() {
+        out.push_str("\n### Unanswered Requests to Stopped/Expired Peers\n");
+        for orq in &b.orphaned_requests {
+            out.push_str(&format!(
+                "- `#{}` from **{}** -> {} ({}): {}\n",
+                orq.seq,
+                orq.from,
+                orq.to.join(", "),
+                orq.recipient_status,
+                orq.body_preview
             ));
         }
     }

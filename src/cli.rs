@@ -380,6 +380,9 @@ pub struct BriefArgs {
     /// Do not advance read cursor
     #[arg(long)]
     pub no_ack: bool,
+    /// Replace a prior stopped/expired agent id and take over its open tasks and pending handoffs
+    #[arg(long)]
+    pub replaces: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -397,6 +400,9 @@ pub struct JoinArgs {
     /// Join as a read-only observer (cannot acquire claims)
     #[arg(long)]
     pub observer: bool,
+    /// Replace a prior stopped/expired agent id and take over its open tasks and pending handoffs
+    #[arg(long)]
+    pub replaces: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -832,6 +838,15 @@ pub struct LeaveArgs {
     /// Keep active claims alive when leaving (for remote writers or multi-turn continuations)
     #[arg(long)]
     pub keep_claims: bool,
+    /// Mark this session as permanently stopped (not returning) instead of a turn-end leave
+    #[arg(long = "final")]
+    pub final_stop: bool,
+    /// Explicitly declare whether this agent is returning (`false` is equivalent to `--final`)
+    #[arg(long)]
+    pub returning: Option<bool>,
+    /// Reason recorded when stopping permanently (e.g. `budget stop`)
+    #[arg(long)]
+    pub reason: Option<String>,
     /// Task ID to update and/or note as part of leaving
     #[arg(long)]
     pub task: Option<String>,
@@ -1173,6 +1188,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.since_seq,
                 args.max_tokens,
                 ack,
+                args.replaces,
             )?;
             let rendered = format_output(cli.format, &resp, || format_brief_markdown(&resp))?;
             engine.record_telemetry(crate::telemetry::TelemetryRecord::from_brief(
@@ -1188,7 +1204,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             Ok(rendered)
         }
         Commands::Join(args) => {
-            let sess = engine.join(
+            let mut sess = engine.join(
                 agent,
                 harness,
                 args.model.as_deref(),
@@ -1198,10 +1214,28 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.ttl,
                 args.observer,
             )?;
+            let replace_res = if let Some(ref old) = args.replaces {
+                let res = engine.replace_agent(agent, harness, old)?;
+                if let Some(updated) = engine.store.get_session(&sess.agent_id)? {
+                    sess = updated;
+                }
+                Some(res)
+            } else {
+                None
+            };
             let rendered = format_output(cli.format, &sess, || {
                 let obs_note = if sess.observer { " [observer]" } else { "" };
+                let rep_note = replace_res
+                    .as_ref()
+                    .map(|r| {
+                        format!(
+                            "; replaces `{}` (reassigned {} task(s), {} pending handoff(s))",
+                            r.old_agent_id, r.reassigned_tasks, r.reassigned_handoffs
+                        )
+                    })
+                    .unwrap_or_default();
                 format!(
-                    "Joined session `{}`{obs_note} (harness: {}, branch: {}, lease_expires_at: {})\n",
+                    "Joined session `{}`{obs_note} (harness: {}, branch: {}, lease_expires_at: {}{rep_note})\n",
                     sess.agent_id,
                     sess.harness,
                     sess.branch.as_deref().unwrap_or("-"),
@@ -2387,22 +2421,33 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             Ok(rendered)
         }
         Commands::Leave(args) => {
-            let (agent_id, released) = engine.leave_with_task(
+            let is_final = args.final_stop || args.returning == Some(false);
+            let effective_reason =
+                args.reason
+                    .clone()
+                    .or_else(|| if is_final { args.summary.clone() } else { None });
+            let (agent_id, released) = engine.leave_detailed(
                 agent,
                 harness,
                 args.summary.as_deref(),
                 args.keep_claims,
+                is_final,
+                args.reason.as_deref(),
                 args.task.as_deref(),
                 args.status.as_deref(),
                 args.note.as_deref(),
             )?;
+            let status_label = if is_final { "stopped" } else { "left" };
             let payload = serde_json::json!({
                 "agent_id": agent_id,
                 "released_claims": released,
                 "keep_claims": args.keep_claims,
+                "final": is_final,
+                "returning": !is_final,
+                "stop_reason": effective_reason,
                 "task_id": args.task,
                 "task_status": args.status,
-                "status": "left"
+                "status": status_label,
             });
             let rendered = format_output(cli.format, &payload, || {
                 let task_note = args
@@ -2410,7 +2455,19 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     .as_deref()
                     .map(|t| format!(", updated task `{t}`"))
                     .unwrap_or_default();
-                format!("Session `{agent_id}` left ({released} claim(s) released{task_note}).\n")
+                if is_final {
+                    let reason_note = effective_reason
+                        .as_deref()
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default();
+                    format!(
+                        "Session `{agent_id}` stopped (final{reason_note}; {released} claim(s) released{task_note}).\n"
+                    )
+                } else {
+                    format!(
+                        "Session `{agent_id}` left ({released} claim(s) released{task_note}).\n"
+                    )
+                }
             })?;
             record_cli_simple(&engine, agent, harness, "cli.leave", &rendered, "ok", &[]);
             Ok(rendered)

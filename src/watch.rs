@@ -559,7 +559,7 @@ fn leave_human(engine: &crate::Engine) {
         .get_session("human")
         .ok()
         .flatten()
-        .is_some_and(|s| s.status != "left");
+        .is_some_and(|s| !matches!(s.status.as_str(), "left" | "stopped"));
     if joined {
         let _ = engine.leave(Some("human"), Some("human"), None);
     }
@@ -2802,7 +2802,7 @@ fn sorted_sessions(sessions: &[Session]) -> Vec<&Session> {
             "active" => 1,
             "stale" => 2,
             "away" => 3,
-            "left" => 5,
+            "left" | "stopped" => 5,
             _ => 4,
         };
         (rank, std::cmp::Reverse(s.last_seen_at.as_str()))
@@ -2963,6 +2963,7 @@ fn status_style(status: &str) -> Style {
         "active" | "done" | "ratified" | "accepted" => Style::default().fg(Color::Green),
         "stale" | "needs_human" | "in_progress" | "pending" => Style::default().fg(Color::Yellow),
         "blocked" | "expired" => Style::default().fg(Color::Red),
+        "stopped" => Style::default().fg(Color::Magenta),
         _ => Style::default().fg(Color::Gray),
     }
 }
