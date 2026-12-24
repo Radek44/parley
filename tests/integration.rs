@@ -5254,7 +5254,7 @@ fn test_build_version_stamp_schema_version_and_mixed_build_warnings() {
     let (code, ver_out, err) = run_parley(&repo, &["--version"]);
     assert_eq!(code, 0, "stderr={err}");
     assert!(
-        ver_out.contains("0.5.2 (") && ver_out.contains(')'),
+        ver_out.contains(&format!("{} (", env!("CARGO_PKG_VERSION"))) && ver_out.contains(')'),
         "expected git-stamped version, got: {ver_out}"
     );
 
