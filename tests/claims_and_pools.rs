@@ -2221,8 +2221,8 @@ fn test_shared_resource_pool_cross_project_isolation_capacity_mismatch_and_error
         });
         (h_a.join().unwrap(), h_b.join().unwrap())
     });
-    assert_eq!(res_a.0, 0, "stderr_a={}", res_a.2);
-    assert_eq!(res_b.0, 0, "stderr_b={}", res_b.2);
+    assert_eq!(res_a.0, 0, "stderr_a={} stdout_a={}", res_a.2, res_a.1);
+    assert_eq!(res_b.0, 0, "stderr_b={} stdout_b={}", res_b.2, res_b.1);
     let json_a: Value = serde_json::from_str(&res_a.1).unwrap();
     let json_b: Value = serde_json::from_str(&res_b.1).unwrap();
 

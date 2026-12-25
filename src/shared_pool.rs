@@ -97,6 +97,17 @@ pub fn resolve_pool_db_path(store_spec: &str, base_dir: &Path) -> Result<PathBuf
     Ok(expanded.join("shared-pool.sqlite"))
 }
 
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 fn open_pool_conn(
     resource: &str,
     cfg: &SharedResourceConfig,
@@ -108,7 +119,7 @@ fn open_pool_conn(
         )));
     }
     let db_path = resolve_pool_db_path(&cfg.store, base_dir)?;
-    let conn = Connection::open(&db_path).map_err(|e| {
+    let mut conn = Connection::open(&db_path).map_err(|e| {
         AppError::InvalidInput(format!(
             "shared resource `{resource}` store `{}` is unavailable: {e}",
             db_path.display()
@@ -121,60 +132,101 @@ fn open_pool_conn(
                 db_path.display()
             ))
         })?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         CREATE TABLE IF NOT EXISTS pool_meta (
-             resource TEXT PRIMARY KEY,
-             capacity INTEGER NOT NULL,
-             updated_at TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS pool_claims (
-             id TEXT PRIMARY KEY,
-             resource TEXT NOT NULL,
-             project_id TEXT NOT NULL,
-             agent_id TEXT NOT NULL,
-             intent TEXT,
-             status TEXT NOT NULL,
-             ttl_seconds INTEGER NOT NULL,
-             created_at TEXT NOT NULL,
-             lease_expires_at TEXT NOT NULL,
-             ended_at TEXT,
-             ended_by TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_pool_claims_res_status ON pool_claims(resource, status);
-         CREATE TABLE IF NOT EXISTS pool_queues (
-             id TEXT PRIMARY KEY,
-             resource TEXT NOT NULL,
-             project_id TEXT NOT NULL,
-             agent_id TEXT NOT NULL,
-             capacity INTEGER NOT NULL,
-             intent TEXT,
-             status TEXT NOT NULL,
-             created_at TEXT NOT NULL,
-             notified_at TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_pool_queues_res_status ON pool_queues(resource, status, created_at);
-         CREATE TABLE IF NOT EXISTS pool_events (
-             seq INTEGER PRIMARY KEY AUTOINCREMENT,
-             ts TEXT NOT NULL,
-             resource TEXT NOT NULL,
-             event_type TEXT NOT NULL,
-             target_project_id TEXT,
-             target_agent_id TEXT,
-             claim_id TEXT,
-             queue_id TEXT,
-             detail TEXT,
-             consumed_at TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_pool_events_res_seq ON pool_events(resource, seq);",
-    )
-    .map_err(|e| {
-        AppError::InvalidInput(format!(
-            "shared resource `{resource}` store `{}` cannot initialize schema: {e}",
-            db_path.display()
-        ))
-    })?;
+
+    // Retry transient SQLITE_BUSY/LOCKED when two processes initialize a brand-new pool DB simultaneously.
+    for attempt in 0..15 {
+        match conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") {
+            Ok(()) => break,
+            Err(e) if is_sqlite_busy(&e) && attempt < 14 => {
+                std::thread::sleep(StdDuration::from_millis(25));
+            }
+            Err(e) => {
+                return Err(AppError::InvalidInput(format!(
+                    "shared resource `{resource}` store `{}` cannot initialize schema: {e}",
+                    db_path.display()
+                )));
+            }
+        }
+    }
+
+    let user_ver: i64 = conn
+        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .map_err(|e| {
+            AppError::InvalidInput(format!(
+                "shared resource `{resource}` store `{}` cannot read schema version: {e}",
+                db_path.display()
+            ))
+        })?;
+    if user_ver != 1 {
+        for attempt in 0..15 {
+            let init_res = (|| -> Result<(), rusqlite::Error> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let cur_ver: i64 = tx.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+                if cur_ver != 1 {
+                    tx.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS pool_meta (
+                             resource TEXT PRIMARY KEY,
+                             capacity INTEGER NOT NULL,
+                             updated_at TEXT NOT NULL
+                         );
+                         CREATE TABLE IF NOT EXISTS pool_claims (
+                             id TEXT PRIMARY KEY,
+                             resource TEXT NOT NULL,
+                             project_id TEXT NOT NULL,
+                             agent_id TEXT NOT NULL,
+                             intent TEXT,
+                             status TEXT NOT NULL,
+                             ttl_seconds INTEGER NOT NULL,
+                             created_at TEXT NOT NULL,
+                             lease_expires_at TEXT NOT NULL,
+                             ended_at TEXT,
+                             ended_by TEXT
+                         );
+                         CREATE INDEX IF NOT EXISTS idx_pool_claims_res_status ON pool_claims(resource, status);
+                         CREATE TABLE IF NOT EXISTS pool_queues (
+                             id TEXT PRIMARY KEY,
+                             resource TEXT NOT NULL,
+                             project_id TEXT NOT NULL,
+                             agent_id TEXT NOT NULL,
+                             capacity INTEGER NOT NULL,
+                             intent TEXT,
+                             status TEXT NOT NULL,
+                             created_at TEXT NOT NULL,
+                             notified_at TEXT
+                         );
+                         CREATE INDEX IF NOT EXISTS idx_pool_queues_res_status ON pool_queues(resource, status, created_at);
+                         CREATE TABLE IF NOT EXISTS pool_events (
+                             seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                             ts TEXT NOT NULL,
+                             resource TEXT NOT NULL,
+                             event_type TEXT NOT NULL,
+                             target_project_id TEXT,
+                             target_agent_id TEXT,
+                             claim_id TEXT,
+                             queue_id TEXT,
+                             detail TEXT,
+                             consumed_at TEXT
+                         );
+                         CREATE INDEX IF NOT EXISTS idx_pool_events_res_seq ON pool_events(resource, seq);
+                         PRAGMA user_version = 1;",
+                    )?;
+                }
+                tx.commit()
+            })();
+            match init_res {
+                Ok(()) => break,
+                Err(e) if is_sqlite_busy(&e) && attempt < 14 => {
+                    std::thread::sleep(StdDuration::from_millis(25));
+                }
+                Err(e) => {
+                    return Err(AppError::InvalidInput(format!(
+                        "shared resource `{resource}` store `{}` cannot initialize schema: {e}",
+                        db_path.display()
+                    )));
+                }
+            }
+        }
+    }
     Ok((conn, db_path))
 }
 

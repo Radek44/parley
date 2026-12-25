@@ -177,6 +177,13 @@ stateDiagram-v2
 
 ## Quick Start & Zero-Prompt Discovery
 
+### Prebuilt Binary (macOS arm64 / Linux x86_64)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Radek44/parley/main/scripts/install.sh | sh
+parley setup
+```
+
 ### Build & Global Harness Setup
 
 ```bash
