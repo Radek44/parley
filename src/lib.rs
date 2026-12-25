@@ -318,7 +318,9 @@ impl Engine {
             None,
         );
         let store = Store::open(&store_dir, config.clone())?;
-        let _ = store.set_meta("project_id", &project_id);
+        if store.get_meta("project_id").ok().flatten().as_deref() != Some(project_id.as_str()) {
+            let _ = store.set_meta("project_id", &project_id);
+        }
         Ok(Self {
             project_id,
             cwd: cwd_abs,

@@ -459,11 +459,16 @@ struct RawHandoffRow {
 /// A session branch switch as `(from, to)`; `None` means detached HEAD.
 pub type BranchChange = (Option<String>, Option<String>);
 
+/// Monotonic SQLite `PRAGMA user_version` stamp for fast-path schema initialization.
+/// Bump this whenever tables, columns, or indexes in `init_schema` change.
+const SQLITE_USER_VERSION: i64 = 12;
+
 pub struct Store {
     conn: Connection,
     store_dir: PathBuf,
     config: Config,
     journal_mode: String,
+    last_swept_ms: std::cell::Cell<Option<i64>>,
 }
 
 pub struct WaitPollStep {
@@ -526,6 +531,7 @@ impl Store {
             store_dir: store_dir.to_path_buf(),
             config,
             journal_mode,
+            last_swept_ms: std::cell::Cell::new(None),
         };
         store.init_schema()?;
         store.record_build_upgrade_check()?;
@@ -564,6 +570,13 @@ impl Store {
     }
 
     fn init_schema(&self) -> Result<(), AppError> {
+        let user_ver: i64 = self
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap_or(0);
+        if user_ver == SQLITE_USER_VERSION {
+            return Ok(());
+        }
         self.conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS meta (
@@ -917,6 +930,8 @@ impl Store {
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('min_compatible_schema', '1')",
             [],
         )?;
+        self.conn
+            .execute_batch(&format!("PRAGMA user_version = {SQLITE_USER_VERSION};"))?;
         Ok(())
     }
 
@@ -1062,6 +1077,12 @@ impl Store {
     }
 
     pub fn sweep_leases(&self, now: DateTime<Utc>) -> Result<(), AppError> {
+        let now_ms = now.timestamp_millis();
+        if let Some(prev_ms) = self.last_swept_ms.get() {
+            if now_ms >= prev_ms && (now_ms - prev_ms) < 500 {
+                return Ok(());
+            }
+        }
         if self.is_sweep_outdated()? {
             return Ok(());
         }
@@ -1125,6 +1146,7 @@ impl Store {
 
         self.sweep_handoffs(now)?;
         self.sweep_release_requests(now)?;
+        self.last_swept_ms.set(Some(now_ms));
 
         Ok(())
     }
@@ -1437,4 +1459,44 @@ fn correction_tags(m: &Message) -> String {
         m.corrected_by,
         m.retracted_by,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_schema_user_version_fast_path_and_sweep_throttle() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path(), Config::default()).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ver, SQLITE_USER_VERSION);
+        drop(store);
+
+        // Warm reopen skips schema work and preserves user_version.
+        let store2 = Store::open(tmp.path(), Config::default()).unwrap();
+        let ver2: i64 = store2
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ver2, SQLITE_USER_VERSION);
+
+        let now = now_utc();
+        store2.sweep_leases(now).unwrap();
+        assert!(store2.last_swept_ms.get().is_some());
+        let recorded = store2.last_swept_ms.get();
+        // Immediate second sweep within 500ms is throttled without updating timestamp.
+        store2
+            .sweep_leases(now + Duration::milliseconds(100))
+            .unwrap();
+        assert_eq!(store2.last_swept_ms.get(), recorded);
+        // Sweep after >= 500ms runs and updates timestamp.
+        store2
+            .sweep_leases(now + Duration::milliseconds(600))
+            .unwrap();
+        assert_ne!(store2.last_swept_ms.get(), recorded);
+    }
 }
