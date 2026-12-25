@@ -13458,3 +13458,85 @@ fn test_shared_resource_pool_cross_project_isolation_capacity_mismatch_and_error
         .into_iter()
         .all(|c| !c.globs.iter().any(|g| g == "resource:shared-gpu")));
 }
+
+#[test]
+fn test_watch_once_renders_standalone_holds_and_shared_pools() {
+    let tmp = TempDir::new().unwrap();
+    let root_a = tmp.path().join("repo-a");
+    let root_b = tmp.path().join("repo-b");
+    let pool_db = tmp.path().join("pools").join("watch-gpu.sqlite");
+
+    for (dir, name) in [(&root_a, "repo-a"), (&root_b, "repo-b")] {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        git(dir, &["init", "-b", "main"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", name]);
+        let (code, _, err) = run_parley(dir, &["init"]);
+        assert_eq!(code, 0, "init {name} stderr={err}");
+        let cfg_path = dir.join(".parley").join("config.toml");
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[shared_resources.\"resource:watch-gpu\"]\nstore = {:?}\ncapacity = 1\n",
+                pool_db.to_string_lossy().as_ref()
+            ),
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        run_parley(
+            &root_b,
+            &[
+                "--agent",
+                "remote-holder",
+                "claim",
+                "resource:watch-gpu",
+                "--intent",
+                "gpu job"
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run_parley(
+            &root_a,
+            &[
+                "--agent",
+                "local-waiter",
+                "claim",
+                "resource:watch-gpu",
+                "--intent",
+                "queued job"
+            ]
+        )
+        .0,
+        0
+    );
+    let (code, _, err) = run_parley(
+        &root_a,
+        &[
+            "--agent",
+            "local-waiter",
+            "hold",
+            "src/lib.rs",
+            "--reason",
+            "freeze before tag",
+        ],
+    );
+    assert_eq!(code, 0, "hold stderr={err}");
+
+    let (code, watch_md, err) = run_parley(&root_a, &["watch", "--once"]);
+    assert_eq!(code, 0, "watch stderr={err}");
+    assert!(watch_md.contains("### Active Holds"), "{watch_md}");
+    assert!(watch_md.contains("freeze before tag"), "{watch_md}");
+    assert!(watch_md.contains("### Shared Resources"), "{watch_md}");
+    assert!(watch_md.contains("resource:watch-gpu"), "{watch_md}");
+    assert!(watch_md.contains("remote-holder@"), "{watch_md}");
+    assert!(watch_md.contains("local-waiter"), "{watch_md}");
+}
