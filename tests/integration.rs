@@ -4432,7 +4432,8 @@ fn test_claim_ttl_preserved_renewed_by_writes_and_outlives_short_session() {
         "7200s claim should outlive session: {c2}"
     );
 
-    // Another agent with default 1s claim keeps its claim alive by sending `msg` across 0.7s intervals.
+    // Another agent with a 3s claim keeps its claim alive by sending `msg` across 1.2s intervals
+    // (total >3.6s > 3s TTL, avoiding whole-second RFC3339 truncation races on busy CI runners).
     assert_eq!(
         run_parley(
             &repo,
@@ -4442,14 +4443,16 @@ fn test_claim_ttl_preserved_renewed_by_writes_and_outlives_short_session() {
                 "--harness",
                 "claude",
                 "claim",
-                "docs/**"
+                "docs/**",
+                "--ttl",
+                "3"
             ]
         )
         .0,
         0
     );
     for _ in 0..3 {
-        std::thread::sleep(std::time::Duration::from_millis(750));
+        std::thread::sleep(std::time::Duration::from_millis(1200));
         assert_eq!(
             run_parley(
                 &repo,
@@ -6334,7 +6337,7 @@ fn test_blocked_session_notification_hook_preserves_claims_and_clears_on_progres
     let dir = TempDir::new().unwrap();
     let repo = init_plain_repo(&dir);
 
-    // Enable Parley with short 1s leases so we can verify blocked sessions survive TTL sweeps.
+    // Enable Parley with short 2s leases (+1s grace) so setup avoids racing a 1s RFC3339 boundary.
     let (c, _, err) = run_parley(
         &repo,
         &["init", "--agent", "peer-claude", "--harness", "claude-code"],
@@ -6345,7 +6348,7 @@ fn test_blocked_session_notification_hook_preserves_claims_and_clears_on_progres
     let cfg_path = parley_dir.join("config.toml");
     std::fs::write(
         &cfg_path,
-        "[leases]\nsession_ttl_seconds = 1\nclaim_ttl_seconds = 1\nstale_grace_seconds = 1\n",
+        "[leases]\nsession_ttl_seconds = 2\nclaim_ttl_seconds = 2\nstale_grace_seconds = 1\n",
     )
     .unwrap();
 
@@ -6402,8 +6405,8 @@ fn test_blocked_session_notification_hook_preserves_claims_and_clears_on_progres
     );
     assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
 
-    // Wait past session_ttl_seconds + stale_grace_seconds; blocked session and claim stay alive.
-    std::thread::sleep(std::time::Duration::from_millis(2300));
+    // Wait past session_ttl_seconds (2s) + stale_grace_seconds (1s); blocked session and claim stay alive.
+    std::thread::sleep(std::time::Duration::from_millis(3200));
 
     let (c, watch_md, err) = run_parley(&repo, &["watch", "--once"]);
     assert_eq!(c, 0, "watch failed: {err}");
