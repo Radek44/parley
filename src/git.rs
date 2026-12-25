@@ -86,10 +86,84 @@ pub fn normalize_origin_url(raw: &str) -> Option<String> {
     }
 }
 
+/// Reads `remote.origin.url` directly from `<common_dir>/config` without spawning `git`.
+/// Returns `(url, needs_git_fallback)` where `needs_git_fallback` is true if `[include]` /
+/// `[includeIf]` directives are present.
+fn read_origin_url_from_git_config(common_dir: &Path) -> (Option<String>, bool) {
+    let config_path = common_dir.join("config");
+    let Ok(raw) = std::fs::read_to_string(&config_path) else {
+        return (None, false);
+    };
+    let mut in_origin = false;
+    let mut has_include = false;
+    let mut found_url: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("[include]") || lower.starts_with("[includeif ") {
+                has_include = true;
+                in_origin = false;
+            } else {
+                in_origin = lower == "[remote \"origin\"]";
+            }
+            continue;
+        }
+        if in_origin {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("url") {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        found_url = normalize_origin_url(val);
+                    }
+                }
+            }
+        }
+    }
+
+    if has_include && found_url.is_none() {
+        (None, true)
+    } else {
+        (found_url, false)
+    }
+}
+
 /// Detects Git repository and worktree context from `cwd`.
 pub fn detect_git_context(cwd: &Path) -> Option<GitContext> {
-    let top = run_git(cwd, &["rev-parse", "--show-toplevel"])?;
-    let common_raw = run_git(cwd, &["rev-parse", "--git-common-dir"])?;
+    let (top, common_raw, branch, head_commit) = if let Some(combined) = run_git(
+        cwd,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--git-common-dir",
+            "--abbrev-ref",
+            "HEAD",
+            "--short",
+            "HEAD",
+        ],
+    ) {
+        let mut lines = combined.lines().map(str::trim);
+        let top = lines.next()?.to_string();
+        let common_raw = lines.next()?.to_string();
+        let abbrev = lines.next().filter(|s| !s.is_empty());
+        let short_head = lines.next().filter(|s| !s.is_empty()).map(str::to_string);
+        let branch = match abbrev {
+            Some("HEAD") | None => short_head.clone(),
+            Some(name) => Some(name.to_string()),
+        };
+        (top, common_raw, branch, short_head)
+    } else {
+        // Fallback for unborn HEAD (fresh `git init` with no commits) or non-git directories.
+        let combined = run_git(cwd, &["rev-parse", "--show-toplevel", "--git-common-dir"])?;
+        let mut lines = combined.lines().map(str::trim);
+        let top = lines.next()?.to_string();
+        let common_raw = lines.next()?.to_string();
+        (top, common_raw, None, None)
+    };
 
     let worktree_root = PathBuf::from(&top);
     let worktree_root = std::fs::canonicalize(&worktree_root).unwrap_or(worktree_root);
@@ -102,14 +176,20 @@ pub fn detect_git_context(cwd: &Path) -> Option<GitContext> {
     };
     let common_dir = std::fs::canonicalize(&common_abs).unwrap_or(common_abs);
 
-    let branch = run_git(&worktree_root, &["symbolic-ref", "--short", "HEAD"])
-        .or_else(|| run_git(&worktree_root, &["rev-parse", "--short", "HEAD"]));
-    let head_commit = run_git(&worktree_root, &["rev-parse", "--short", "HEAD"]);
-    let origin_url = run_git(&worktree_root, &["config", "--get", "remote.origin.url"])
-        .and_then(|u| normalize_origin_url(&u));
-    let root_commit = run_git(&worktree_root, &["rev-list", "--max-parents=0", "HEAD"])
-        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
-        .filter(|s| !s.is_empty());
+    let (parsed_origin, needs_git_fallback) = read_origin_url_from_git_config(&common_dir);
+    let origin_url = if needs_git_fallback {
+        run_git(&worktree_root, &["config", "--get", "remote.origin.url"])
+            .and_then(|u| normalize_origin_url(&u))
+    } else {
+        parsed_origin
+    };
+    let root_commit = if origin_url.is_none() && head_commit.is_some() {
+        run_git(&worktree_root, &["rev-list", "--max-parents=0", "HEAD"])
+            .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
 
     Some(GitContext {
         repo_root: worktree_root.clone(),
@@ -251,5 +331,35 @@ mod tests {
         assert_eq!(ssh, https);
         assert_eq!(ssh_url, https);
         assert_eq!(token_https, https);
+    }
+
+    #[test]
+    fn test_read_origin_url_from_git_config() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = tmp.path().join("config");
+        std::fs::write(
+            &cfg,
+            r#"[core]
+	repositoryformatversion = 0
+[remote "upstream"]
+	url = https://github.com/Other/Repo.git
+[remote "origin"]
+	url = git@github.com:Radek44/Parley.git
+	fetch = +refs/heads/*:refs/remotes/origin/*
+"#,
+        )
+        .unwrap();
+        let (url, fallback) = super::read_origin_url_from_git_config(tmp.path());
+        assert_eq!(url.as_deref(), Some("github.com/radek44/parley"));
+        assert!(!fallback);
+
+        std::fs::write(
+            &cfg,
+            "[includeIf \"gitdir:~/work/\"]\n\tpath = ~/.gitconfig-work\n",
+        )
+        .unwrap();
+        let (url, fallback) = super::read_origin_url_from_git_config(tmp.path());
+        assert!(url.is_none());
+        assert!(fallback);
     }
 }

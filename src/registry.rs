@@ -80,11 +80,30 @@ pub fn touch_registry_entry(home_override: Option<&Path>, entry: RegistryEntry) 
     let now = now_utc();
     let cutoff = now - Duration::days(7);
 
+    let before_len = reg.projects.len();
     reg.projects.retain(|_, existing| {
         let root_ok = Path::new(&existing.repo_root).is_dir();
         let fresh = parse_ts(&existing.updated_at).is_ok_and(|ts| ts >= cutoff);
         root_ok && (fresh || existing.active_peers > 0)
     });
+    let pruned = reg.projects.len() != before_len;
+
+    if !pruned {
+        if let Some(prev) = reg.projects.get(&entry.project_id) {
+            let unchanged = prev.repo_root == entry.repo_root
+                && prev.store_dir == entry.store_dir
+                && prev.branch == entry.branch
+                && prev.active_peers == entry.active_peers
+                && prev.open_proposals == entry.open_proposals
+                && prev.open_tasks == entry.open_tasks
+                && prev.latest_seq == entry.latest_seq;
+            let recent =
+                parse_ts(&prev.updated_at).is_ok_and(|ts| now - ts < Duration::seconds(60));
+            if unchanged && recent {
+                return;
+            }
+        }
+    }
 
     reg.projects.insert(entry.project_id.clone(), entry);
     if let Ok(bytes) = serde_json::to_vec_pretty(&reg) {
@@ -361,4 +380,49 @@ pub fn format_discovered_md(cwd: &Path, projects: &[DiscoveredProject]) -> Strin
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_touch_registry_entry_skips_redundant_write() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let entry = RegistryEntry {
+            project_id: "test-proj".to_string(),
+            repo_root: repo.to_string_lossy().into_owned(),
+            store_dir: tmp.path().join("store").to_string_lossy().into_owned(),
+            branch: Some("main".to_string()),
+            active_peers: 1,
+            open_proposals: 0,
+            open_tasks: 2,
+            latest_seq: 10,
+            updated_at: crate::util::fmt_ts(now_utc()),
+        };
+
+        touch_registry_entry(Some(tmp.path()), entry.clone());
+        let reg_path = registry_path(Some(tmp.path())).unwrap();
+        let first_mtime = std::fs::metadata(&reg_path).unwrap().modified().unwrap();
+        let first_bytes = std::fs::read(&reg_path).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Same state within 60s must skip disk rewrite.
+        let mut same_later = entry.clone();
+        same_later.updated_at = crate::util::fmt_ts(now_utc());
+        touch_registry_entry(Some(tmp.path()), same_later);
+        assert_eq!(std::fs::read(&reg_path).unwrap(), first_bytes);
+        assert_eq!(
+            std::fs::metadata(&reg_path).unwrap().modified().unwrap(),
+            first_mtime
+        );
+
+        // Changed state must write immediately.
+        let mut changed = entry;
+        changed.latest_seq = 11;
+        touch_registry_entry(Some(tmp.path()), changed);
+        assert_ne!(std::fs::read(&reg_path).unwrap(), first_bytes);
+    }
 }
