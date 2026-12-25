@@ -1,5 +1,8 @@
 use crate::error::AppError;
-use crate::model::{ActionRecord, BoardEntry, Handoff, Message, Proposal, Session, Task};
+use crate::model::{
+    ActionRecord, BoardEntry, Handoff, Hold, Message, Proposal, Session, SharedResourceSummary,
+    Task,
+};
 use crate::util::{globs_overlap_with_exclusions, path_matches_globs_with_exclusions};
 use crate::WatchSnapshot;
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -20,13 +23,14 @@ use std::io::{self, Stdout};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const TAB_LABELS: [&str; 6] = [
+const TAB_LABELS: [&str; 7] = [
     "Overview",
     "Board",
     "Actions",
     "Chat",
     "Proposals",
     "Activity",
+    "Holds/Pools",
 ];
 
 const SEL_STYLE: Style = Style::new()
@@ -86,7 +90,7 @@ enum UiAction {
 
 struct WatchState {
     tab: usize,
-    selected: [usize; 6],
+    selected: [usize; 7],
     detail_scroll: u16,
     show_inactive: bool,
     newest_first: bool,
@@ -101,7 +105,7 @@ impl WatchState {
     fn new() -> Self {
         Self {
             tab: 0,
-            selected: [0; 6],
+            selected: [0; 7],
             detail_scroll: 0,
             show_inactive: false,
             newest_first: true,
@@ -287,6 +291,47 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
                 "- `{}`: **{}** [{} cap={}]\n",
                 q.resource, q.agent_id, q.status, q.capacity
             ));
+        }
+    }
+
+    if !snap.holds.is_empty() {
+        out.push_str("\n### Active Holds\n");
+        for h in &snap.holds {
+            let until = h
+                .until_at
+                .as_deref()
+                .map(|u| format!(" until `{u}`"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{}` on `{}` by **{}**{}: {}\n",
+                h.id, h.target, h.holder, until, h.reason
+            ));
+        }
+    }
+
+    if !snap.shared_resources.is_empty() {
+        out.push_str("\n### Shared Resources\n");
+        for sr in &snap.shared_resources {
+            let holders = format_shared_pool_holders(sr, &snap.project_id);
+            out.push_str(&format!(
+                "- `{}` [{}/{} held]: {} (waiting: {})\n",
+                sr.resource,
+                sr.holders.len(),
+                sr.capacity,
+                holders,
+                sr.queue.len()
+            ));
+            for (idx, q) in sr.queue.iter().enumerate() {
+                out.push_str(&format!(
+                    "  - #{}: **{}**{}\n",
+                    idx + 1,
+                    q.agent_id,
+                    q.intent
+                        .as_deref()
+                        .map(|i| format!(" ({i})"))
+                        .unwrap_or_default()
+                ));
+            }
         }
     }
 
@@ -960,6 +1005,7 @@ fn handle_key(
         KeyCode::Char('4') => state.set_tab(3),
         KeyCode::Char('5') => state.set_tab(4),
         KeyCode::Char('6') => state.set_tab(5),
+        KeyCode::Char('7') => state.set_tab(6),
         KeyCode::Tab | KeyCode::Right => state.set_tab((state.tab + 1) % TAB_LABELS.len()),
         KeyCode::BackTab | KeyCode::Left => {
             state.set_tab((state.tab + TAB_LABELS.len() - 1) % TAB_LABELS.len());
@@ -1043,6 +1089,9 @@ fn handle_key(
         }
         KeyCode::Char('d') if state.tab == 5 => {
             dismiss_selected_handoff(engine, snap, state)?;
+        }
+        KeyCode::Char('x') if state.tab == 6 => {
+            release_selected_hold(engine, snap, state)?;
         }
         _ => {}
     }
@@ -1155,6 +1204,26 @@ fn dismiss_selected_handoff(
     Ok(())
 }
 
+fn release_selected_hold(
+    engine: &crate::Engine,
+    snap: &mut WatchSnapshot,
+    state: &mut WatchState,
+) -> Result<(), AppError> {
+    let holds = filtered_holds(snap, state);
+    let Some(hold) = holds.get(state.selected[6]).copied() else {
+        state.set_toast("No hold selected");
+        return Ok(());
+    };
+    let hid = hold.id.clone();
+    let target = hold.target.clone();
+    let _ = engine.release_hold(Some("human"), Some("human"), &hid)?;
+    *snap = engine.watch_snapshot(200, 100)?;
+    state.last_refresh = Instant::now();
+    clamp_selection(snap, state);
+    state.set_toast(format!("Released hold `{hid}` ({target})"));
+    Ok(())
+}
+
 fn current_list_len(snap: &WatchSnapshot, state: &WatchState) -> usize {
     match state.tab {
         0 => filtered_sessions(snap, state).len(),
@@ -1163,6 +1232,7 @@ fn current_list_len(snap: &WatchSnapshot, state: &WatchState) -> usize {
         3 => filtered_threads(snap, state).len(),
         4 => filtered_proposals(snap, state).len(),
         5 => filtered_handoffs(snap, state).len(),
+        6 => filtered_holds(snap, state).len(),
         _ => 0,
     }
 }
@@ -1175,6 +1245,7 @@ fn clamp_selection(snap: &WatchSnapshot, state: &mut WatchState) {
         filtered_threads(snap, state).len(),
         filtered_proposals(snap, state).len(),
         filtered_handoffs(snap, state).len(),
+        filtered_holds(snap, state).len(),
     ];
     for (selected, len) in state.selected.iter_mut().zip(lens) {
         if len == 0 {
@@ -1206,6 +1277,7 @@ fn draw_ui(f: &mut Frame<'_>, snap: &WatchSnapshot, state: &WatchState, refresh_
         3 => render_conversations(f, chunks[2], snap, state),
         4 => render_proposals(f, chunks[2], snap, state),
         5 => render_handoffs_events(f, chunks[2], snap, state),
+        6 => render_holds_and_pools(f, chunks[2], snap, state),
         _ => {}
     }
 
@@ -1430,6 +1502,12 @@ fn render_tabs(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &Watc
             snap.proposals.len()
         ),
         format!("6 {} ({}p)", TAB_LABELS[5], pending_handoffs),
+        format!(
+            "7 {} ({}h/{}p)",
+            TAB_LABELS[6],
+            snap.holds.len(),
+            snap.shared_resources.len()
+        ),
     ];
 
     let mut spans = Vec::new();
@@ -1606,6 +1684,59 @@ fn render_overview(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &
                         .map(|o| short_agent_name(o, &snap.project_id))
                         .collect::<Vec<_>>()
                         .join(" + ")
+                ),
+                Style::default().fg(Color::Gray),
+            ),
+        ]));
+    }
+    for h in snap.holds.iter().take(4) {
+        urgent_lines.push(Line::from(vec![
+            Span::styled(
+                "[HOLD] ",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(truncate_line(&h.target, 28)),
+            Span::styled(
+                format!(
+                    " by {}: {}",
+                    short_agent_name(&h.holder, &snap.project_id),
+                    truncate_line(&h.reason, 36)
+                ),
+                Style::default().fg(Color::Gray),
+            ),
+        ]));
+    }
+    if snap.holds.len() > 4 {
+        urgent_lines.push(Line::from(Span::styled(
+            format!("  +{} more hold(s) in Tab 7", snap.holds.len() - 4),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    for sr in snap
+        .shared_resources
+        .iter()
+        .filter(|sr| !sr.holders.is_empty() || !sr.queue.is_empty())
+    {
+        urgent_lines.push(Line::from(vec![
+            Span::styled(
+                "[POOL] ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                "{} ({}/{}): ",
+                sr.resource,
+                sr.holders.len(),
+                sr.capacity
+            )),
+            Span::styled(
+                format!(
+                    "{} [q={}]",
+                    format_shared_pool_holders(sr, &snap.project_id),
+                    sr.queue.len()
                 ),
                 Style::default().fg(Color::Gray),
             ),
@@ -2559,6 +2690,177 @@ fn render_handoffs_events(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, s
     f.render_widget(event_table, rows[1]);
 }
 
+fn format_shared_pool_holders(sr: &SharedResourceSummary, viewer_project_id: &str) -> String {
+    if sr.holders.is_empty() {
+        return "none".to_string();
+    }
+    sr.holders
+        .iter()
+        .map(|h| {
+            let base = if h.project_id == viewer_project_id {
+                h.agent_id.clone()
+            } else {
+                format!("{}@{}", h.agent_id, h.project_id)
+            };
+            match h.intent.as_deref() {
+                Some(i) if !i.is_empty() => format!("{base} ({})", truncate_line(i, 28)),
+                _ => base,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn filtered_holds<'a>(snap: &'a WatchSnapshot, state: &WatchState) -> Vec<&'a Hold> {
+    snap.holds
+        .iter()
+        .filter(|h| {
+            matches_filter(
+                &state.filter_query,
+                &[&h.id, &h.target, &h.holder, &h.reason],
+            )
+        })
+        .collect()
+}
+
+fn render_holds_and_pools(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: &WatchState) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(area);
+
+    // Left pane: selectable Active Holds table.
+    let holds = filtered_holds(snap, state);
+    let hold_rows: Vec<Row> = holds
+        .iter()
+        .map(|h| {
+            let short_id: String = h.id.chars().take(10).collect();
+            let until = h.until_at.as_deref().unwrap_or("-");
+            Row::new(vec![
+                Cell::from(short_id),
+                Cell::from(truncate_line(&h.target, 26)),
+                Cell::from(short_agent_name(&h.holder, &snap.project_id)),
+                Cell::from(truncate_line(until, 16)),
+                Cell::from(truncate_line(&h.reason, 48)),
+            ])
+        })
+        .collect();
+    let mut table_state = TableState::default();
+    if !holds.is_empty() {
+        table_state.select(Some(state.selected[6].min(holds.len() - 1)));
+    }
+    let holds_table = Table::new(
+        hold_rows,
+        [
+            Constraint::Length(11),
+            Constraint::Length(27),
+            Constraint::Length(16),
+            Constraint::Length(17),
+            Constraint::Min(20),
+        ],
+    )
+    .header(
+        Row::new(vec!["ID", "Target", "Holder", "Until", "Reason"]).style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .row_highlight_style(SEL_STYLE)
+    .block(pane_block(format!(
+        "Active Holds ({}) — [x] release",
+        holds.len()
+    )));
+    f.render_stateful_widget(holds_table, cols[0], &mut table_state);
+
+    // Right pane: Shared Resource Pools & Local Resource Queues.
+    let mut pool_lines: Vec<Line<'_>> = Vec::new();
+    for sr in &snap.shared_resources {
+        pool_lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} ", sr.resource),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "[{}/{} held, {} waiting]",
+                    sr.holders.len(),
+                    sr.capacity,
+                    sr.queue.len()
+                ),
+                Style::default().fg(Color::Yellow),
+            ),
+        ]));
+        if sr.holders.is_empty() {
+            pool_lines.push(Line::from(Span::styled(
+                "  holders: none",
+                Style::default().fg(Color::Gray),
+            )));
+        } else {
+            for h in &sr.holders {
+                let owner = if h.project_id == snap.project_id {
+                    h.agent_id.clone()
+                } else {
+                    format!("{}@{}", h.agent_id, h.project_id)
+                };
+                let intent = h
+                    .intent
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|i| format!(" — {}", truncate_line(i, 40)))
+                    .unwrap_or_default();
+                pool_lines.push(Line::from(format!(
+                    "  holder: {owner} (exp {}){intent}",
+                    h.lease_expires_at
+                )));
+            }
+        }
+        for (idx, q) in sr.queue.iter().enumerate() {
+            let intent = q
+                .intent
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|i| format!(" ({})", truncate_line(i, 36)))
+                .unwrap_or_default();
+            pool_lines.push(Line::from(Span::styled(
+                format!("  queue #{}: {}{intent}", idx + 1, q.agent_id),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        pool_lines.push(Line::from(""));
+    }
+    if !snap.resource_queues.is_empty() {
+        pool_lines.push(Line::from(Span::styled(
+            "Local Resource Queues",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for q in &snap.resource_queues {
+            pool_lines.push(Line::from(format!(
+                "  {} — {} [{} cap={}]",
+                q.resource, q.agent_id, q.status, q.capacity
+            )));
+        }
+    }
+    if pool_lines.is_empty() {
+        pool_lines.push(Line::from(Span::styled(
+            "No shared resource pools or waiting queues.",
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    let pools_widget = Paragraph::new(pool_lines)
+        .wrap(Wrap { trim: false })
+        .block(pane_block(format!(
+            "Shared Pools ({}) & Queues ({})",
+            snap.shared_resources.len(),
+            snap.resource_queues.len()
+        )));
+    f.render_widget(pools_widget, cols[1]);
+}
+
 fn render_footer(f: &mut Frame<'_>, area: Rect, state: &WatchState) {
     let text = match &state.input_mode {
         InputMode::Filter => Line::from(vec![
@@ -2614,13 +2916,13 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, state: &WatchState) {
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        "  [1-6/Tab] view  [/] filter  [m] msg  [n] note  [r] refresh  [q] quit",
+                        "  [1-7/Tab] view  [/] filter  [m] msg  [n] note  [r] refresh  [q] quit",
                         Style::default().fg(Color::Gray),
                     ),
                 ])
             } else {
                 Line::from(vec![
-                    Span::styled(" [1-6/Tab]", Style::default().fg(Color::Cyan)),
+                    Span::styled(" [1-7/Tab]", Style::default().fg(Color::Cyan)),
                     Span::raw(" view "),
                     Span::styled("[↑↓/jk]", Style::default().fg(Color::Cyan)),
                     Span::raw(" sel "),
@@ -2636,6 +2938,8 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, state: &WatchState) {
                     Span::raw(" accept "),
                     Span::styled("[d]", Style::default().fg(Color::Cyan)),
                     Span::raw(" dismiss "),
+                    Span::styled("[x]", Style::default().fg(Color::Cyan)),
+                    Span::raw(" rel hold "),
                     Span::styled("[h]", Style::default().fg(Color::Cyan)),
                     Span::raw(" hist "),
                     Span::styled("[q]", Style::default().fg(Color::Cyan)),
@@ -3373,5 +3677,96 @@ mod tests {
         assert!(matches_filter("", &["alpha"]));
         assert!(matches_filter("PR38", &["T-1", "Fix pr38 ci"]));
         assert!(!matches_filter("missing", &["T-1", "Fix pr38 ci"]));
+    }
+
+    #[test]
+    fn test_render_snapshot_and_filter_holds_and_shared_pools() {
+        use crate::model::{BoardReport, ResourceQueueEntry, SharedResourceHolder};
+        let hold = Hold {
+            id: "01HOLDTEST0001".to_string(),
+            target: "src/lib.rs".to_string(),
+            holder: "alice".to_string(),
+            reason: "freeze before tag".to_string(),
+            until_at: Some("2026-12-30T00:00:00Z".to_string()),
+            status: "active".to_string(),
+            created_at: "2026-12-24T00:00:00Z".to_string(),
+            cleared_at: None,
+            cleared_by: None,
+            age: "1m".to_string(),
+        };
+        let pool = SharedResourceSummary {
+            resource: "resource:watch-gpu".to_string(),
+            capacity: 1,
+            holders: vec![SharedResourceHolder {
+                claim_id: "01CLM1".to_string(),
+                project_id: "proj-remote".to_string(),
+                agent_id: "bob".to_string(),
+                intent: Some("eval shard".to_string()),
+                lease_expires_at: "2026-12-24T01:00:00Z".to_string(),
+            }],
+            queue: vec![ResourceQueueEntry {
+                id: "01Q1".to_string(),
+                resource: "resource:watch-gpu".to_string(),
+                agent_id: "carol".to_string(),
+                capacity: 1,
+                intent: Some("next run".to_string()),
+                status: "waiting".to_string(),
+                created_at: "2026-12-24T00:05:00Z".to_string(),
+            }],
+        };
+        let snap = WatchSnapshot {
+            project_id: "proj-local".to_string(),
+            build_version: "0.7.0".to_string(),
+            mixed_builds_warning: None,
+            store_dir: "/tmp/store".to_string(),
+            repo_root: None,
+            branch: Some("main".to_string()),
+            latest_seq: 1,
+            sessions: Vec::new(),
+            claims: Vec::new(),
+            resource_queues: Vec::new(),
+            shared_resources: vec![pool],
+            holds: vec![hold],
+            tasks: Vec::new(),
+            board: BoardReport {
+                project_id: "proj-local".to_string(),
+                next_cursor: Some(1),
+                has_more: false,
+                total_matched: None,
+                total_open: 0,
+                unattended_count: 0,
+                counts: BTreeMap::new(),
+                columns: Vec::new(),
+            },
+            task_notes: BTreeMap::new(),
+            recent_actions: Vec::new(),
+            mcp_servers: Vec::new(),
+            missing_claude_hooks: Vec::new(),
+            facts: Vec::new(),
+            proposals: Vec::new(),
+            handoffs: Vec::new(),
+            messages: Vec::new(),
+            open_questions: Vec::new(),
+            recent_events: Vec::new(),
+            cursors: BTreeMap::new(),
+            unread_counts: BTreeMap::new(),
+            dirty_files: Vec::new(),
+            telemetry: crate::telemetry::TelemetrySummary::default(),
+        };
+
+        let md = render_snapshot_md(&snap);
+        assert!(md.contains("### Active Holds"), "{md}");
+        assert!(md.contains("freeze before tag"), "{md}");
+        assert!(md.contains("### Shared Resources"), "{md}");
+        assert!(md.contains("resource:watch-gpu"), "{md}");
+        assert!(md.contains("bob@proj-remote"), "{md}");
+
+        let mut st = WatchState::new();
+        st.filter_query = "freeze".to_string();
+        assert_eq!(filtered_holds(&snap, &st).len(), 1);
+        st.filter_query = "src/lib.rs".to_string();
+        assert_eq!(filtered_holds(&snap, &st).len(), 1);
+        st.filter_query = "unrelated".to_string();
+        assert!(filtered_holds(&snap, &st).is_empty());
     }
 }
