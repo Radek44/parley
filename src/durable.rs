@@ -137,6 +137,51 @@ fn slug_for_filename(input: &str) -> String {
     }
 }
 
+/// Record ids become file names, so only plain names are accepted.
+fn is_plain_record_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 220
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Writes `<repo_root>/.parley/<subdir>/<name>.md`. Refuses names that are not
+/// plain and any link on the way, so records always stay inside the repository.
+fn write_record_file(
+    repo_root: &Path,
+    subdir: &str,
+    name: &str,
+    content: &str,
+) -> Result<(String, PathBuf), AppError> {
+    if !is_plain_record_id(name) {
+        return Err(AppError::InvalidInput(format!(
+            "`{name}` can't be used as a record file name (letters, digits, `-`, `_` and `.` only)"
+        )));
+    }
+    let rel_path = format!(".parley/{subdir}/{name}.md");
+    for part in [
+        ".parley".to_string(),
+        format!(".parley/{subdir}"),
+        rel_path.clone(),
+    ] {
+        if is_link(&repo_root.join(&part)) {
+            return Err(AppError::InvalidInput(format!(
+                "`{part}` is a link; durable records are only written to real files and folders \
+                 inside the repository"
+            )));
+        }
+    }
+    let abs_path = repo_root.join(&rel_path);
+    atomic_write(&abs_path, content.as_bytes())?;
+    Ok((rel_path, abs_path))
+}
+
 fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
     let rest = raw
         .strip_prefix("---\n")
@@ -160,7 +205,7 @@ fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
 /// Scans `<repo_root>/.parley/{decisions,tasks,handoffs,proposals}/*.md` and ingests any new or modified files.
 pub fn ingest_durable(store: &Store, repo_root: &Path) -> Result<usize, AppError> {
     let durable_root = repo_root.join(".parley");
-    if !durable_root.is_dir() {
+    if is_link(&durable_root) || !durable_root.is_dir() {
         return Ok(0);
     }
     let mut count = 0usize;
@@ -172,12 +217,13 @@ pub fn ingest_durable(store: &Store, repo_root: &Path) -> Result<usize, AppError
         ("proposals", "proposal"),
     ] {
         let dir = durable_root.join(subdir);
-        if !dir.is_dir() {
+        if is_link(&dir) || !dir.is_dir() {
             continue;
         }
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok().map(|x| x.path()))
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+            .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
             .collect();
         entries.sort();
 
@@ -200,6 +246,9 @@ pub fn ingest_durable(store: &Store, repo_root: &Path) -> Result<usize, AppError
             match kind {
                 "decision" => {
                     if let Ok(fm) = serde_yaml::from_str::<DecisionFrontmatter>(yaml_str) {
+                        if !is_plain_record_id(&fm.id) {
+                            continue;
+                        }
                         let stmt = body.trim().to_string();
                         if !stmt.is_empty() {
                             store.record_fact(
@@ -283,6 +332,9 @@ pub fn ingest_durable(store: &Store, repo_root: &Path) -> Result<usize, AppError
                 }
                 "handoff" => {
                     if let Ok(fm) = serde_yaml::from_str::<HandoffFrontmatter>(yaml_str) {
+                        if !is_plain_record_id(&fm.id) {
+                            continue;
+                        }
                         let (summary, remaining, risks) = parse_handoff_sections(body);
                         if !summary.is_empty() {
                             store.create_handoff(
@@ -318,6 +370,9 @@ pub fn ingest_durable(store: &Store, repo_root: &Path) -> Result<usize, AppError
                 }
                 "proposal" => {
                     if let Ok(fm) = serde_yaml::from_str::<ProposalFrontmatter>(yaml_str) {
+                        if !is_plain_record_id(&fm.id) {
+                            continue;
+                        }
                         let prop = Proposal {
                             id: fm.id,
                             key: fm.key,
@@ -419,9 +474,7 @@ pub fn write_durable_fact(
     let content = format!("---\n{yaml}---\n{}\n", fact.statement);
 
     let slug = slug_for_filename(&fact.key);
-    let rel_path = format!(".parley/decisions/{slug}.md");
-    let abs_path = repo_root.join(&rel_path);
-    atomic_write(&abs_path, content.as_bytes())?;
+    let (rel_path, abs_path) = write_record_file(repo_root, "decisions", &slug, &content)?;
     store.set_durable_ingest_hash(&rel_path, &sha256_hex(content.as_bytes()))?;
     store.mark_durable("facts", &fact.id)?;
     Ok(abs_path)
@@ -468,9 +521,7 @@ pub fn write_durable_task(
     let content = format!("---\n{yaml}---\n{body}");
 
     let slug = slug_for_filename(&task.id);
-    let rel_path = format!(".parley/tasks/{slug}.md");
-    let abs_path = repo_root.join(&rel_path);
-    atomic_write(&abs_path, content.as_bytes())?;
+    let (rel_path, abs_path) = write_record_file(repo_root, "tasks", &slug, &content)?;
     store.set_durable_ingest_hash(&rel_path, &sha256_hex(content.as_bytes()))?;
     store.mark_durable("tasks", &task.id)?;
     Ok(abs_path)
@@ -512,9 +563,7 @@ pub fn write_durable_handoff(
     }
     let content = format!("---\n{yaml}---\n{body}");
 
-    let rel_path = format!(".parley/handoffs/{}.md", handoff.id);
-    let abs_path = repo_root.join(&rel_path);
-    atomic_write(&abs_path, content.as_bytes())?;
+    let (rel_path, abs_path) = write_record_file(repo_root, "handoffs", &handoff.id, &content)?;
     store.set_durable_ingest_hash(&rel_path, &sha256_hex(content.as_bytes()))?;
     store.mark_durable("handoffs", &handoff.id)?;
     Ok(abs_path)
@@ -547,9 +596,7 @@ pub fn write_durable_proposal(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("yaml serialize: {e}")))?;
     let content = format!("---\n{yaml}---\n{}\n", proposal.body);
 
-    let rel_path = format!(".parley/proposals/{}.md", proposal.id);
-    let abs_path = repo_root.join(&rel_path);
-    atomic_write(&abs_path, content.as_bytes())?;
+    let (rel_path, abs_path) = write_record_file(repo_root, "proposals", &proposal.id, &content)?;
     store.set_durable_ingest_hash(&rel_path, &sha256_hex(content.as_bytes()))?;
     store.mark_durable("proposals", &proposal.id)?;
     Ok(abs_path)

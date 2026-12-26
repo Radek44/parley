@@ -1584,7 +1584,7 @@ fn test_upgrade_notify_reaches_left_and_expired_sessions_directly() {
 #[test]
 fn test_upgrade_notify_20_finished_workers_single_live_server_dry_run_and_cap() {
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let dir = TempDir::new().unwrap();
     let repo_pb = init_plain_repo(&dir);

@@ -2949,7 +2949,7 @@ fn test_http_mcp_origin_and_host_guard() {
 fn test_sweep_version_guard_outdated_mcp_warning_and_sweeper_build_events() {
     use rusqlite::Connection;
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let dir = TempDir::new().unwrap();
     let repo = dir.path();
