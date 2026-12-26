@@ -1084,10 +1084,11 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             let store = cli.store.as_deref();
             let agent = cli.agent.as_deref();
             let harness = cli.harness.as_deref();
-            let out = match args.sub {
+            let starting = matches!(args.sub, HookSubcommand::SessionStart { .. });
+            let result = match args.sub {
                 HookSubcommand::SessionStart { ack, no_ack } => {
                     let do_ack = ack && !no_ack;
-                    crate::hook::run_hook_session_start(cwd, store, agent, harness, do_ack)?
+                    crate::hook::run_hook_session_start(cwd, store, agent, harness, do_ack)
                 }
                 HookSubcommand::PreEdit { file, block } => {
                     // An explicit `--file` is a manual call: leave stdin alone.
@@ -1104,18 +1105,18 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                         file.as_deref(),
                         block,
                         &input,
-                    )?
+                    )
                 }
                 HookSubcommand::PreTool => {
                     let input = crate::hook::HookInput::from_stdin();
-                    crate::hook::run_hook_pre_tool(cwd, store, agent, harness, &input)?
+                    crate::hook::run_hook_pre_tool(cwd, store, agent, harness, &input)
                 }
                 HookSubcommand::Stop => {
                     let input = crate::hook::HookInput::from_stdin();
-                    crate::hook::run_hook_stop(cwd, store, agent, harness, &input)?
+                    crate::hook::run_hook_stop(cwd, store, agent, harness, &input)
                 }
                 HookSubcommand::SessionEnd => {
-                    crate::hook::run_hook_session_end(cwd, store, agent, harness)?
+                    crate::hook::run_hook_session_end(cwd, store, agent, harness)
                 }
                 HookSubcommand::Notification {
                     notification_type,
@@ -1127,9 +1128,23 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     harness,
                     notification_type.as_deref(),
                     reason.as_deref(),
-                )?,
+                ),
             };
-            return Ok(out);
+            // A hook that can't do its job must not stop the agent's: only a conflict
+            // that strict mode reports on purpose may block.
+            return match result {
+                Err(err) if !matches!(err, AppError::StrictConflict { .. }) => {
+                    eprintln!("parley hook skipped: {err}");
+                    Ok(if starting {
+                        "_parley warning: hooks are skipped here because of an error. \
+                         Run `parley status` to see it._\n"
+                            .to_string()
+                    } else {
+                        String::new()
+                    })
+                }
+                other => other,
+            };
         }
         Commands::Watch(ref args) if args.all => {
             if args.once {

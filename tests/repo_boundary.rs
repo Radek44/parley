@@ -267,3 +267,101 @@ fn test_turning_parley_off_in_one_clone_leaves_the_shared_store_alone() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(fact_values(&one), ["kept"]);
 }
+
+const UNFINISHED_MERGE: &str = "<<<<<<< HEAD\ntoken_budget = 1\n=======\n>>>>>>> other\n";
+
+/// Runs every hook the way Claude Code does and returns what SessionStart printed.
+fn assert_hooks_step_aside(repo: &Path) -> String {
+    let file = repo.join("README.md");
+    let edit = serde_json::json!({
+        "session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Edit",
+        "tool_input": { "file_path": file }
+    });
+    let plain = serde_json::json!({ "session_id": "s1" });
+    let mut first = String::new();
+    for (name, payload) in [
+        ("session-start", &plain),
+        ("pre-edit", &edit),
+        ("pre-tool", &edit),
+        ("stop", &plain),
+        ("notification", &plain),
+        ("session-end", &plain),
+    ] {
+        let args = ["hook", name, "--harness", "claude-code"];
+        let (code, out, err) = run_hook_with_payload(repo, &args, payload);
+        assert_eq!(code, 0, "{name}: {err}");
+        if name == "session-start" {
+            first = out;
+        } else {
+            assert_eq!(out, "", "{name}");
+        }
+    }
+    first
+}
+
+#[test]
+fn test_hooks_step_aside_when_a_config_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+    let good = std::fs::read_to_string(repo.join(".parley/config.toml")).ok();
+
+    repo_config(&repo, UNFINISHED_MERGE);
+    let shown = assert_hooks_step_aside(&repo);
+    assert!(shown.contains("parley status"), "{shown}");
+    let (code, _, err) = run_parley(&repo, &["status"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("config.toml"), "{err}");
+
+    match good {
+        Some(text) => repo_config(&repo, &text),
+        None => std::fs::remove_file(repo.join(".parley/config.toml")).unwrap(),
+    }
+    let user = write_user_config(UNFINISHED_MERGE);
+    let shown = assert_hooks_step_aside(&repo);
+    assert!(shown.contains("parley status"), "{shown}");
+    let (code, _, err) = run_parley(&repo, &["status"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains(user.to_str().unwrap()), "{err}");
+}
+
+#[test]
+fn test_enable_and_disable_work_when_a_config_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+    repo_config(&repo, UNFINISHED_MERGE);
+    write_user_config(UNFINISHED_MERGE);
+    for command in ["disable", "enable", "disable"] {
+        let (code, _, err) = run_parley(&repo, &[command]);
+        assert_eq!(code, 0, "{command}: {err}");
+    }
+    // Turned off means silent, whatever state the files are in.
+    assert_eq!(assert_hooks_step_aside(&repo), "");
+}
+
+#[test]
+fn test_unknown_hook_names_do_not_block() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["hook", "from-a-newer-version"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("from-a-newer-version"), "{err}");
+    let (code, _, _) = run_parley(&repo, &["--agent", "al", "hook", "stop", "--new-flag"]);
+    assert_eq!(code, 0);
+    assert_eq!(run_parley(&repo, &["no-such-command"]).0, 2);
+    assert_eq!(run_parley(&repo, &["msg", "--no-such-flag", "hook"]).0, 2);
+}
+
+#[test]
+fn test_docs_can_be_added_at_the_end_of_a_generated_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    assert_eq!(run_parley(&repo, &["init", "--durable"]).0, 0);
+    let path = repo.join(".parley/config.toml");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("\n[[docs]]\npath = \"docs/GUIDE.md\"\nsummary = \"How we work\"\n");
+    std::fs::write(&path, text).unwrap();
+    let (code, _, err) = run_parley(&repo, &["status"]);
+    assert_eq!(code, 0, "{err}");
+}
