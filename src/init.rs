@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::error::AppError;
 use crate::git::GitContext;
-use crate::store::{derive_project_id, resolve_store_dir, Store};
+use crate::store::{derive_project_id, resolve_local_store_dir, resolve_store_dir, Store};
 use crate::util::atomic_write;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -102,14 +102,13 @@ pub fn resolve_enablement(
     store_override: Option<&Path>,
 ) -> Result<Enablement, AppError> {
     let repo_root = git.map(|g| g.repo_root.as_path());
-    let cfg = Config::load(repo_root)?;
-    let root = git.map(|g| g.worktree_root.as_path()).unwrap_or(cwd);
-    let project_id = derive_project_id(&cfg, git, root);
-    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, &project_id, None);
+    let cfg = load_config_or_default(cwd, git);
+    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, None);
+    let marker_dir = resolve_local_store_dir(store_override, cwd, git);
 
-    let reason = if store_dir.join(DISABLED_MARKER).exists() {
+    let reason = if marker_dir.join(DISABLED_MARKER).exists() {
         "disabled_marker"
-    } else if store_dir.join(ENABLED_MARKER).exists() {
+    } else if marker_dir.join(ENABLED_MARKER).exists() {
         "enabled_marker"
     } else if repo_root.is_some_and(|r| r.join(".parley").join("config.toml").is_file()) {
         "durable_config"
@@ -123,26 +122,31 @@ pub fn resolve_enablement(
     })
 }
 
-/// `parley enable` / `parley disable`: toggles only the store markers (no scaffolding).
+/// The config if it can be read, otherwise the defaults. For steps that have to work with an
+/// unreadable config, such as switching parley off.
+fn load_config_or_default(cwd: &Path, git: Option<&GitContext>) -> Config {
+    Config::load(git.map_or(cwd, |g| &g.repo_root), git).unwrap_or_default()
+}
+
+/// `parley enable` / `parley disable`: toggles only this clone's markers (no scaffolding).
+/// Doesn't depend on either config file being readable.
 pub fn set_enabled(
     cwd: &Path,
     git: Option<&GitContext>,
     store_override: Option<&Path>,
     enabled: bool,
 ) -> Result<Enablement, AppError> {
-    let current = resolve_enablement(cwd, git, store_override)?;
-    let store_dir = Path::new(&current.store_dir);
-    std::fs::create_dir_all(store_dir)?;
+    let marker_dir = resolve_local_store_dir(store_override, cwd, git);
+    std::fs::create_dir_all(&marker_dir)?;
     let (add, remove) = if enabled {
         (ENABLED_MARKER, DISABLED_MARKER)
     } else {
         (DISABLED_MARKER, ENABLED_MARKER)
     };
-    remove_if_exists(&store_dir.join(remove))?;
-    atomic_write(&store_dir.join(add), b"")?;
+    remove_if_exists(&marker_dir.join(remove))?;
+    atomic_write(&marker_dir.join(add), b"")?;
     if !enabled {
-        let repo_root = git.map(|g| g.repo_root.as_path());
-        let cfg = Config::load(repo_root)?;
+        let cfg = load_config_or_default(cwd, git);
         let root = git.map(|g| g.worktree_root.as_path()).unwrap_or(cwd);
         let project_id = derive_project_id(&cfg, git, root);
         crate::registry::remove_registry_entry(None, &project_id);
@@ -164,13 +168,19 @@ pub fn run_init(
     opts: &InitOptions,
 ) -> Result<InitReport, AppError> {
     let root = git.map(|g| g.worktree_root.as_path()).unwrap_or(cwd);
-    let cfg = Config::load(git.map(|g| g.repo_root.as_path()))?;
+    let cfg = if opts.uninstall {
+        load_config_or_default(cwd, git)
+    } else {
+        Config::load(git.map_or(cwd, |g| &g.repo_root), git)?
+    };
     let project_id = derive_project_id(&cfg, git, root);
-    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, &project_id, None);
+    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, None);
+    let marker_dir = resolve_local_store_dir(store_override, cwd, git);
     let mut actions = Vec::new();
 
     if opts.uninstall {
-        uninstall_managed(root, git, &store_dir, opts, &mut actions)?;
+        let shared_store = cfg.shared_store.is_some().then_some(store_dir.as_path());
+        uninstall_managed(root, git, &marker_dir, shared_store, opts, &mut actions)?;
         return Ok(InitReport {
             dry_run: opts.dry_run,
             uninstall: true,
@@ -182,8 +192,8 @@ pub fn run_init(
     if !opts.dry_run {
         let store = Store::open(&store_dir, cfg)?;
         let _ = store.set_meta("project_id", &project_id);
-        remove_if_exists(&store_dir.join(DISABLED_MARKER))?;
-        atomic_write(&store_dir.join(ENABLED_MARKER), b"")?;
+        remove_if_exists(&marker_dir.join(DISABLED_MARKER))?;
+        atomic_write(&marker_dir.join(ENABLED_MARKER), b"")?;
     }
     actions.push(format!("initialize live store at {}", store_dir.display()));
     actions.push("mark repository parley-enabled".to_string());
@@ -254,7 +264,8 @@ pub fn run_init(
 fn uninstall_managed(
     root: &Path,
     git: Option<&GitContext>,
-    store_dir: &Path,
+    local_store_dir: &Path,
+    shared_store: Option<&Path>,
     opts: &InitOptions,
     actions: &mut Vec<String>,
 ) -> Result<(), AppError> {
@@ -309,18 +320,24 @@ fn uninstall_managed(
             }
             actions.push(format!("purge durable directory {}", durable.display()));
         }
-        if store_dir.exists() {
+        if local_store_dir.exists() {
             if !opts.dry_run {
-                let _ = std::fs::remove_dir_all(store_dir);
+                let _ = std::fs::remove_dir_all(local_store_dir);
             }
-            actions.push(format!("purge live store {}", store_dir.display()));
+            actions.push(format!("purge live store {}", local_store_dir.display()));
         }
-    } else if store_dir.exists() {
+        if let Some(shared) = shared_store {
+            actions.push(format!(
+                "keep shared store {} (other clones may use it)",
+                shared.display()
+            ));
+        }
+    } else if local_store_dir.exists() || shared_store.is_some() {
         // The store survives, so mark it disabled; a committed `.parley/config.toml`
         // would otherwise keep auto-joining agents into a repo parley was removed from.
         if !opts.dry_run {
-            remove_if_exists(&store_dir.join(ENABLED_MARKER))?;
-            atomic_write(&store_dir.join(DISABLED_MARKER), b"")?;
+            remove_if_exists(&local_store_dir.join(ENABLED_MARKER))?;
+            atomic_write(&local_store_dir.join(DISABLED_MARKER), b"")?;
         }
         actions.push("mark repository parley-disabled".to_string());
     }

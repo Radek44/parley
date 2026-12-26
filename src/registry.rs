@@ -3,7 +3,7 @@ use crate::git::detect_git_context;
 use crate::model::StoppedPeerSummary;
 #[cfg(not(test))]
 use crate::store::resolve_home_dir;
-use crate::store::{derive_project_id, resolve_store_dir};
+use crate::store::{derive_project_id, resolve_existing_store_dir, resolve_store_dir};
 use crate::util::{atomic_write, fmt_ts, format_relative_age, now_utc, parse_ts};
 use chrono::Duration;
 use rusqlite::{Connection, OpenFlags};
@@ -145,11 +145,23 @@ pub fn remove_registry_entry(home_override: Option<&Path>, project_id: &str) {
 }
 
 fn is_entry_enabled(repo_root: &Path, store_dir: &Path) -> bool {
-    if store_dir.join(crate::init::DISABLED_MARKER).exists() {
-        return false;
-    }
-    store_dir.join(crate::init::ENABLED_MARKER).exists()
-        || repo_root.join(".parley").join("config.toml").is_file()
+    let marker_in = |dir: &Path| {
+        if dir.join(crate::init::DISABLED_MARKER).exists() {
+            Some(false)
+        } else if dir.join(crate::init::ENABLED_MARKER).exists() {
+            Some(true)
+        } else {
+            None
+        }
+    };
+    // A clone that uses a shared store keeps its markers in its own store folder.
+    marker_in(store_dir)
+        .or_else(|| {
+            let git = detect_git_context(repo_root)?;
+            marker_in(&git.common_dir.join("parley"))
+        })
+        .or_else(|| marker_in(&repo_root.join(".parley").join("local")))
+        .unwrap_or_else(|| repo_root.join(".parley").join("config.toml").is_file())
 }
 
 fn refresh_entry_read_only(entry: &mut RegistryEntry) -> Vec<StoppedPeerSummary> {
@@ -168,8 +180,6 @@ fn refresh_entry_read_only(entry: &mut RegistryEntry) -> Vec<StoppedPeerSummary>
         return Vec::new();
     };
     let now = now_utc();
-    let cfg = crate::config::Config::load(Some(Path::new(&entry.repo_root))).unwrap_or_default();
-    let _grace = Duration::seconds(cfg.leases.stale_grace_seconds);
     if let Ok(mut stmt) =
         conn.prepare("SELECT lease_expires_at FROM sessions WHERE status = 'active'")
     {
@@ -258,12 +268,16 @@ fn probe_and_insert_dir(
         return;
     }
     let repo_root = git.as_ref().map(|g| g.repo_root.as_path()).unwrap_or(dir);
-    let cfg = Config::load(Some(repo_root)).unwrap_or_default();
+    let cfg = Config::load(repo_root, git.as_ref()).unwrap_or_default();
     let project_id = derive_project_id(&cfg, git.as_ref(), repo_root);
     if map.contains_key(&project_id) {
         return;
     }
-    let store_dir = if let Some(ref g) = git {
+    let shared = resolve_existing_store_dir(None, dir, git.as_ref(), &cfg, None)
+        .filter(|_| cfg.shared_store.is_some());
+    let store_dir = if let Some(shared) = shared {
+        shared
+    } else if let Some(ref g) = git {
         let candidate = g.common_dir.join("parley");
         if candidate.join("state.db").is_file() || candidate.join("enabled").is_file() {
             candidate
@@ -271,7 +285,7 @@ fn probe_and_insert_dir(
             g.worktree_root.join(".parley").join("local")
         }
     } else {
-        resolve_store_dir(None, dir, None, &cfg, &project_id, None)
+        resolve_store_dir(None, dir, None, &cfg, None)
     };
     if !is_entry_enabled(repo_root, &store_dir) {
         return;

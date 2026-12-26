@@ -183,7 +183,7 @@ fn test_project_id_and_shared_sibling_clones() {
     std::fs::create_dir_all(&clone_a).unwrap();
     std::fs::create_dir_all(&clone_b).unwrap();
 
-    // Clone A uses HTTPS origin + shared storage mode.
+    // Clone A uses an HTTPS origin.
     git(&clone_a, &["init", "-b", "main"]);
     git(
         &clone_a,
@@ -194,14 +194,7 @@ fn test_project_id_and_shared_sibling_clones() {
             "https://github.com/Acme/DemoRepo.git",
         ],
     );
-    std::fs::create_dir_all(clone_a.join(".parley")).unwrap();
-    std::fs::write(
-        clone_a.join(".parley/config.toml"),
-        "schema_version = 2\n\n[storage]\nmode = \"shared\"\n",
-    )
-    .unwrap();
-
-    // Clone B uses SSH origin + shared storage mode (no shared .git dir!).
+    // Clone B uses an SSH origin (no shared .git dir!).
     git(&clone_b, &["init", "-b", "main"]);
     git(
         &clone_b,
@@ -212,10 +205,16 @@ fn test_project_id_and_shared_sibling_clones() {
             "git@github.com:acme/demorepo.git",
         ],
     );
-    std::fs::create_dir_all(clone_b.join(".parley")).unwrap();
+
+    // The user joins both clones to one store in their own config.
+    std::fs::create_dir_all(fake_home.join(".parley")).unwrap();
     std::fs::write(
-        clone_b.join(".parley/config.toml"),
-        "schema_version = 2\n\n[storage]\nmode = \"shared\"\n",
+        fake_home.join(".parley/config.toml"),
+        format!(
+            "[shared_stores]\n{:?} = \"demorepo\"\n{:?} = \"demorepo\"\n",
+            clone_a.to_str().unwrap(),
+            clone_b.to_str().unwrap()
+        ),
     )
     .unwrap();
 
@@ -258,7 +257,7 @@ fn test_project_id_and_shared_sibling_clones() {
     );
     let brief_b: Value = serde_json::from_slice(&out_b.stdout).unwrap();
     let proj_id = brief_b["project_id"].as_str().unwrap();
-    assert!(proj_id.starts_with("demorepo-"), "proj_id={proj_id}");
+    assert_eq!(proj_id, "demorepo");
     assert_eq!(brief_b["facts"][0]["key"], "shared.rule");
     assert!(fake_home
         .join(format!(".local/share/parley/projects/{proj_id}/state.db"))

@@ -1,7 +1,9 @@
 use crate::brief::format_brief_markdown;
+use crate::config::Config;
 use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
 use crate::init::{resolve_enablement, DISABLED_MARKER, ENABLED_MARKER};
+use crate::store::resolve_existing_store_dir;
 use crate::telemetry::TelemetryRecord;
 use crate::util::{estimate_tokens, normalize_repo_path, now_utc, parse_ts};
 use crate::Engine;
@@ -29,7 +31,13 @@ pub(crate) fn is_parley_enabled_without_creating(
                 return Ok((false, sd.join("state.db").is_file()));
             }
             let enabled = sd.join(ENABLED_MARKER).exists() || has_local_cfg;
-            return Ok((enabled, sd.join("state.db").is_file()));
+            let has_db = sd.join("state.db").is_file()
+                || (enabled && {
+                    let root = git.map_or(cwd, |g| &g.repo_root);
+                    let cfg = Config::load(root, git).unwrap_or_default();
+                    resolve_existing_store_dir(None, cwd, git, &cfg, None).is_some()
+                });
+            return Ok((enabled, has_db));
         }
     }
 
@@ -68,7 +76,11 @@ pub fn run_hook_session_start(
         ack,
         None,
     )?;
-    let out = format_brief_markdown(&brief);
+    let mut out = format_brief_markdown(&brief);
+    // On stdout because Claude Code doesn't show stderr of a hook that succeeds.
+    for warning in &engine.config.warnings {
+        out.push_str(&format!("\n_parley warning: {warning}_\n"));
+    }
     engine.record_telemetry(TelemetryRecord::from_brief(
         "hook",
         "hook.session_start",

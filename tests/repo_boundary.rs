@@ -118,3 +118,152 @@ fn test_record_files_stay_in_the_repo_when_folders_are_links() {
         proposal_md("P-1")
     );
 }
+
+const KEY_SHAPED: &str = "Found AKIAIOSFODNN7EXAMPLE in env";
+
+fn repo_config(repo: &Path, contents: &str) {
+    write(&repo.join(".parley/config.toml"), contents);
+}
+
+fn record_fact(repo: &Path, key: &str, value: &str) -> (i32, String) {
+    let (code, _, err) = run_parley(repo, &["fact", key, value, "--agent", "al"]);
+    (code, err)
+}
+
+fn fact_values(repo: &Path) -> Vec<String> {
+    let args = ["--format", "json", "--agent", "bo", "brief"];
+    let (code, out, err) = run_parley(repo, &args);
+    assert_eq!(code, 0, "stderr={err}");
+    let brief: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let facts = brief["facts"].as_array().unwrap();
+    facts
+        .iter()
+        .map(|f| f["statement"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A second clone of the same project, next to the first one.
+fn clone_of(repo: &Path, name: &str) -> std::path::PathBuf {
+    let parent = repo.parent().unwrap();
+    git(parent, &["clone", "-q", repo.to_str().unwrap(), name]);
+    parent.join(name)
+}
+
+#[test]
+fn test_stricter_secret_scan_wins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let off = "[security]\nscan_secrets = false\n";
+    let warn = "[security]\nsecret_action = \"warn\"\n";
+    let reject = "[security]\nsecret_action = \"reject\"\n";
+
+    // (repository file, user file, expected exit code)
+    let cases = [
+        ("", "", 4),
+        (off, "", 4),
+        (warn, "", 4),
+        ("", off, 0),
+        ("", warn, 0),
+        (off, off, 0),
+        (off, reject, 4),
+        (reject, off, 4),
+    ];
+    for (i, (in_repo, in_user, expected)) in cases.into_iter().enumerate() {
+        repo_config(&repo, in_repo);
+        write_user_config(in_user);
+        let (code, err) = record_fact(&repo, &format!("k{i}"), KEY_SHAPED);
+        assert_eq!(code, expected, "repo={in_repo:?} user={in_user:?}: {err}");
+    }
+
+    repo_config(&repo, off);
+    write_user_config("");
+    let (_, err) = record_fact(&repo, "plain", "text");
+    assert!(err.contains("~/.parley/config.toml"), "{err}");
+}
+
+#[test]
+fn test_shared_pools_come_from_the_user_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let claim = ["claim", "resource:gpu", "--agent", "al"];
+    let pool = |store: &str| {
+        format!("[shared_resources.\"resource:gpu\"]\nstore = {store:?}\ncapacity = 1\n")
+    };
+
+    repo_config(&repo, &pool("../elsewhere/pool"));
+    let payload = serde_json::json!({ "session_id": "s1", "source": "startup" });
+    let (code, out, _) = run_hook_with_payload(&repo, &["hook", "session-start"], &payload);
+    assert_eq!(code, 0);
+    assert!(out.contains("[shared_resources]"), "{out}");
+    let (code, _, err) = run_parley(&repo, &claim);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("[shared_resources]"), "{err}");
+    assert!(!tmp.path().join("elsewhere").exists());
+    assert!(status_json(&repo)["shared_resources"].is_null());
+
+    // In the user's file, a relative path starts at the folder of that file.
+    let user_file = write_user_config(&pool("pools/gpu"));
+    let (code, _, err) = run_parley(&repo, &["claim", "resource:gpu", "--agent", "bo"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(user_file.with_file_name("pools").join("gpu").exists());
+    assert_eq!(
+        status_json(&repo)["shared_resources"][0]["resource"],
+        "resource:gpu"
+    );
+}
+
+#[test]
+fn test_clones_share_a_store_only_when_the_user_lists_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let one = init_plain_repo(&tmp);
+    let two = clone_of(&one, "two");
+    let asks = "project_id = \"team\"\n\n[storage]\nmode = \"shared\"\n";
+    repo_config(&one, asks);
+    repo_config(&two, asks);
+
+    write_user_config(&format!("[shared_stores]\n{:?} = \"team\"\n", one));
+    assert_eq!(record_fact(&one, "rule", "from one").0, 0);
+    let (code, err) = record_fact(&two, "rule", "from two");
+    assert_eq!(code, 0);
+    assert!(err.contains("[shared_stores]"), "{err}");
+    assert_eq!(fact_values(&one), ["from one"]);
+    assert_eq!(fact_values(&two), ["from two"]);
+
+    write_user_config(&format!(
+        "[shared_stores]\n{one:?} = \"team\"\n{two:?} = \"team\"\n"
+    ));
+    assert_eq!(fact_values(&two), ["from one"]);
+
+    // A linked worktree belongs to its clone.
+    let tree = tmp.path().join("tree");
+    git(&two, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+    assert_eq!(fact_values(&tree), ["from one"]);
+}
+
+#[test]
+fn test_turning_parley_off_in_one_clone_leaves_the_shared_store_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let one = init_plain_repo(&tmp);
+    let two = clone_of(&one, "two");
+    write_user_config(&format!(
+        "[shared_stores]\n{one:?} = \"team\"\n{two:?} = \"team\"\n"
+    ));
+    for repo in [&one, &two] {
+        let (code, _, err) = run_parley(repo, &["init"]);
+        assert_eq!(code, 0, "{err}");
+    }
+    assert_eq!(record_fact(&one, "rule", "kept").0, 0);
+    let session_start = |repo: &Path| {
+        let payload = serde_json::json!({ "session_id": "s1", "source": "startup" });
+        run_hook_with_payload(repo, &["hook", "session-start"], &payload).1
+    };
+
+    let (code, _, err) = run_parley(&two, &["disable"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(session_start(&two).trim(), "");
+    assert!(session_start(&one).contains("kept"));
+
+    let (code, _, err) = run_parley(&two, &["init", "--uninstall", "--purge"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(fact_values(&one), ["kept"]);
+}

@@ -4922,17 +4922,11 @@ fn test_watch_once_renders_standalone_holds_and_shared_pools() {
         git(dir, &["commit", "-m", name]);
         let (code, _, err) = run_parley(dir, &["init"]);
         assert_eq!(code, 0, "init {name} stderr={err}");
-        let cfg_path = dir.join(".parley").join("config.toml");
-        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &cfg_path,
-            format!(
-                "[shared_resources.\"resource:watch-gpu\"]\nstore = {:?}\ncapacity = 1\n",
-                pool_db.to_string_lossy().as_ref()
-            ),
-        )
-        .unwrap();
     }
+    write_user_config(&format!(
+        "[shared_resources.\"resource:watch-gpu\"]\nstore = {:?}\ncapacity = 1\n",
+        pool_db.to_string_lossy().as_ref()
+    ));
 
     assert_eq!(
         run_parley(

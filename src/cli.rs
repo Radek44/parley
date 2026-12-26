@@ -1060,7 +1060,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         }
         Commands::Stats(ref args) if args.all => {
             let since_iso = crate::telemetry::parse_since_window(args.since.as_deref())?;
-            let cfg = crate::config::Config::load(Some(cwd)).unwrap_or_default();
+            let cfg = crate::config::Config::load(cwd, None).unwrap_or_default();
             let report = crate::telemetry::summarize_all_projects(
                 cwd,
                 args.home.as_deref(),
@@ -1166,19 +1166,13 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         Commands::Log(args) => {
             let cwd_abs = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
             let git = crate::git::detect_git_context(&cwd_abs);
-            let repo_root = git.as_ref().map(|g| g.repo_root.as_path());
-            let config = crate::config::Config::load(repo_root)?;
-            let project_id = crate::store::derive_project_id(
-                &config,
-                git.as_ref(),
-                repo_root.unwrap_or(&cwd_abs),
-            );
+            let root = git.as_ref().map_or(cwd_abs.as_path(), |g| &g.repo_root);
+            let config = crate::config::Config::load(root, git.as_ref())?;
             let store_dir = crate::store::resolve_existing_store_dir(
                 cli.store.as_deref(),
                 &cwd_abs,
                 git.as_ref(),
                 &config,
-                &project_id,
                 None,
             );
             let events = match store_dir {
@@ -1218,6 +1212,9 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
     }
 
     let engine = Engine::open_for_cli(cwd, cli.store.as_deref())?;
+    for warning in &engine.config.warnings {
+        eprintln!("warning: {warning}");
+    }
     let agent = cli.agent.as_deref();
     let harness = cli.harness.as_deref();
 

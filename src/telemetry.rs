@@ -607,7 +607,7 @@ pub fn summarize_all_projects(
     for p in projects {
         let root_path = Path::new(&p.repo_root);
         let store_path = Path::new(&p.store_dir);
-        let cfg = Config::load(Some(root_path)).unwrap_or_default();
+        let cfg = Config::load(root_path, None).unwrap_or_default();
         let summary = summarize_store_read_only(
             store_path,
             Some(&p.project_id),
