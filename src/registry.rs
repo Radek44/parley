@@ -1,7 +1,9 @@
 use crate::config::Config;
 use crate::git::detect_git_context;
 use crate::model::StoppedPeerSummary;
-use crate::store::{derive_project_id, resolve_home_dir, resolve_store_dir};
+#[cfg(not(test))]
+use crate::store::resolve_home_dir;
+use crate::store::{derive_project_id, resolve_store_dir};
 use crate::util::{atomic_write, fmt_ts, format_relative_age, now_utc, parse_ts};
 use chrono::Duration;
 use rusqlite::{Connection, OpenFlags};
@@ -51,6 +53,24 @@ pub fn resolve_registry_home(home_override: Option<&Path>) -> Option<PathBuf> {
     if let Some(h) = home_override {
         return Some(h.to_path_buf());
     }
+    #[cfg(test)]
+    return Some(unit_test_home());
+    #[cfg(not(test))]
+    registry_home_from_env()
+}
+
+/// Unit tests run inside this process, so they get a scratch home instead of the
+/// contributor's own.
+#[cfg(test)]
+fn unit_test_home() -> PathBuf {
+    thread_local! {
+        static HOME: tempfile::TempDir = tempfile::TempDir::new().expect("create scratch home");
+    }
+    HOME.with(|home| home.path().to_path_buf())
+}
+
+#[cfg(not(test))]
+fn registry_home_from_env() -> Option<PathBuf> {
     if let Ok(env_home) = std::env::var("PARLEY_HOME") {
         let trimmed = env_home.trim();
         if !trimmed.is_empty() {

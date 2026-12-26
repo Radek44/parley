@@ -543,7 +543,7 @@ fn test_claim_lane_owner_warning_and_inbox_hint() {
     assert!(lw[0].as_str().unwrap().contains("T-RENDER"));
 
     // MCP mutating call as mcp-agent surfaces `inbox_hint` for the unread @mcp-agent message.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")

@@ -220,7 +220,7 @@ fn test_project_id_and_shared_sibling_clones() {
     .unwrap();
 
     // Record a fact in clone_a using HOME=fake_home.
-    let out_a = Command::new(bin())
+    let out_a = parley_command()
         .current_dir(&clone_a)
         .env("HOME", &fake_home)
         .env_remove("PARLEY_AGENT_ID")
@@ -243,7 +243,7 @@ fn test_project_id_and_shared_sibling_clones() {
     );
 
     // Brief from clone_b sees the exact same project_id and the fact from clone_a.
-    let out_b = Command::new(bin())
+    let out_b = parley_command()
         .current_dir(&clone_b)
         .env("HOME", &fake_home)
         .env_remove("PARLEY_AGENT_ID")
@@ -499,7 +499,7 @@ fn test_registry_and_discover_child_repos() {
     assert!(!projects.iter().any(|p| p["repo_root"] == canon_b));
 
     // Spawn MCP server at parent (outside any git repo) with isolated PARLEY_HOME.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&parent)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -666,7 +666,7 @@ scope = ["src/other/**"]
 
     // Drive Claude Code MCP session: initialize, tools/list, full brief, empty delta brief,
     // conflicting claim, 1s wait timeout, and handoff accept.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -1159,7 +1159,7 @@ fn test_build_version_stamp_schema_version_and_mixed_build_warnings() {
     assert_eq!(run_parley(&repo, &["init"]).0, 0);
 
     // 2. MCP `initialize` `serverInfo.version` uses build_version() / PARLEY_BUILD_ID.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -1445,7 +1445,7 @@ fn test_upgrade_notify_reaches_left_and_expired_sessions_directly() {
     std::thread::sleep(std::time::Duration::from_millis(2100));
 
     // 3. Spawn a long-lived stdio MCP server on old build 0.5.1 and keep it alive during `upgrade`.
-    let mut mcp_child = Command::new(bin())
+    let mut mcp_child = parley_command()
         .current_dir(repo)
         .args(["--agent", "mcp-old", "mcp", "--no-auto-upgrade"])
         .env("PARLEY_BUILD_ID", "0.5.1 (old11111)")
@@ -1609,7 +1609,7 @@ fn test_upgrade_notify_20_finished_workers_single_live_server_dry_run_and_cap() 
 
     // 2. Start MCP server before `parley enable` so `initialize` does not auto-join, then enable
     //    the repo and call `tools/list`: `mcp_servers` row must have `last_agent_id = null`.
-    let mut mcp_child = Command::new(bin())
+    let mut mcp_child = parley_command()
         .current_dir(repo)
         .args(["mcp", "--no-auto-upgrade"])
         .env("PARLEY_BUILD_ID", "0.5.2 (build-n)")
@@ -2203,5 +2203,22 @@ fn test_stopped_sessions_successor_inference_replaces_orphans_and_stale_cursor()
             .iter()
             .any(|w| w["kind"] == "stale_cursor"),
         "expected stale_cursor reality warning: {worker_brief}"
+    );
+}
+
+#[test]
+fn test_suite_uses_a_scratch_home() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["join"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert_ne!(
+        Some(test_home().into_os_string()),
+        std::env::var_os("HOME"),
+        "tests must not run in the contributor's home"
+    );
+    assert!(
+        test_home().join(".parley/registry.json").exists(),
+        "the registry belongs in the scratch home of the test"
     );
 }
