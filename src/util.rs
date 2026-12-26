@@ -53,6 +53,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 /// Atomically writes `bytes` to `path` via a sibling temporary file + rename.
+/// An existing file keeps its permissions; a link at `path` is replaced.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -60,12 +61,81 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp_name = format!(".{file_name}.{}.tmp", new_ulid());
     let tmp_path = path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, bytes)?;
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
+    let permissions = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions());
+    let written = write_new_file(&tmp_path, bytes, permissions)
+        .and_then(|()| std::fs::rename(&tmp_path, path));
+    if written.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
     }
+    written
+}
+
+/// Like [`atomic_write`], but a link at `path` stays and its target is written.
+pub fn atomic_write_through_links(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut target = path.to_path_buf();
+    for _ in 0..40 {
+        if !is_link(&target) {
+            return atomic_write(&target, bytes);
+        }
+        let next = std::fs::read_link(&target)?;
+        target = target.parent().unwrap_or(Path::new("")).join(next);
+    }
+    Err(std::io::Error::other(format!(
+        "too many links at {}",
+        path.display()
+    )))
+}
+
+pub fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Creates `path` with `permissions` from the start, so that the contents of a
+/// private file are never readable for others, not even for a moment.
+fn write_new_file(
+    path: &Path,
+    bytes: &[u8],
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(p) = &permissions {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(p.mode() & 0o777);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    // The umask can take bits away when a file is created
+    #[cfg(unix)]
+    if let Some(p) = permissions {
+        file.set_permissions(p)?;
+    }
+    #[cfg(not(unix))]
+    let _ = permissions;
     Ok(())
+}
+
+/// True when writing to `path` changes something in the folder `root` itself:
+/// no link on the way leads out of it, into its `.git` folder or nowhere.
+pub fn stays_inside(root: &Path, path: &Path) -> bool {
+    let Some(existing) = path
+        .ancestors()
+        .find(|p| std::fs::symlink_metadata(p).is_ok())
+    else {
+        return false;
+    };
+    let (Ok(root), Ok(target)) = (root.canonicalize(), existing.canonicalize()) else {
+        return false;
+    };
+    target.strip_prefix(&root).is_ok_and(|rel| {
+        !rel.components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    })
 }
 
 /// Returns true when `target` is a virtual claim (`resource:<slug>`, `lane:<slug>`, or `action:<key>`).

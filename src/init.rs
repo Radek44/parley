@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::error::AppError;
 use crate::git::GitContext;
 use crate::store::{derive_project_id, resolve_local_store_dir, resolve_store_dir, Store};
-use crate::util::atomic_write;
+use crate::util::{atomic_write, atomic_write_through_links, stays_inside};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -189,6 +189,8 @@ pub fn run_init(
         });
     }
 
+    check_init_targets(root, opts)?;
+
     if !opts.dry_run {
         let store = Store::open(&store_dir, cfg)?;
         let _ = store.set_meta("project_id", &project_id);
@@ -224,7 +226,7 @@ pub fn run_init(
         if !cfg_path.exists() {
             let default_toml = Config::default().to_toml_pretty()?;
             if !opts.dry_run {
-                atomic_write(&cfg_path, default_toml.as_bytes())?;
+                atomic_write_through_links(&cfg_path, default_toml.as_bytes())?;
             }
             actions.push(format!("write default config {}", cfg_path.display()));
         }
@@ -238,7 +240,7 @@ pub fn run_init(
             .join("parley")
             .join("SKILL.md");
         if !opts.dry_run {
-            atomic_write(&skill_path, SKILL_MD.as_bytes())?;
+            atomic_write_through_links(&skill_path, SKILL_MD.as_bytes())?;
         }
         actions.push(format!("write portable skill {}", skill_path.display()));
     }
@@ -261,6 +263,52 @@ pub fn run_init(
     })
 }
 
+/// Refuses, before anything is written, when a file that `init` would write in
+/// the repository is a link to somewhere else.
+fn check_init_targets(root: &Path, opts: &InitOptions) -> Result<(), AppError> {
+    let mut targets = vec!["AGENTS.md", ".mcp.json"];
+    if opts.hooks || root.join("CLAUDE.md").is_file() {
+        targets.push("CLAUDE.md");
+    }
+    if opts.hooks {
+        targets.push(".claude/settings.json");
+    }
+    if opts.skill {
+        targets.push(".agents/skills/parley/SKILL.md");
+    }
+    if opts.durable {
+        targets.extend([
+            ".gitignore",
+            ".parley/config.toml",
+            ".parley/decisions",
+            ".parley/tasks",
+            ".parley/handoffs",
+            ".parley/proposals",
+        ]);
+    }
+    for name in targets {
+        if !stays_inside(root, &root.join(name)) {
+            return Err(AppError::InvalidInput(format!(
+                "`{name}` is a link that leads out of this repository, so `parley init` changed \
+                 nothing. Replace the link with a regular file or folder and try again."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether uninstall may change `path`; notes the files it leaves alone.
+fn may_change(root: &Path, path: &Path, actions: &mut Vec<String>) -> bool {
+    let inside = stays_inside(root, path);
+    if !inside {
+        actions.push(format!(
+            "skipped {}: a link leads out of this repository",
+            path.display()
+        ));
+    }
+    inside
+}
+
 fn uninstall_managed(
     root: &Path,
     git: Option<&GitContext>,
@@ -271,18 +319,18 @@ fn uninstall_managed(
 ) -> Result<(), AppError> {
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let path = root.join(name);
-        if path.is_file() {
+        if path.is_file() && may_change(root, &path, actions) {
             remove_marker_block(&path, opts.dry_run, actions)?;
         }
     }
 
     let mcp_json = root.join(".mcp.json");
-    if mcp_json.is_file() {
+    if mcp_json.is_file() && may_change(root, &mcp_json, actions) {
         remove_mcp_entry(&mcp_json, opts.dry_run, actions)?;
     }
 
     let claude_settings = root.join(".claude").join("settings.json");
-    if claude_settings.is_file() {
+    if claude_settings.is_file() && may_change(root, &claude_settings, actions) {
         remove_claude_hooks(&claude_settings, opts.dry_run, actions)?;
     }
 
@@ -291,7 +339,7 @@ fn uninstall_managed(
         .join("skills")
         .join("parley")
         .join("SKILL.md");
-    if skill_path.is_file() {
+    if skill_path.is_file() && may_change(root, &skill_path, actions) {
         if !opts.dry_run {
             let _ = std::fs::remove_file(&skill_path);
         }
@@ -337,7 +385,7 @@ fn uninstall_managed(
         // would otherwise keep auto-joining agents into a repo parley was removed from.
         if !opts.dry_run {
             remove_if_exists(&local_store_dir.join(ENABLED_MARKER))?;
-            atomic_write(&local_store_dir.join(DISABLED_MARKER), b"")?;
+            atomic_write_through_links(&local_store_dir.join(DISABLED_MARKER), b"")?;
         }
         actions.push("mark repository parley-disabled".to_string());
     }
@@ -379,7 +427,7 @@ pub(crate) fn upsert_marker_file(
 
     if updated != existing {
         if !dry_run {
-            atomic_write(path, updated.as_bytes())?;
+            atomic_write_through_links(path, updated.as_bytes())?;
         }
         actions.push(format!("update managed block in {}", path.display()));
     }
@@ -404,7 +452,7 @@ pub(crate) fn remove_marker_block(
                 (false, false) => format!("{before}\n\n{after}\n"),
             };
             if !dry_run {
-                atomic_write(path, updated.as_bytes())?;
+                atomic_write_through_links(path, updated.as_bytes())?;
             }
             actions.push(format!("remove managed block from {}", path.display()));
         }
@@ -441,7 +489,7 @@ fn upsert_mcp_json(path: &Path, dry_run: bool, actions: &mut Vec<String>) -> Res
         if !dry_run {
             let out = serde_json::to_string_pretty(&root_val)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-            atomic_write(path, format!("{out}\n").as_bytes())?;
+            atomic_write_through_links(path, format!("{out}\n").as_bytes())?;
         }
         actions.push(format!(
             "configure `parley` MCP server in {}",
@@ -464,7 +512,7 @@ fn remove_mcp_entry(path: &Path, dry_run: bool, actions: &mut Vec<String>) -> Re
             if !dry_run {
                 let out = serde_json::to_string_pretty(&root_val)
                     .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-                atomic_write(path, format!("{out}\n").as_bytes())?;
+                atomic_write_through_links(path, format!("{out}\n").as_bytes())?;
             }
             actions.push(format!("remove `parley` from {}", path.display()));
         }
@@ -513,7 +561,7 @@ fn upsert_claude_hooks(
         if !dry_run {
             let out = serde_json::to_string_pretty(&root_val)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-            atomic_write(path, format!("{out}\n").as_bytes())?;
+            atomic_write_through_links(path, format!("{out}\n").as_bytes())?;
         }
         actions.push(format!("configure Claude Code hooks in {}", path.display()));
     }
@@ -605,7 +653,7 @@ pub(crate) fn remove_claude_hooks(
         if !dry_run {
             let out = serde_json::to_string_pretty(&root_val)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-            atomic_write(path, format!("{out}\n").as_bytes())?;
+            atomic_write_through_links(path, format!("{out}\n").as_bytes())?;
         }
         actions.push(format!("remove Claude Code hooks from {}", path.display()));
     }
@@ -628,7 +676,7 @@ fn install_git_hook(
         }
     }
     if !dry_run {
-        atomic_write(hook_path, PRE_COMMIT_SCRIPT.as_bytes())?;
+        atomic_write_through_links(hook_path, PRE_COMMIT_SCRIPT.as_bytes())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -667,7 +715,7 @@ fn ensure_gitignore_line(
         format!("{existing}\n{line}\n")
     };
     if !dry_run {
-        atomic_write(&path, updated.as_bytes())?;
+        atomic_write_through_links(&path, updated.as_bytes())?;
     }
     actions.push(format!("add `{line}` to {}", path.display()));
     Ok(())

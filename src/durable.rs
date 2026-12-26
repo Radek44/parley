@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::model::{Fact, FactEvidence, Handoff, Proposal, ProposalVote, Task, VerifiedCommand};
 use crate::security::guard_text;
 use crate::store::{FactRecordRequest, HandoffCreateRequest, Store, TaskUpsertRequest};
-use crate::util::atomic_write;
+use crate::util::{atomic_write, is_link};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -145,10 +145,6 @@ fn is_plain_record_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-fn is_link(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// Writes `<repo_root>/.parley/<subdir>/<name>.md`. Refuses names that are not

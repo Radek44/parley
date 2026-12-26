@@ -365,3 +365,161 @@ fn test_docs_can_be_added_at_the_end_of_a_generated_config() {
     let (code, _, err) = run_parley(&repo, &["status"]);
     assert_eq!(code, 0, "{err}");
 }
+
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .file_type()
+        .is_symlink()
+}
+
+#[cfg(unix)]
+#[test]
+fn test_setup_keeps_permissions_and_links() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let dotfiles = tmp.path().join("dotfiles");
+    let private = [
+        (home.join(".claude.json"), "{}\n", 0o600),
+        (home.join(".claude/settings.json"), "{}\n", 0o600),
+        (home.join(".codex/config.toml"), "model = \"m\"\n", 0o640),
+        (home.join(".cursor/mcp.json"), "{}\n", 0o664),
+    ];
+    for (path, contents, mode) in &private {
+        write(path, contents);
+        set_mode(path, *mode);
+    }
+    // One link to a file that exists, one to a file that doesn't exist yet
+    write(&dotfiles.join("claude.md"), "# Mine\n");
+    symlink("../../dotfiles/claude.md", home.join(".claude/CLAUDE.md")).unwrap();
+    symlink(dotfiles.join("codex.md"), home.join(".codex/AGENTS.md")).unwrap();
+
+    let home_arg = home.to_str().unwrap();
+    for extra in [&[][..], &["--uninstall"][..]] {
+        let mut args = vec![
+            "setup", "--claude", "--codex", "--cursor", "--home", home_arg,
+        ];
+        args.extend(["--no-install-bin", "--bin-path", "/usr/local/bin/parley"]);
+        args.extend(extra);
+        let (code, _, err) = run_parley(tmp.path(), &args);
+        assert_eq!(code, 0, "{err}");
+        for (path, contents, mode) in &private {
+            assert_eq!(mode_of(path), *mode, "{}", path.display());
+            if extra.is_empty() {
+                let now = std::fs::read_to_string(path).unwrap();
+                assert_ne!(&now, contents, "{}", path.display());
+            }
+        }
+        assert!(is_link(&home.join(".claude/CLAUDE.md")));
+        assert!(is_link(&home.join(".codex/AGENTS.md")));
+        let mine = std::fs::read_to_string(dotfiles.join("claude.md")).unwrap();
+        assert!(mine.starts_with("# Mine\n"));
+        assert_eq!(mine.contains("parley:start"), extra.is_empty());
+        let codex = std::fs::read_to_string(dotfiles.join("codex.md")).unwrap();
+        assert_eq!(codex.contains("parley:start"), extra.is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_keeps_permissions_and_links_inside_the_repo() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    write(&repo.join("docs/agents.md"), "# Agents\n");
+    symlink("docs/agents.md", repo.join("AGENTS.md")).unwrap();
+    symlink("AGENTS.md", repo.join("CLAUDE.md")).unwrap();
+    write(&repo.join(".claude/settings.json"), "{}\n");
+    set_mode(&repo.join(".claude/settings.json"), 0o600);
+
+    let (code, _, err) = run_parley(&repo, &["init", "--hooks", "--skill"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(is_link(&repo.join("AGENTS.md")) && is_link(&repo.join("CLAUDE.md")));
+    let text = std::fs::read_to_string(repo.join("docs/agents.md")).unwrap();
+    assert!(text.starts_with("# Agents\n"));
+    assert_eq!(text.matches("parley:start").count(), 1);
+    assert_eq!(mode_of(&repo.join(".claude/settings.json")), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_writes_only_inside_the_repo() {
+    use std::os::unix::fs::symlink;
+    let cases = [
+        ("AGENTS.md", "file"),
+        ("CLAUDE.md", "file"),
+        (".mcp.json", "file"),
+        (".mcp.json", "missing"),
+        (".gitignore", "file"),
+        (".claude", "folder"),
+        (".agents", "folder"),
+        (".parley", "folder"),
+        ("AGENTS.md", "git"),
+    ];
+    for (name, kind) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = init_plain_repo(&tmp);
+        let outside = tmp.path().join("outside");
+        write(&outside.join("file"), "{}\n");
+        std::fs::create_dir_all(outside.join("folder")).unwrap();
+        let _ = std::fs::remove_file(repo.join(name));
+        let target = match kind {
+            "git" => repo.join(".git/config"),
+            other => outside.join(other),
+        };
+        let before = std::fs::read(&target).ok();
+        symlink(&target, repo.join(name)).unwrap();
+
+        let args = ["init", "--hooks", "--skill", "--durable"];
+        let (code, _, err) = run_parley(&repo, &args);
+        assert_eq!(code, 2, "{name} -> {kind}: {err}");
+        assert!(err.contains(name), "{name} -> {kind}: {err}");
+        assert!(is_link(&repo.join(name)));
+        assert_eq!(std::fs::read(&target).ok(), before, "{name} -> {kind}");
+        let in_folder = std::fs::read_dir(outside.join("folder")).unwrap().count();
+        assert_eq!(in_folder, 0, "{name} -> {kind}");
+        // Refused before anything else was written
+        assert!(!repo.join(".agents/skills").exists(), "{name} -> {kind}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_uninstall_leaves_files_outside_the_repo_alone() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["init", "--skill"]);
+    assert_eq!(code, 0, "{err}");
+
+    let outside = tmp.path().join("outside");
+    let agents = std::fs::read_to_string(repo.join("AGENTS.md")).unwrap();
+    write(&outside.join("agents.md"), &agents);
+    std::fs::remove_file(repo.join("AGENTS.md")).unwrap();
+    symlink(outside.join("agents.md"), repo.join("AGENTS.md")).unwrap();
+    std::fs::rename(repo.join(".agents"), outside.join("dot-agents")).unwrap();
+    symlink(outside.join("dot-agents"), repo.join(".agents")).unwrap();
+
+    let (code, out, err) = run_parley(&repo, &["init", "--uninstall"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("skipped"), "{out}");
+    let left = std::fs::read_to_string(outside.join("agents.md")).unwrap();
+    assert_eq!(left, agents);
+    assert!(outside.join("dot-agents/skills/parley/SKILL.md").is_file());
+    let mcp = std::fs::read_to_string(repo.join(".mcp.json")).unwrap_or_default();
+    assert!(!mcp.contains("parley"), "{mcp}");
+}
