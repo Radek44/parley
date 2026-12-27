@@ -20,7 +20,7 @@ impl Store {
             let current = parse_ts(&cur_exp_str).unwrap_or(now);
             let new_exp = current.max(candidate);
             self.conn.execute(
-                "UPDATE claims SET lease_expires_at = ?1, status = 'active' WHERE id = ?2",
+                "UPDATE claims SET lease_expires_at = ?1, status = 'active' WHERE id = ?2 AND status IN ('active', 'stale')",
                 params![fmt_ts(new_exp), id],
             )?;
         }
@@ -65,6 +65,7 @@ impl Store {
         renew_claims: bool,
         observer: Option<bool>,
     ) -> Result<Session, AppError> {
+        self.in_write_tx(|| {
         let now = now_utc();
         self.sweep_leases(now)?;
 
@@ -272,6 +273,7 @@ impl Store {
             last_seen_at: now_str,
             lease_expires_at: exp_str,
         })
+        })
     }
 
     pub fn leave_session(&self, agent_id: &str, summary: Option<&str>) -> Result<usize, AppError> {
@@ -308,9 +310,8 @@ impl Store {
         let next_status = if final_stop { "stopped" } else { "left" };
         let returning_int: i64 = i64::from(!final_stop);
         let stopped_at = final_stop.then(|| now_str.clone());
-        self.conn.execute_batch("SAVEPOINT sp_leave;")?;
-        let mut released_globs: Vec<String> = Vec::new();
-        let res = (|| -> Result<usize, AppError> {
+        self.in_write_tx(|| {
+            let mut released_globs: Vec<String> = Vec::new();
             let released = if keep_claims {
                 0
             } else {
@@ -374,21 +375,9 @@ impl Store {
                     "stop_reason": stop_reason,
                 }),
             )?;
+            let _ = self.notify_next_resource_waiters(&released_globs);
             Ok(released)
-        })();
-        match res {
-            Ok(released) => {
-                self.conn.execute_batch("RELEASE SAVEPOINT sp_leave;")?;
-                let _ = self.notify_next_resource_waiters(&released_globs);
-                Ok(released)
-            }
-            Err(err) => {
-                let _ = self
-                    .conn
-                    .execute_batch("ROLLBACK TO SAVEPOINT sp_leave; RELEASE SAVEPOINT sp_leave;");
-                Err(err)
-            }
-        }
+        })
     }
 
     pub fn get_session(&self, agent_id: &str) -> Result<Option<Session>, AppError> {

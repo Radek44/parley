@@ -38,7 +38,7 @@ fn slugify(input: &str, max_len: usize) -> String {
     }
 }
 
-fn short_hash(input: &str, len: usize) -> String {
+pub(crate) fn short_hash(input: &str, len: usize) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     let hex_str = hex::encode(hasher.finalize());
@@ -101,11 +101,79 @@ pub fn detect_harness_from_env() -> Option<String> {
     None
 }
 
+/// Claude Code tells hooks and shell commands its process id since this version. Without it
+/// they can't be matched with the window's MCP server, so older versions share one identity.
+const CLAUDE_WINDOW_VERSION: [u32; 3] = [2, 1, 214];
+
+/// The Claude Code window a call comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    pub pid: u32,
+    pub session: String,
+    /// Told by the window's MCP server, which knows only the session it was started with.
+    pub from_server: bool,
+}
+
+impl Window {
+    fn session_from_env() -> Option<String> {
+        std::env::var("CLAUDE_CODE_SESSION_ID")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// The window of a hook or shell command.
+    pub fn from_env() -> Option<Self> {
+        let pid = std::env::var("CLAUDE_PID").ok()?.trim().parse().ok()?;
+        Some(Self {
+            pid,
+            session: Self::session_from_env()?,
+            from_server: false,
+        })
+    }
+
+    /// The window that started this stdio MCP server, from the `clientInfo` it introduced
+    /// itself with. `CLAUDE_PID` does not count here: a server gets it only by inheritance,
+    /// from a window further up.
+    pub fn from_mcp_client(name: &str, version: &str) -> Option<Self> {
+        if harness_from_client_name(name).as_deref() != Some("claude-code") {
+            return None;
+        }
+        let numbers: Vec<u32> = version
+            .split(['.', '-', '+'])
+            .map_while(|part| part.parse().ok())
+            .collect();
+        if numbers.len() >= 3 && numbers[..3] < CLAUDE_WINDOW_VERSION[..] {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            Some(Self {
+                pid: std::os::unix::process::parent_id(),
+                session: Self::session_from_env()?,
+                from_server: true,
+            })
+        }
+        #[cfg(not(unix))]
+        None
+    }
+}
+
+/// Names one checkout and harness: the file name of its persisted identity.
+pub fn identity_scope(harness: &str, worktree: &Path) -> String {
+    let wt_canon = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    let wt_hash = short_hash(&wt_canon.to_string_lossy(), 8);
+    format!("{wt_hash}-{}", normalize_harness(Some(harness)))
+}
+
 /// Resolves `agent_id` following the precedence in `docs/HARNESS_INTEGRATION.md`:
 /// 1. Explicit `--agent` / `agent_id`
 /// 2. `PARLEY_AGENT_ID` env var
 /// 3. Persisted identity file `<store_dir>/identities/<worktree_hash>-<harness>.json`
 /// 4. Deterministic fallback `<harness>-<worktree_slug>-<short_hash>` (persisted on first use)
+///
+/// This is one id per checkout and harness. `Engine::identity` gives further windows of the
+/// same harness an id of their own.
 pub fn resolve_agent_id(
     explicit: Option<&str>,
     harness: &str,
@@ -125,7 +193,6 @@ pub fn resolve_agent_id(
     let norm_harness = normalize_harness(Some(harness));
     let wt_canon = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
     let wt_str = wt_canon.to_string_lossy().into_owned();
-    let wt_hash = short_hash(&wt_str, 8);
     let wt_slug = wt_canon
         .file_name()
         .and_then(|s| s.to_str())
@@ -134,7 +201,7 @@ pub fn resolve_agent_id(
 
     let id_file = store_dir
         .join("identities")
-        .join(format!("{wt_hash}-{norm_harness}.json"));
+        .join(format!("{}.json", identity_scope(&norm_harness, &wt_canon)));
 
     if id_file.is_file() {
         if let Ok(raw) = std::fs::read_to_string(&id_file) {

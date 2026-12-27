@@ -221,7 +221,60 @@ impl Store {
             }
         }
 
+        // Walks the worktree, so it runs before the store is locked.
+        let mut unmatched_warnings = Vec::new();
+        if mode == "exclusive" {
+            if let Some(root) = repo_root {
+                for g in &norm_globs {
+                    if !is_virtual_target(g) && !is_url(g) && !glob_matches_repo_path(root, g) {
+                        unmatched_warnings.push(format!(
+                            "exclusive glob `{g}` matched no existing path in the worktree"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let decide = |req| {
+            self.decide_claim(
+                req,
+                mode,
+                norm_globs,
+                protected_warnings,
+                unmatched_warnings,
+                repo_root,
+            )
+        };
+        if req.check_only {
+            return decide(req);
+        }
+        // The look at who holds what and the save are one step: whoever comes second sees
+        // the first one's claim. A refusal is an outcome too, and keeps what was recorded
+        // on the way (such as the note to the holder of a hold).
+        self.in_write_tx(|| match decide(req) {
+            Err(err @ (AppError::InvalidInput(_) | AppError::StrictConflict { .. })) => {
+                Ok(Err(err))
+            }
+            Err(err) => Err(err),
+            Ok(res) => Ok(Ok(res)),
+        })?
+    }
+
+    /// Decides on a validated claim request and saves the outcome. Callers other than a
+    /// dry run hold the write lock.
+    fn decide_claim(
+        &self,
+        req: ClaimAcquireRequest,
+        mode: String,
+        norm_globs: Vec<String>,
+        protected_warnings: Vec<String>,
+        unmatched_warnings: Vec<String>,
+        repo_root: Option<&Path>,
+    ) -> Result<ClaimAcquireResult, AppError> {
         let now = now_utc();
+        // A lease that ran out since the last sweep ends here for good. Otherwise its
+        // owner could renew it after someone else got the claim.
+        self.last_swept_ms.set(None);
         self.sweep_leases(now)?;
 
         let expired_external_advisories = self.collect_expired_external_advisories(
@@ -296,24 +349,14 @@ impl Store {
                     .to_string(),
             );
         }
-        if mode == "exclusive" {
-            if let Some(root) = repo_root {
-                for g in &norm_globs {
-                    if !is_virtual_target(g) && !is_url(g) && !glob_matches_repo_path(root, g) {
-                        warnings.push(format!(
-                            "exclusive glob `{g}` matched no existing path in the worktree"
-                        ));
-                    }
-                }
-            }
-        }
+        warnings.extend(unmatched_warnings);
         let strict = req.strict || self.config.claims.is_strict();
         let has_blocking = conflicts
             .iter()
             .any(|c| c.owner_status == "active" && (c.mode == "exclusive" || mode == "exclusive"));
 
         if let Some(cap) = req.capacity {
-            if !(req.force || has_blocking) {
+            if !(req.force || strict && has_blocking) {
                 let active_claims = self.list_claims(false)?;
                 let mut effective_cap = cap;
                 let mut full_res: Option<(String, u32, usize)> = None;
@@ -852,6 +895,7 @@ impl Store {
         release_all: bool,
         repo_root: Option<&Path>,
     ) -> Result<Vec<String>, AppError> {
+        self.in_write_tx(|| {
         let active = self.list_claims(false)?;
         let mut norm_targets = Vec::new();
         if let Some(gs) = globs {
@@ -906,6 +950,7 @@ impl Store {
         }
         let _ = self.notify_next_resource_waiters(&released_globs);
         Ok(released_ids)
+        })
     }
 
     /// Releases exactly one active claim of `agent_id`, named by its id. Other claims of
@@ -915,26 +960,30 @@ impl Store {
         agent_id: &str,
         claim_id: &str,
     ) -> Result<Vec<String>, AppError> {
-        let claim = self
-            .get_claim(claim_id)?
-            .filter(|c| c.agent_id == agent_id && matches!(c.status.as_str(), "active" | "stale"))
-            .ok_or_else(|| {
-                AppError::InvalidInput(format!(
-                    "claim `{claim_id}` is not an active claim of yours"
-                ))
-            })?;
-        self.conn.execute(
-            "UPDATE claims SET status = 'released', ended_at = ?2, ended_by = ?3 WHERE id = ?1",
-            params![claim.id, fmt_ts(now_utc()), agent_id],
-        )?;
-        self.append_event(
-            agent_id,
-            "claim.released",
-            Some(&claim.id),
-            &serde_json::json!({ "globs": claim.globs }),
-        )?;
-        let _ = self.notify_next_resource_waiters(&claim.globs);
-        Ok(vec![claim.id])
+        self.in_write_tx(|| {
+            let claim = self
+                .get_claim(claim_id)?
+                .filter(|c| {
+                    c.agent_id == agent_id && matches!(c.status.as_str(), "active" | "stale")
+                })
+                .ok_or_else(|| {
+                    AppError::InvalidInput(format!(
+                        "claim `{claim_id}` is not an active claim of yours"
+                    ))
+                })?;
+            self.conn.execute(
+                "UPDATE claims SET status = 'released', ended_at = ?2, ended_by = ?3 WHERE id = ?1",
+                params![claim.id, fmt_ts(now_utc()), agent_id],
+            )?;
+            self.append_event(
+                agent_id,
+                "claim.released",
+                Some(&claim.id),
+                &serde_json::json!({ "globs": claim.globs }),
+            )?;
+            let _ = self.notify_next_resource_waiters(&claim.globs);
+            Ok(vec![claim.id])
+        })
     }
 
     fn enqueue_resource_waiter(
@@ -949,7 +998,7 @@ impl Store {
             .query_row(
                 "SELECT id, resource, agent_id, capacity, intent, status, created_at \
                  FROM resource_queues WHERE resource = ?1 AND agent_id = ?2 AND status = 'waiting' \
-                 ORDER BY created_at ASC, id ASC LIMIT 1",
+                 ORDER BY rowid ASC LIMIT 1",
                 params![resource, agent_id],
                 |row| {
                     let cap_i: i64 = row.get(3)?;
@@ -1001,7 +1050,7 @@ impl Store {
         };
 
         let mut stmt = self.conn.prepare(
-            "SELECT id FROM resource_queues WHERE resource = ?1 AND status = 'waiting' ORDER BY created_at ASC, id ASC",
+            "SELECT id FROM resource_queues WHERE resource = ?1 AND status = 'waiting' ORDER BY rowid ASC",
         )?;
         let ids: Vec<String> = stmt
             .query_map(params![resource], |row| row.get(0))?
@@ -1020,7 +1069,7 @@ impl Store {
     ) -> Result<Vec<ResourceQueueEntry>, AppError> {
         let sql = if waiting_only {
             "SELECT id, resource, agent_id, capacity, intent, status, created_at \
-             FROM resource_queues WHERE status = 'waiting' ORDER BY resource ASC, created_at ASC, id ASC"
+             FROM resource_queues WHERE status = 'waiting' ORDER BY resource ASC, rowid ASC"
         } else {
             "SELECT id, resource, agent_id, capacity, intent, status, created_at \
              FROM resource_queues ORDER BY created_at DESC LIMIT 100"
@@ -1054,7 +1103,7 @@ impl Store {
                 .query_row(
                     "SELECT id, resource, agent_id, capacity, intent, status, created_at \
                      FROM resource_queues WHERE resource = ?1 AND status = 'waiting' \
-                     ORDER BY created_at ASC, id ASC LIMIT 1",
+                     ORDER BY rowid ASC LIMIT 1",
                     params![g],
                     |row| {
                         let cap_i: i64 = row.get(3)?;
@@ -1230,6 +1279,7 @@ impl Store {
         timeout_seconds: Option<i64>,
         repo_root: Option<&Path>,
     ) -> Result<ClaimReleaseRequest, AppError> {
+        self.in_write_tx(|| {
         let claim = self
             .get_claim(claim_id)?
             .ok_or_else(|| AppError::InvalidInput(format!("unknown claim `{claim_id}`")))?;
@@ -1327,6 +1377,7 @@ impl Store {
             created_at,
             expires_at,
         })
+        })
     }
 
     pub fn release_claim_part(
@@ -1336,6 +1387,7 @@ impl Store {
         globs: Vec<String>,
         repo_root: Option<&Path>,
     ) -> Result<Claim, AppError> {
+        self.in_write_tx(|| {
         let claim = self
             .get_claim(claim_id)?
             .ok_or_else(|| AppError::InvalidInput(format!("unknown claim `{claim_id}`")))?;
@@ -1406,6 +1458,7 @@ impl Store {
 
         self.get_claim(claim_id)?
             .ok_or_else(|| AppError::Internal(anyhow::anyhow!("claim disappeared after carve")))
+        })
     }
 
     fn get_release_request(&self, req_id: &str) -> Result<Option<ClaimReleaseRequest>, AppError> {
@@ -1441,35 +1494,37 @@ impl Store {
         req_id: &str,
         repo_root: Option<&Path>,
     ) -> Result<(ClaimReleaseRequest, Claim), AppError> {
-        let mut req = self
-            .get_release_request(req_id)?
-            .ok_or_else(|| AppError::InvalidInput(format!("unknown release request `{req_id}`")))?;
-        if req.owner != owner {
-            return Err(AppError::InvalidInput(format!(
-                "release request `{req_id}` belongs to owner `{}`, not `{owner}`",
-                req.owner
-            )));
-        }
-        if req.status != "pending" {
-            return Err(AppError::InvalidInput(format!(
-                "release request `{req_id}` is already `{}`",
-                req.status
-            )));
-        }
-        let updated_claim =
-            self.release_claim_part(owner, &req.claim_id, req.globs.clone(), repo_root)?;
-        self.conn.execute(
-            "UPDATE claim_release_requests SET status = 'accepted' WHERE id = ?1",
-            params![req_id],
-        )?;
-        self.append_event(
-            owner,
-            "claim.release_accepted",
-            Some(req_id),
-            &serde_json::json!({ "claim_id": req.claim_id, "globs": req.globs }),
-        )?;
-        req.status = "accepted".to_string();
-        Ok((req, updated_claim))
+        self.in_write_tx(|| {
+            let mut req = self.get_release_request(req_id)?.ok_or_else(|| {
+                AppError::InvalidInput(format!("unknown release request `{req_id}`"))
+            })?;
+            if req.owner != owner {
+                return Err(AppError::InvalidInput(format!(
+                    "release request `{req_id}` belongs to owner `{}`, not `{owner}`",
+                    req.owner
+                )));
+            }
+            if req.status != "pending" {
+                return Err(AppError::InvalidInput(format!(
+                    "release request `{req_id}` is already `{}`",
+                    req.status
+                )));
+            }
+            let updated_claim =
+                self.release_claim_part(owner, &req.claim_id, req.globs.clone(), repo_root)?;
+            self.conn.execute(
+                "UPDATE claim_release_requests SET status = 'accepted' WHERE id = ?1",
+                params![req_id],
+            )?;
+            self.append_event(
+                owner,
+                "claim.release_accepted",
+                Some(req_id),
+                &serde_json::json!({ "claim_id": req.claim_id, "globs": req.globs }),
+            )?;
+            req.status = "accepted".to_string();
+            Ok((req, updated_claim))
+        })
     }
 
     pub fn decline_claim_release(
@@ -1478,62 +1533,64 @@ impl Store {
         req_id: &str,
         reason: Option<&str>,
     ) -> Result<ClaimReleaseRequest, AppError> {
-        let mut req = self
-            .get_release_request(req_id)?
-            .ok_or_else(|| AppError::InvalidInput(format!("unknown release request `{req_id}`")))?;
-        if req.owner != owner {
-            return Err(AppError::InvalidInput(format!(
-                "release request `{req_id}` belongs to owner `{}`, not `{owner}`",
-                req.owner
-            )));
-        }
-        if req.status != "pending" {
-            return Err(AppError::InvalidInput(format!(
-                "release request `{req_id}` is already `{}`",
-                req.status
-            )));
-        }
-        let clean_reason = guard_opt_text(
-            "reason",
-            reason.map(str::to_string),
-            &self.config.security,
-            false,
-        )?
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        self.in_write_tx(|| {
+            let mut req = self.get_release_request(req_id)?.ok_or_else(|| {
+                AppError::InvalidInput(format!("unknown release request `{req_id}`"))
+            })?;
+            if req.owner != owner {
+                return Err(AppError::InvalidInput(format!(
+                    "release request `{req_id}` belongs to owner `{}`, not `{owner}`",
+                    req.owner
+                )));
+            }
+            if req.status != "pending" {
+                return Err(AppError::InvalidInput(format!(
+                    "release request `{req_id}` is already `{}`",
+                    req.status
+                )));
+            }
+            let clean_reason = guard_opt_text(
+                "reason",
+                reason.map(str::to_string),
+                &self.config.security,
+                false,
+            )?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
-        self.conn.execute(
-            "UPDATE claim_release_requests SET status = 'declined' WHERE id = ?1",
-            params![req_id],
-        )?;
-        self.append_event(
-            owner,
-            "claim.release_declined",
-            Some(req_id),
-            &serde_json::json!({ "claim_id": req.claim_id, "reason": clean_reason }),
-        )?;
-        let _ = self.send_message(MessageSendRequest {
-            from: owner.to_string(),
-            to: vec![format!("@{}", req.requester)],
-            kind: "info".to_string(),
-            body: format!(
-                "Release request `{req_id}` for claim `{}` ([{}]) was declined by `{owner}`{}.",
-                req.claim_id,
-                req.globs.join(", "),
-                clean_reason
-                    .as_deref()
-                    .map(|r| format!(": {r}"))
-                    .unwrap_or_default()
-            ),
-            refs: req.globs.clone(),
-            thread_id: None,
-            reply_to: None,
-            allow_secret_like: true,
-            allow_unknown_recipient: true,
-            ..Default::default()
-        });
-        req.status = "declined".to_string();
-        Ok(req)
+            self.conn.execute(
+                "UPDATE claim_release_requests SET status = 'declined' WHERE id = ?1",
+                params![req_id],
+            )?;
+            self.append_event(
+                owner,
+                "claim.release_declined",
+                Some(req_id),
+                &serde_json::json!({ "claim_id": req.claim_id, "reason": clean_reason }),
+            )?;
+            let _ = self.send_message(MessageSendRequest {
+                from: owner.to_string(),
+                to: vec![format!("@{}", req.requester)],
+                kind: "info".to_string(),
+                body: format!(
+                    "Release request `{req_id}` for claim `{}` ([{}]) was declined by `{owner}`{}.",
+                    req.claim_id,
+                    req.globs.join(", "),
+                    clean_reason
+                        .as_deref()
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default()
+                ),
+                refs: req.globs.clone(),
+                thread_id: None,
+                reply_to: None,
+                allow_secret_like: true,
+                allow_unknown_recipient: true,
+                ..Default::default()
+            });
+            req.status = "declined".to_string();
+            Ok(req)
+        })
     }
 
     pub fn list_pending_release_requests(
@@ -1602,7 +1659,21 @@ impl Store {
             rows
         };
 
+        if expired.is_empty() {
+            return Ok(());
+        }
+        self.in_write_tx(|| self.promote_release_requests(expired))
+    }
+
+    fn promote_release_requests(&self, expired: Vec<ClaimReleaseRequest>) -> Result<(), AppError> {
         for req in expired {
+            // Someone else may have settled it since the list was read.
+            if self
+                .get_release_request(&req.id)?
+                .is_none_or(|r| r.status != "pending")
+            {
+                continue;
+            }
             let owner_status = self
                 .get_session(&req.owner)?
                 .map(|s| s.status)

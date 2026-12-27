@@ -49,6 +49,8 @@ pub fn parley_command_for(program: &Path) -> Command {
         "PARLEY_PROJECT",
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_PID",
     ] {
         cmd.env_remove(key);
     }

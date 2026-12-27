@@ -570,6 +570,61 @@ pub fn parse_ps_etime_seconds(s: &str) -> Option<u64> {
     }
 }
 
+/// When a process started, as an opaque token: a pid alone can be reused. Asks the system
+/// directly, because this runs in hooks and in sandboxes that can't start `ps`. `None` when
+/// the process is gone or the system doesn't say.
+pub fn process_started(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        // Field 22, counted after the command name, which may contain spaces and brackets.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_name = &stat[stat.rfind(')')? + 1..];
+        after_name.split_whitespace().nth(19).map(str::to_string)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pid = i32::try_from(pid).ok()?;
+        // SAFETY: `info` is a plain C struct of integers, and the call writes at most
+        // `size` bytes into it.
+        let info = unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+            let target = std::ptr::addr_of_mut!(info).cast();
+            if libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, target, size) != size {
+                return None;
+            }
+            info
+        };
+        Some(format!(
+            "{}.{:06}",
+            info.pbi_start_tvsec, info.pbi_start_tvusec
+        ))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// True when `pid` runs and, as far as the system says, is still the process that started
+/// at `started`.
+pub fn is_same_process_alive(pid: u32, started: Option<&str>) -> bool {
+    match (process_started(pid), started) {
+        (Some(now), Some(then)) => now == then,
+        (Some(_), None) => true,
+        #[cfg(unix)]
+        (None, _) => i32::try_from(pid).is_ok_and(|pid| {
+            // SAFETY: signal 0 only asks whether the process exists.
+            pid > 0
+                && (unsafe { libc::kill(pid, 0) } == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+        }),
+        #[cfg(not(unix))]
+        (None, _) => true,
+    }
+}
+
 /// Returns the OS process start-time token (`ps -p <pid> -o lstart=`) when `pid` is live.
 pub fn process_start_token(pid: u32) -> Option<String> {
     if pid == 0 {

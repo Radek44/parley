@@ -721,6 +721,7 @@ dependencies = [
  "crossterm",
  "globset",
  "hex",
+ "libc",
  "ratatui",
  "regex",
  "rusqlite",

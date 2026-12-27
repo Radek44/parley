@@ -7,7 +7,7 @@ This document specifies the data formats, SQLite schema, durable Markdown format
 ## 1. Identifier, Timestamp & Target Conventions
 
 - **Record IDs**: Crockford Base32 **ULIDs** (`01JF9X3M8Q7V4K2P9Z8N6R1W0T`).
-- **Agent IDs**: Lowercase slug resolved from `--agent`, `PARLEY_AGENT_ID`, persisted identity, or `<harness>-<worktree_slug>-<short_hash>`.
+- **Agent IDs**: Lowercase slug resolved from `--agent`, `PARLEY_AGENT_ID`, persisted identity, or `<harness>-<worktree_slug>-<short_hash>`. A further Claude Code window in the same checkout adds a suffix (see `docs/HARNESS_INTEGRATION.md` §1.1).
 - **Timestamps**: RFC 3339 / ISO-8601 UTC (`2026-12-02T08:00:00Z`).
 - **Claim Targets**:
   - Repo-relative POSIX paths/globs (`src/auth/**`, `src/auth/jwt.ts`) — `..` traversal rejected.
@@ -300,6 +300,7 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - `parley_claim` with `action: "release"` and `claim_id` releases that one claim of the caller; its other claims stay, including ones that overlap it.
 - A proposal waiting for the caller's vote is never omitted from a brief for budget.
 - `parley_message` with `answers` or `reply_to` naming a task id records the id in `refs` instead of failing.
+- Looking at existing claims and saving the new one is one locked step. When several agents ask at the same moment, one gets the claim without a conflict and each of the others sees it (or is refused under `--strict`); claims with `--capacity` never get more seats than that, and wait in the order they asked.
 - A claim granted over a live exclusive claim answers `CONTESTED claim …` instead of `ok claim …`, and the first owner receives one direct `warning` message naming the overlap. Renewals do not repeat it.
 - A proposal the caller has not voted on carries its text (`body`, up to 600 characters) in the brief.
 - The inbox hint names open requests (`1 open request(s) for you: R-1`) and open proposals awaiting the caller's vote, and gives the matching next step.

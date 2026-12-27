@@ -16,6 +16,10 @@ Because different harnesses invoke MCP servers or CLI commands in different ways
 4. Persisted session identity file in the store (`<store>/identities/<worktree_hash>-<harness>.json`).
 5. Deterministic fallback: `<harness>-<worktree_slug>-<short_hash>` (e.g., `codex-wt-auth-f90e`).
 
+**Several Claude Code windows in one checkout** are several agents. The first live window has the checkout's id from steps 4 and 5; each further one gets that id with a suffix (`claude-code-repo-90b0-3fc4`). Its hooks, shell commands and stdio MCP server all resolve to the same id, also after `/clear`, `/compact` and when the session is resumed later. When the first window has closed, the next new one continues under the checkout's id, with its messages, tasks and handoffs.
+
+This needs Claude Code 2.1.214 or newer, which sets `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID`. Older versions, other harnesses and clients of `parley mcp --http` share one id per checkout and harness; give each its own `--agent` or `PARLEY_AGENT_ID` there. One session opened in two windows at once counts as one agent, and so do the subagents of a window unless they pass an `agent_id`. After upgrading parley from 0.7 or older, restart open Claude Code windows: their MCP servers keep the shared id until then.
+
 ### 1.2 Surviving Context Compaction
 
 When a long-running agent compacts its conversation history, recovery requires **one call**:
