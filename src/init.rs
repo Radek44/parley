@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{is_users_home, repo_config_path, Config};
 use crate::error::AppError;
 use crate::git::GitContext;
 use crate::store::{derive_project_id, resolve_local_store_dir, resolve_store_dir, Store};
@@ -56,6 +56,15 @@ if [ "${PARLEY_FORCE:-0}" = "1" ]; then
 fi
 # shellcheck disable=SC2086
 parley claim --check-only $STAGED
+STATUS=$?
+# Only a claim conflict in strict mode (exit code 3) blocks the commit.
+if [ "$STATUS" -eq 3 ]; then
+  exit 3
+fi
+if [ "$STATUS" -ne 0 ]; then
+  echo "parley: claim check skipped (exit code $STATUS)" >&2
+fi
+exit 0
 "#;
 
 #[derive(Debug, Clone)]
@@ -103,14 +112,14 @@ pub fn resolve_enablement(
 ) -> Result<Enablement, AppError> {
     let repo_root = git.map(|g| g.repo_root.as_path());
     let cfg = load_config_or_default(cwd, git);
-    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, None);
-    let marker_dir = resolve_local_store_dir(store_override, cwd, git);
+    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, None)?;
+    let marker_dir = resolve_local_store_dir(store_override, cwd, git)?;
 
     let reason = if marker_dir.join(DISABLED_MARKER).exists() {
         "disabled_marker"
     } else if marker_dir.join(ENABLED_MARKER).exists() {
         "enabled_marker"
-    } else if repo_root.is_some_and(|r| r.join(".parley").join("config.toml").is_file()) {
+    } else if repo_root.is_some_and(|r| repo_config_path(r).is_some()) {
         "durable_config"
     } else {
         "none"
@@ -136,7 +145,7 @@ pub fn set_enabled(
     store_override: Option<&Path>,
     enabled: bool,
 ) -> Result<Enablement, AppError> {
-    let marker_dir = resolve_local_store_dir(store_override, cwd, git);
+    let marker_dir = resolve_local_store_dir(store_override, cwd, git)?;
     std::fs::create_dir_all(&marker_dir)?;
     let (add, remove) = if enabled {
         (ENABLED_MARKER, DISABLED_MARKER)
@@ -146,10 +155,8 @@ pub fn set_enabled(
     remove_if_exists(&marker_dir.join(remove))?;
     atomic_write(&marker_dir.join(add), b"")?;
     if !enabled {
-        let cfg = load_config_or_default(cwd, git);
         let root = git.map(|g| g.worktree_root.as_path()).unwrap_or(cwd);
-        let project_id = derive_project_id(&cfg, git, root);
-        crate::registry::remove_registry_entry(None, &project_id);
+        crate::registry::remove_registry_entry(None, root, &marker_dir);
     }
     resolve_enablement(cwd, git, store_override)
 }
@@ -174,8 +181,8 @@ pub fn run_init(
         Config::load(git.map_or(cwd, |g| &g.repo_root), git)?
     };
     let project_id = derive_project_id(&cfg, git, root);
-    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, None);
-    let marker_dir = resolve_local_store_dir(store_override, cwd, git);
+    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, None)?;
+    let marker_dir = resolve_local_store_dir(store_override, cwd, git)?;
     let mut actions = Vec::new();
 
     if opts.uninstall {
@@ -223,7 +230,7 @@ pub fn run_init(
             }
         }
         let cfg_path = sync_dir.join("config.toml");
-        if !cfg_path.exists() {
+        if !cfg_path.exists() && !is_users_home(root) {
             let default_toml = Config::default().to_toml_pretty()?;
             if !opts.dry_run {
                 atomic_write_through_links(&cfg_path, default_toml.as_bytes())?;
@@ -362,7 +369,9 @@ fn uninstall_managed(
 
     if opts.purge {
         let durable = root.join(".parley");
-        if durable.exists() {
+        if is_users_home(root) {
+            actions.push(format!("keep {} (your own settings)", durable.display()));
+        } else if durable.exists() {
             if !opts.dry_run {
                 let _ = std::fs::remove_dir_all(&durable);
             }

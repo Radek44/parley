@@ -697,6 +697,17 @@ pub fn build_brief_with_meta(
             detail: Some(detail),
         });
     }
+    if mode != "delta" {
+        for warning in &config.warnings {
+            ws_warnings.push(RealityWarning {
+                kind: "config_warning".to_string(),
+                worktree: None,
+                paths: Vec::new(),
+                total_count: 0,
+                detail: Some(warning.clone()),
+            });
+        }
+    }
     ws_warnings.extend(workspace_warnings(
         store,
         &req.agent_id,

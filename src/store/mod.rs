@@ -11,8 +11,8 @@ use crate::model::{
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
     atomic_write, canonical_str, fmt_ts, format_relative_age, glob_covers, globs_overlap,
-    globs_overlap_with_exclusions, is_url, is_virtual_target, new_ulid, normalize_claim_target,
-    normalize_repo_path, normalize_scope_target, now_utc, parse_ts,
+    globs_overlap_with_exclusions, is_link, is_url, is_virtual_target, new_ulid,
+    normalize_claim_target, normalize_repo_path, normalize_scope_target, now_utc, parse_ts,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -140,8 +140,28 @@ pub fn resolve_home_dir(home_override: Option<&Path>) -> Option<PathBuf> {
         return Some(h.to_path_buf());
     }
     std::env::var_os("HOME")
-        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+}
+
+/// `<root>/.parley/local`, the store kept inside a project folder. Every part has to be a real
+/// folder or file: a link would make this project share another folder's store.
+pub fn folder_store_dir(root: &Path) -> Result<PathBuf, AppError> {
+    let durable = root.join(".parley");
+    let local = durable.join("local");
+    let entries = std::fs::read_dir(&local).into_iter().flatten().flatten();
+    let linked = [durable, local.clone()]
+        .into_iter()
+        .chain(entries.map(|entry| entry.path()))
+        .find(|path| is_link(path));
+    match linked {
+        Some(path) => Err(AppError::InvalidInput(format!(
+            "{} is a link, so the store in .parley/local is not used; replace it with a real \
+             file or folder, or pick a store yourself with --store or PARLEY_DIR",
+            path.display()
+        ))),
+        None => Ok(local),
+    }
 }
 
 /// A store folder named explicitly: the `--store` override, then `PARLEY_DIR`.
@@ -179,18 +199,18 @@ pub fn resolve_local_store_dir(
     override_dir: Option<&Path>,
     cwd: &Path,
     git: Option<&GitContext>,
-) -> PathBuf {
+) -> Result<PathBuf, AppError> {
     if let Some(dir) = explicit_store_dir(override_dir) {
-        return dir;
+        return Ok(dir);
     }
     if let Some(g) = git {
         let candidate = g.common_dir.join("parley");
         if is_dir_writable(&candidate) {
-            return candidate;
+            return Ok(candidate);
         }
-        return g.worktree_root.join(".parley").join("local");
+        return folder_store_dir(&g.worktree_root);
     }
-    cwd.join(".parley").join("local")
+    folder_store_dir(cwd)
 }
 
 /// Resolves the live store directory: an explicit folder, then the shared store the user picked
@@ -201,13 +221,14 @@ pub fn resolve_store_dir(
     git: Option<&GitContext>,
     config: &Config,
     home_override: Option<&Path>,
-) -> PathBuf {
+) -> Result<PathBuf, AppError> {
     if let Some(dir) = explicit_store_dir(override_dir) {
-        return dir;
+        return Ok(dir);
     }
-    shared_store_dir(config, home_override)
-        .filter(|dir| is_dir_writable(dir))
-        .unwrap_or_else(|| resolve_local_store_dir(None, cwd, git))
+    match shared_store_dir(config, home_override).filter(|dir| is_dir_writable(dir)) {
+        Some(dir) => Ok(dir),
+        None => resolve_local_store_dir(None, cwd, git),
+    }
 }
 
 /// Read-only store resolution that checks candidate locations for an existing `state.db`
@@ -229,9 +250,9 @@ pub fn resolve_existing_store_dir(
     if let Some(g) = git {
         return Some(g.common_dir.join("parley"))
             .filter(has_db)
-            .or_else(|| Some(g.worktree_root.join(".parley").join("local")).filter(has_db));
+            .or_else(|| folder_store_dir(&g.worktree_root).ok().filter(has_db));
     }
-    Some(cwd.join(".parley").join("local")).filter(has_db)
+    folder_store_dir(cwd).ok().filter(has_db)
 }
 
 fn is_dir_writable(dir: &Path) -> bool {

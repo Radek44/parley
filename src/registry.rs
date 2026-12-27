@@ -1,9 +1,11 @@
-use crate::config::Config;
+use crate::config::{repo_config_path, Config};
 use crate::git::detect_git_context;
 use crate::model::StoppedPeerSummary;
 #[cfg(not(test))]
 use crate::store::resolve_home_dir;
-use crate::store::{derive_project_id, resolve_existing_store_dir, resolve_store_dir};
+use crate::store::{
+    derive_project_id, folder_store_dir, resolve_existing_store_dir, resolve_store_dir,
+};
 use crate::util::{atomic_write, fmt_ts, format_relative_age, now_utc, parse_ts};
 use chrono::Duration;
 use rusqlite::{Connection, OpenFlags};
@@ -72,9 +74,9 @@ fn unit_test_home() -> PathBuf {
 #[cfg(not(test))]
 fn registry_home_from_env() -> Option<PathBuf> {
     if let Ok(env_home) = std::env::var("PARLEY_HOME") {
-        let trimmed = env_home.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+        let home = PathBuf::from(env_home.trim());
+        if home.is_absolute() {
+            return Some(home);
         }
     }
     resolve_home_dir(None)
@@ -84,11 +86,48 @@ fn registry_path(home_override: Option<&Path>) -> Option<PathBuf> {
     resolve_registry_home(home_override).map(|h| h.join(".parley").join("registry.json"))
 }
 
+/// What tells projects apart: their store. Two repositories can carry the same project id.
+fn store_key(store_dir: &Path) -> String {
+    canonical(store_dir).to_string_lossy().into_owned()
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The registered projects by [`store_key`], whatever keys the file uses.
 fn load_registry(path: &Path) -> GlobalRegistry {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return GlobalRegistry::default();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let stored: GlobalRegistry = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let mut projects: BTreeMap<String, RegistryEntry> = BTreeMap::new();
+    for entry in stored.projects.into_values() {
+        let key = store_key(Path::new(&entry.store_dir));
+        let is_newer = projects
+            .get(&key)
+            .is_none_or(|known| known.updated_at < entry.updated_at);
+        if is_newer {
+            projects.insert(key, entry);
+        }
+    }
+    GlobalRegistry { projects }
+}
+
+/// Writes the registry with project ids as keys, as every version reads it. When an id is
+/// taken, the store folder is added to the key.
+fn save_registry(path: &Path, reg: GlobalRegistry) {
+    let mut projects = BTreeMap::new();
+    for entry in reg.projects.into_values() {
+        let mut key = entry.project_id.clone();
+        if projects.contains_key(&key) {
+            key = format!("{key}@{}", entry.store_dir);
+        }
+        projects.insert(key, entry);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&GlobalRegistry { projects }) {
+        let _ = atomic_write(path, &bytes);
+    }
 }
 
 /// Best-effort atomic update to `~/.parley/registry.json` (never fails caller operations).
@@ -97,6 +136,7 @@ pub fn touch_registry_entry(home_override: Option<&Path>, entry: RegistryEntry) 
         return;
     };
     let mut reg = load_registry(&path);
+    let key = store_key(Path::new(&entry.store_dir));
     let now = now_utc();
     let cutoff = now - Duration::days(7);
 
@@ -109,8 +149,9 @@ pub fn touch_registry_entry(home_override: Option<&Path>, entry: RegistryEntry) 
     let pruned = reg.projects.len() != before_len;
 
     if !pruned {
-        if let Some(prev) = reg.projects.get(&entry.project_id) {
-            let unchanged = prev.repo_root == entry.repo_root
+        if let Some(prev) = reg.projects.get(&key) {
+            let unchanged = prev.project_id == entry.project_id
+                && prev.repo_root == entry.repo_root
                 && prev.store_dir == entry.store_dir
                 && prev.branch == entry.branch
                 && prev.active_peers == entry.active_peers
@@ -125,22 +166,22 @@ pub fn touch_registry_entry(home_override: Option<&Path>, entry: RegistryEntry) 
         }
     }
 
-    reg.projects.insert(entry.project_id.clone(), entry);
-    if let Ok(bytes) = serde_json::to_vec_pretty(&reg) {
-        let _ = atomic_write(&path, &bytes);
-    }
+    reg.projects.insert(key, entry);
+    save_registry(&path, reg);
 }
 
 /// Removes a repository from `~/.parley/registry.json` (e.g. on `parley disable`).
-pub fn remove_registry_entry(home_override: Option<&Path>, project_id: &str) {
+pub fn remove_registry_entry(home_override: Option<&Path>, repo_root: &Path, store_dir: &Path) {
     let Some(path) = registry_path(home_override) else {
         return;
     };
     let mut reg = load_registry(&path);
-    if reg.projects.remove(project_id).is_some() {
-        if let Ok(bytes) = serde_json::to_vec_pretty(&reg) {
-            let _ = atomic_write(&path, &bytes);
-        }
+    let before_len = reg.projects.len();
+    let (root, key) = (canonical(repo_root), store_key(store_dir));
+    reg.projects
+        .retain(|known, entry| *known != key && canonical(Path::new(&entry.repo_root)) != root);
+    if reg.projects.len() != before_len {
+        save_registry(&path, reg);
     }
 }
 
@@ -154,14 +195,18 @@ fn is_entry_enabled(repo_root: &Path, store_dir: &Path) -> bool {
             None
         }
     };
+    let folder_store = folder_store_dir(repo_root).ok();
+    if folder_store.is_none() && store_dir == repo_root.join(".parley").join("local") {
+        return false;
+    }
     // A clone that uses a shared store keeps its markers in its own store folder.
     marker_in(store_dir)
         .or_else(|| {
             let git = detect_git_context(repo_root)?;
             marker_in(&git.common_dir.join("parley"))
         })
-        .or_else(|| marker_in(&repo_root.join(".parley").join("local")))
-        .unwrap_or_else(|| repo_root.join(".parley").join("config.toml").is_file())
+        .or_else(|| marker_in(&folder_store?))
+        .unwrap_or_else(|| repo_config_path(repo_root).is_some())
 }
 
 fn refresh_entry_read_only(entry: &mut RegistryEntry) -> Vec<StoppedPeerSummary> {
@@ -256,7 +301,7 @@ fn probe_and_insert_dir(
     map: &mut BTreeMap<String, RegistryEntry>,
 ) {
     if require_quick_marker {
-        let has_marker = dir.join(".parley").join("config.toml").is_file()
+        let has_marker = repo_config_path(dir).is_some()
             || dir.join(".git").join("parley").join("state.db").is_file()
             || dir.join(".git").join("parley").join("enabled").is_file();
         if !has_marker {
@@ -270,23 +315,27 @@ fn probe_and_insert_dir(
     let repo_root = git.as_ref().map(|g| g.repo_root.as_path()).unwrap_or(dir);
     let cfg = Config::load(repo_root, git.as_ref()).unwrap_or_default();
     let project_id = derive_project_id(&cfg, git.as_ref(), repo_root);
-    if map.contains_key(&project_id) {
-        return;
-    }
     let shared = resolve_existing_store_dir(None, dir, git.as_ref(), &cfg, None)
         .filter(|_| cfg.shared_store.is_some());
     let store_dir = if let Some(shared) = shared {
-        shared
+        Ok(shared)
     } else if let Some(ref g) = git {
         let candidate = g.common_dir.join("parley");
         if candidate.join("state.db").is_file() || candidate.join("enabled").is_file() {
-            candidate
+            Ok(candidate)
         } else {
-            g.worktree_root.join(".parley").join("local")
+            folder_store_dir(&g.worktree_root)
         }
     } else {
         resolve_store_dir(None, dir, None, &cfg, None)
     };
+    let Ok(store_dir) = store_dir else {
+        return;
+    };
+    let key = store_key(&store_dir);
+    if map.contains_key(&key) {
+        return;
+    }
     if !is_entry_enabled(repo_root, &store_dir) {
         return;
     }
@@ -294,7 +343,7 @@ fn probe_and_insert_dir(
         return;
     }
     map.insert(
-        project_id.clone(),
+        key,
         RegistryEntry {
             project_id,
             repo_root: repo_root.to_string_lossy().into_owned(),

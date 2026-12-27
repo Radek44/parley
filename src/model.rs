@@ -446,7 +446,7 @@ pub struct Conflict {
 /// Git reality or protected-path warning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RealityWarning {
-    /// `"unclaimed_dirty"` | `"foreign_dirty"` | `"claim_without_changes"` | `"stale_evidence"` | `"protected_path"`
+    /// `"unclaimed_dirty"` | `"foreign_dirty"` | `"claim_without_changes"` | `"stale_evidence"` | `"stale_cursor"` | `"protected_path"` | `"config_warning"`
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,

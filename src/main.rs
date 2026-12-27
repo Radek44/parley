@@ -26,6 +26,10 @@ fn main() -> ExitCode {
     let format = cli.format;
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
+        Err(e) if is_hook_call() => {
+            eprintln!("parley hook skipped: failed to determine current directory: {e}");
+            return ExitCode::SUCCESS;
+        }
         Err(e) => {
             eprintln!("parley error: failed to determine current directory: {e}");
             return ExitCode::from(1);

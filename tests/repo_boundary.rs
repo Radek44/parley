@@ -523,3 +523,272 @@ fn test_uninstall_leaves_files_outside_the_repo_alone() {
     let mcp = std::fs::read_to_string(repo.join(".mcp.json")).unwrap_or_default();
     assert!(!mcp.contains("parley"), "{mcp}");
 }
+
+/// Another project, next to the repository, with one saved fact.
+fn other_project(tmp: &tempfile::TempDir) -> std::path::PathBuf {
+    let other = tmp.path().join("other");
+    git(tmp.path(), &["init", "-q", "-b", "main", "other"]);
+    let (code, err) = record_fact(&other, "color", "other-project-fact");
+    assert_eq!(code, 0, "{err}");
+    other
+}
+
+/// The registry of the scratch home, as saved on disk.
+fn registry() -> serde_json::Value {
+    let raw = std::fs::read_to_string(test_home().join(".parley/registry.json")).unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+fn registered_roots() -> Vec<String> {
+    let projects = registry()["projects"].as_object().unwrap().clone();
+    let mut roots: Vec<String> = projects
+        .values()
+        .map(|p| {
+            let root = Path::new(p["repo_root"].as_str().unwrap());
+            root.file_name().unwrap().to_string_lossy().into_owned()
+        })
+        .collect();
+    roots.sort();
+    roots
+}
+
+#[cfg(unix)]
+#[test]
+fn test_the_live_store_folder_is_never_a_link() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let other = other_project(&tmp);
+    let other_store = other.join(".git/parley");
+
+    // In a folder without git the live store is `.parley/local`.
+    let whole_folder = tmp.path().join("whole-folder");
+    std::fs::create_dir_all(whole_folder.join(".parley")).unwrap();
+    symlink(&other_store, whole_folder.join(".parley/local")).unwrap();
+    let database = tmp.path().join("database");
+    std::fs::create_dir_all(database.join(".parley/local")).unwrap();
+    symlink(
+        other_store.join("state.db"),
+        database.join(".parley/local/state.db"),
+    )
+    .unwrap();
+    for dir in [&whole_folder, &database] {
+        repo_config(dir, "");
+        let (code, err) = record_fact(dir, "color", "changed");
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains(".parley/local"), "{err}");
+        let (_, out, err) = run_parley(dir, &["log"]);
+        assert!(!format!("{out}{err}").contains("other-project-fact"));
+        assert_hooks_step_aside(dir);
+    }
+    assert_eq!(fact_values(&other), ["other-project-fact"]);
+
+    // In a fresh clone the same folder is the fallback for reading.
+    let repo = init_plain_repo(&tmp);
+    repo_config(&repo, "");
+    symlink(&other_store, repo.join(".parley/local")).unwrap();
+    let (_, out, err) = run_parley(&repo, &["log"]);
+    assert!(!format!("{out}{err}").contains("other-project-fact"));
+    let (code, out, err) = run_parley(&repo, &["discover", "--format", "json"]);
+    assert_eq!(code, 0, "{err}");
+    let found: serde_json::Value = serde_json::from_str(&out).unwrap();
+    for project in found.as_array().unwrap() {
+        let store = project["store_dir"].as_str().unwrap();
+        assert!(!store.contains("repo/.parley/local"), "{out}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_the_repo_config_is_ignored_when_it_is_a_link() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let outside = tmp.path().join("outside");
+    write(&outside.join("config.toml"), "line-from-another-file\n");
+
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    symlink(
+        outside.join("config.toml"),
+        repo.join(".parley/config.toml"),
+    )
+    .unwrap();
+    let (code, err) = record_fact(&repo, "a", "one");
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains(".parley/config.toml"), "{err}");
+    assert!(!err.contains("line-from-another-file"), "{err}");
+
+    std::fs::remove_dir_all(repo.join(".parley")).unwrap();
+    symlink(&outside, repo.join(".parley")).unwrap();
+    let (code, err) = record_fact(&repo, "b", "two");
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("line-from-another-file"), "{err}");
+
+    // The user's own file may be a link, for example into a dotfiles folder.
+    let clean = clone_of(&repo, "clean");
+    write(
+        &outside.join("own.toml"),
+        "[security]\nscan_secrets = false\n",
+    );
+    std::fs::create_dir_all(test_home().join(".parley")).unwrap();
+    symlink(
+        outside.join("own.toml"),
+        test_home().join(".parley/config.toml"),
+    )
+    .unwrap();
+    let (code, err) = record_fact(&clean, "c", KEY_SHAPED);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_the_pre_commit_check_blocks_only_on_a_claim_conflict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let (code, _, err) = run_parley(&repo, &["init", "--hooks"]);
+    assert_eq!(code, 0, "{err}");
+    let bin_dir = Path::new(bin()).parent().unwrap();
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let hook = repo.join(".git/hooks/pre-commit");
+    write(&repo.join("README.md"), "# Changed\n");
+    git(&repo, &["add", "README.md"]);
+    let run_hook = || {
+        let mut cmd = parley_command_for(&hook);
+        let out = cmd.current_dir(&repo).env("PATH", &path).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code().unwrap(), err)
+    };
+
+    repo_config(&repo, "<<<<<<< HEAD\n");
+    let (code, err) = run_hook();
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("claim check skipped"), "{err}");
+
+    repo_config(&repo, "[claims]\nenforcement = \"strict\"\n");
+    let (code, err) = run_hook();
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("skipped"), "{err}");
+    let claim = ["claim", "README.md", "--agent", "someone-else"];
+    let (code, _, err) = run_parley(&repo, &claim);
+    assert_eq!(code, 0, "{err}");
+    let (code, err) = run_hook();
+    assert_ne!(code, 0, "a strict claim conflict still blocks: {err}");
+}
+
+#[test]
+fn test_projects_with_the_same_id_are_registered_side_by_side() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let second = tmp.path().join("second");
+    git(tmp.path(), &["init", "-q", "-b", "main", "second"]);
+    for dir in [&repo, &second] {
+        repo_config(dir, "project_id = \"same\"\n");
+        let (code, _, err) = run_parley(dir, &["enable"]);
+        assert_eq!(code, 0, "{err}");
+        let (code, _, err) = run_parley(dir, &["brief", "--agent", "al"]);
+        assert_eq!(code, 0, "{err}");
+    }
+    assert_eq!(registered_roots(), ["repo", "second"]);
+    // Entries stay addressable by project id for older versions reading the same file.
+    assert!(registry()["projects"]["same"].is_object());
+
+    let (code, out, err) = run_parley(tmp.path(), &["discover", "--format", "json"]);
+    assert_eq!(code, 0, "{err}");
+    let found: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(found.as_array().unwrap().len(), 2, "{out}");
+
+    // Switching one off removes only that one, also when its config can't be read.
+    repo_config(&second, "<<<<<<< HEAD\n");
+    let (code, _, err) = run_parley(&second, &["disable"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(registered_roots(), ["repo"]);
+}
+
+#[test]
+fn test_purging_the_home_folder_keeps_the_users_own_settings() {
+    let home = test_home();
+    git(&home, &["init", "-q", "-b", "main"]);
+    let own = write_user_config("[security]\nsecret_action = \"warn\"\n");
+    let contents = std::fs::read_to_string(&own).unwrap();
+    let (code, _, err) = run_parley(&home, &["init", "--durable"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = run_parley(&home, &["brief", "--agent", "al"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("warning"), "{err}");
+
+    let (code, out, err) = run_parley(&home, &["init", "--uninstall", "--purge"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("keep"), "{out}");
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), contents);
+    assert!(home.join(".parley/registry.json").is_file());
+    assert!(!home.join(".git/parley/state.db").exists());
+}
+
+#[test]
+fn test_the_users_settings_alone_do_not_enable_the_home_folder() {
+    let home = test_home();
+    git(&home, &["init", "-q", "-b", "main"]);
+    write_user_config("[security]\nsecret_action = \"warn\"\n");
+    assert_eq!(assert_hooks_step_aside(&home), "");
+    assert!(!home.join(".git/parley/state.db").exists());
+}
+
+#[test]
+fn test_ignored_settings_are_shown_in_the_mcp_brief() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    repo_config(&repo, "[security]\nscan_secrets = false\n");
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "{err}");
+
+    let call = mcp_call(1, "parley_brief", serde_json::json!({}));
+    let replies = mcp_session(&repo, &["mcp"], &[call]);
+    let text = mcp_text(&replies[0]);
+    assert!(text.contains("looser secret scan"), "{text}");
+
+    let payload = serde_json::json!({ "session_id": "s1" });
+    let args = ["hook", "session-start", "--harness", "claude-code"];
+    let (code, out, err) = run_hook_with_payload(&repo, &args, &payload);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.matches("looser secret scan").count(), 1, "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_hooks_step_aside_when_their_folder_is_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gone = tmp.path().join("gone");
+    let run = |args: &str| {
+        std::fs::create_dir_all(&gone).unwrap();
+        let mut cmd = parley_command_for(Path::new("/bin/sh"));
+        let script = format!("rmdir \"$PWD\" && exec \"$0\" {args} </dev/null");
+        cmd.current_dir(&gone).args(["-c", &script, bin()]);
+        let out = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code().unwrap(), err)
+    };
+    let (code, err) = run("hook pre-edit --harness claude-code");
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("current directory"), "{err}");
+    let (code, err) = run("status");
+    assert_eq!(code, 1, "{err}");
+}
+
+#[test]
+fn test_a_relative_home_is_not_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    repo_config(&repo, "[security]\nscan_secrets = false\n");
+    for envs in [
+        [("HOME", "."), ("PARLEY_HOME", "")],
+        [("HOME", ""), ("PARLEY_HOME", ".")],
+    ] {
+        let args = ["fact", "k", KEY_SHAPED, "--agent", "al"];
+        let (code, _, err) = run_parley_env(&repo, &args, &envs);
+        assert_eq!(code, 4, "{envs:?}: {err}");
+        assert!(!repo.join(".parley/registry.json").exists());
+    }
+}

@@ -381,6 +381,24 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
+/// True when `root` is the folder whose `.parley/config.toml` holds the user's own settings.
+pub fn is_users_home(root: &Path) -> bool {
+    crate::registry::resolve_registry_home(None)
+        .is_some_and(|home| canonical(&home) == canonical(root))
+}
+
+fn repo_config_is_link(root: &Path) -> bool {
+    let durable = root.join(".parley");
+    let path = durable.join("config.toml");
+    crate::util::is_link(&path) || (crate::util::is_link(&durable) && path.exists())
+}
+
+/// A repository's own `.parley/config.toml`: a regular file, and never the user's own settings.
+pub fn repo_config_path(root: &Path) -> Option<PathBuf> {
+    let path = root.join(".parley").join("config.toml");
+    (path.is_file() && !repo_config_is_link(root) && !is_users_home(root)).then_some(path)
+}
+
 /// Contents of a config file, or `None` when there is none.
 fn read_config_file(path: &Path) -> Result<Option<String>, AppError> {
     if !path.is_file() {
@@ -431,14 +449,23 @@ impl Config {
         }
 
         let user = UserConfig::load()?;
-        let path = root.join(".parley").join("config.toml");
-        let (mut cfg, repo_security) = match read_config_file(&path)? {
-            Some(raw) => (
-                parse_config::<Config>(&raw, &path)?,
-                parse_config::<RepoSecurity>(&raw, &path)?.security,
-            ),
+        let (mut cfg, repo_security) = match repo_config_path(root) {
+            Some(path) => {
+                let raw = read_config_file(&path)?.unwrap_or_default();
+                (
+                    parse_config::<Config>(&raw, &path)?,
+                    parse_config::<RepoSecurity>(&raw, &path)?.security,
+                )
+            }
             None => (Self::default(), SecurityOverrides::default()),
         };
+        if repo_config_is_link(root) && !is_users_home(root) {
+            cfg.warnings.push(
+                "this repository's .parley/config.toml is ignored because it is a link; \
+                 replace it with a regular file to use it"
+                    .to_string(),
+            );
+        }
 
         let user_security = user.security.clone().resolve();
         let repo_strictness = cfg.security.strictness();
