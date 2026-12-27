@@ -75,7 +75,7 @@ flowchart TB
 **Design invariants:**
 - **Zero daemon & zero LLM calls**: Every command opens WAL-mode SQLite directly (`<5ms` hook checks), except long-lived MCP processes and optional `parley mcp --http` / `parley ingest --watch`.
 - **Two complementary storage tiers**:
-  - **Live store (`state.db`)**: Automatically shared across the main repo and all linked `git worktree`s via `$(git rev-parse --git-common-dir)/parley/state.db` (or `shared` mode at `~/.local/share/parley/projects/<project_id>` for sibling clones).
+  - **Live store (`state.db`)**: Automatically shared across the main repo and all linked `git worktree`s via `$(git rev-parse --git-common-dir)/parley/state.db` (or, for sibling clones you list under `[shared_stores]` in `~/.parley/config.toml`, at `~/.local/share/parley/projects/<store-name>`).
   - **Durable tier (`.parley/`)**: Opt-in YAML-frontmatter Markdown files committed to git so long-lived invariants, tasks, proposals, and handoffs survive fresh checkouts and remote agents.
 
 ---
@@ -251,7 +251,7 @@ parley claim "src/auth/jwt.rs" --force --reason "Urgent hotfix"
 parley claim resource:gpu-worker --capacity 2 --intent "Eval shard 1"
 parley wait --watch-glob resource:gpu-worker --timeout 60
 
-# Cross-project shared pool (opt-in in .parley/config.toml under [shared_resources."resource:gpu-worker"]):
+# Cross-project shared pool (opt-in in your own ~/.parley/config.toml under [shared_resources."resource:gpu-worker"]):
 #   store = "~/.local/share/parley/pools/gpu-worker.sqlite", capacity = 1
 # Admits across independent repos, exposes only minimal holder/queue info, and fails closed on capacity mismatch or unavailable store.
 ```

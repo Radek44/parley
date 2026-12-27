@@ -12,6 +12,50 @@ pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_parley")
 }
 
+thread_local! {
+    /// One scratch home per test: every test runs on its own thread, and the folder is
+    /// removed when that thread ends.
+    static TEST_HOME: TempDir = TempDir::new().expect("create scratch home");
+}
+
+/// The home folder that parley sees in the current test. Threads that a test starts itself
+/// get a home of their own; pass `HOME` explicitly where they have to share one.
+pub fn test_home() -> std::path::PathBuf {
+    TEST_HOME.with(|home| home.path().to_path_buf())
+}
+
+/// Writes the user's own `~/.parley/config.toml` in the scratch home of this test.
+pub fn write_user_config(contents: &str) -> std::path::PathBuf {
+    let dir = test_home().join(".parley");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+/// A parley command that never sees the contributor's home folder, agent identity or
+/// project overrides. Anything set on it afterwards still wins.
+pub fn parley_command() -> Command {
+    parley_command_for(Path::new(bin()))
+}
+
+pub fn parley_command_for(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    for key in [
+        "PARLEY_AGENT_ID",
+        "PARLEY_DIR",
+        "PARLEY_HARNESS",
+        "PARLEY_HOME",
+        "PARLEY_PROJECT",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("HOME", test_home());
+    cmd
+}
+
 pub fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
@@ -34,17 +78,8 @@ pub fn run_parley(dir: &Path, args: &[&str]) -> (i32, String, String) {
 /// Runs parley with a scrubbed identity environment (so results don't depend on
 /// whether the test runner itself is inside an agent harness) plus `envs`.
 pub fn run_parley_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
-    let mut cmd = Command::new(bin());
+    let mut cmd = parley_command();
     cmd.current_dir(dir);
-    for k in [
-        "PARLEY_AGENT_ID",
-        "PARLEY_DIR",
-        "PARLEY_HARNESS",
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-    ] {
-        cmd.env_remove(k);
-    }
     cmd.envs(envs.iter().copied());
     let out = cmd.args(args).output().expect("run parley");
     (
@@ -137,13 +172,8 @@ pub fn mcp_json(resp: &Value) -> Value {
 }
 
 pub fn mcp_initialize(dir: &Path, client_name: &str) -> Value {
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(dir)
-        .env_remove("PARLEY_AGENT_ID")
-        .env_remove("PARLEY_DIR")
-        .env_remove("PARLEY_HARNESS")
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -184,13 +214,8 @@ pub fn mcp_session_env(
     envs: &[(&str, &str)],
     requests: &[Value],
 ) -> Vec<Value> {
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(dir)
-        .env_remove("PARLEY_AGENT_ID")
-        .env_remove("PARLEY_DIR")
-        .env_remove("PARLEY_HARNESS")
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .envs(envs.iter().copied())
         .args(server_args)
         .stdin(Stdio::piped())
@@ -230,13 +255,8 @@ pub fn mcp_text(resp: &Value) -> &str {
 
 /// Runs a hook the way Claude Code does: one JSON payload on stdin.
 pub fn run_hook_with_payload(dir: &Path, args: &[&str], payload: &Value) -> (i32, String, String) {
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(dir)
-        .env_remove("PARLEY_AGENT_ID")
-        .env_remove("PARLEY_DIR")
-        .env_remove("PARLEY_HARNESS")
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -1,6 +1,6 @@
 use crate::error::AppError;
 use crate::store::resolve_home_dir;
-use crate::util::atomic_write;
+use crate::util::atomic_write_through_links;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -553,7 +553,7 @@ fn upsert_json_mcp_server(
         if !dry_run {
             let out = serde_json::to_string_pretty(&root_val)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-            atomic_write(path, format!("{out}\n").as_bytes())?;
+            atomic_write_through_links(path, format!("{out}\n").as_bytes())?;
         }
         actions.push(format!(
             "configure `{server_name}` MCP in {}",
@@ -584,7 +584,7 @@ fn remove_json_mcp_server(
             if !dry_run {
                 let out = serde_json::to_string_pretty(&root_val)
                     .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-                atomic_write(path, format!("{out}\n").as_bytes())?;
+                atomic_write_through_links(path, format!("{out}\n").as_bytes())?;
             }
             actions.push(format!(
                 "remove `{server_name}` MCP from {}",
@@ -635,7 +635,7 @@ fn upsert_codex_mcp_server(
     let updated = doc.to_string();
     if updated != existing {
         if !dry_run {
-            atomic_write(path, updated.as_bytes())?;
+            atomic_write_through_links(path, updated.as_bytes())?;
         }
         actions.push(format!("configure `parley` MCP in {}", path.display()));
     }
@@ -657,7 +657,7 @@ fn remove_codex_mcp_server(
     if let Some(mcp_servers) = doc.get_mut("mcp_servers").and_then(|v| v.as_table_mut()) {
         if mcp_servers.remove("parley").is_some() {
             if !dry_run {
-                atomic_write(path, doc.to_string().as_bytes())?;
+                atomic_write_through_links(path, doc.to_string().as_bytes())?;
             }
             actions.push(format!("remove `parley` MCP from {}", path.display()));
         }
@@ -673,7 +673,7 @@ fn upsert_skill_file(
     let existing = std::fs::read_to_string(path).ok();
     if existing.as_deref() != Some(GLOBAL_SKILL_MD) {
         if !dry_run {
-            atomic_write(path, GLOBAL_SKILL_MD.as_bytes())?;
+            atomic_write_through_links(path, GLOBAL_SKILL_MD.as_bytes())?;
         }
         actions.push(format!("install global skill {}", path.display()));
     }
@@ -797,7 +797,7 @@ fn upsert_cursor_rule(
     let existing = std::fs::read_to_string(path).ok();
     if existing.as_deref() != Some(CURSOR_RULE_CONTENT) {
         if !dry_run {
-            atomic_write(path, CURSOR_RULE_CONTENT.as_bytes())?;
+            atomic_write_through_links(path, CURSOR_RULE_CONTENT.as_bytes())?;
         }
         actions.push(format!("install global rule {}", path.display()));
     }
@@ -870,7 +870,7 @@ fn upsert_global_claude_hooks(
         if !dry_run {
             let out = serde_json::to_string_pretty(&root_val)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-            atomic_write(path, format!("{out}\n").as_bytes())?;
+            atomic_write_through_links(path, format!("{out}\n").as_bytes())?;
         }
         actions.push(format!(
             "configure global Claude hooks in {}",

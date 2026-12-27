@@ -543,7 +543,7 @@ fn test_claim_lane_owner_warning_and_inbox_hint() {
     assert!(lw[0].as_str().unwrap().contains("T-RENDER"));
 
     // MCP mutating call as mcp-agent surfaces `inbox_hint` for the unread @mcp-agent message.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -2141,6 +2141,15 @@ fn test_expired_external_writer_advisory_check_acquire_exclusions_release_and_ac
 
 #[test]
 fn test_shared_resource_pool_cross_project_isolation_capacity_mismatch_and_errors() {
+    // Each project runs with a home of its own, so each can have its own user config.
+    fn home_for(root: &Path) -> std::path::PathBuf {
+        root.with_extension("home")
+    }
+    fn run_parley(root: &Path, args: &[&str]) -> (i32, String, String) {
+        let home = home_for(root);
+        run_parley_env(root, args, &[("HOME", home.to_str().unwrap())])
+    }
+
     let tmp = TempDir::new().unwrap();
     let root_a = tmp.path().join("project-a");
     let root_b = tmp.path().join("project-b");
@@ -2170,18 +2179,11 @@ fn test_shared_resource_pool_cross_project_isolation_capacity_mismatch_and_error
             store_path.to_string_lossy().as_ref()
         )
     };
-    let append_shared_cfg = |dir: &Path, cap: u32, store_path: &Path| {
-        let cfg_path = dir.join(".parley").join("config.toml");
-        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-        let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-        std::fs::write(
-            &cfg_path,
-            format!("{existing}\n{}", shared_toml(cap, store_path)),
-        )
-        .unwrap();
-    };
-    append_shared_cfg(&root_a, 1, &pool_db);
-    append_shared_cfg(&root_b, 1, &pool_db);
+    for root in [&root_a, &root_b] {
+        let user_dir = home_for(root).join(".parley");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("config.toml"), shared_toml(1, &pool_db)).unwrap();
+    }
 
     assert_eq!(run_parley(&root_a, &["--agent", "agent-a", "join"]).0, 0);
     assert_eq!(run_parley(&root_b, &["--agent", "agent-b", "join"]).0, 0);
@@ -2358,7 +2360,7 @@ fn test_shared_resource_pool_cross_project_isolation_capacity_mismatch_and_error
         1
     );
 
-    // 3. Third root without [shared_resources] uses private local store and is unaffected.
+    // 3. A user without [shared_resources] uses a private local store and is unaffected.
     let (code, c_out, c_err) = run_parley(
         &root_c,
         &[
@@ -2551,7 +2553,7 @@ fn test_shared_resource_pool_cross_project_isolation_capacity_mismatch_and_error
     );
     assert!(cap_flag_err.contains("capacity mismatch"), "{cap_flag_err}");
 
-    let cfg_b_path = root_b.join(".parley").join("config.toml");
+    let cfg_b_path = home_for(&root_b).join(".parley").join("config.toml");
     let orig_b_cfg = std::fs::read_to_string(&cfg_b_path).unwrap();
     std::fs::write(
         &cfg_b_path,

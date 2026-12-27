@@ -191,11 +191,39 @@ tokens_per_message = 400
 tokens_per_reality_warning = 800
 tokens_per_proposal = 1200
 
-# Optional cross-project counted resource pools (isolated WAL store; fail closed on mismatch/unavailability):
+# A repository can only make the secret scan stricter than your own setting (see 4.2)
+[security]
+scan_secrets = true
+secret_action = "reject"   # "reject", "redact" or "warn"
+```
+
+### 4.2 `~/.parley/config.toml` (your own settings)
+
+Some settings reach beyond one repository, so parley reads them only from this file. It is optional, and you create it yourself:
+
+```toml
+# Secret scan for every repository. The stricter of this and the repository's own
+# [security] applies, so to loosen the scan, change or remove it there as well.
+[security]
+scan_secrets = true
+secret_action = "redact"
+
+# Clones that share one live store: path of the clone -> store name.
+# A clone's linked worktrees count as the clone.
+[shared_stores]
+"~/code/my-project" = "my-project"
+"~/code/my-project-2" = "my-project"
+
+# Cross-project counted resource pools (separate WAL store; fail closed on mismatch/unavailability).
+# Relative store paths start at ~/.parley/.
 [shared_resources."resource:shared-gpu"]
 store = "~/.local/share/parley/pools/shared-gpu.sqlite"
 capacity = 1
 ```
+
+`[storage] mode = "shared"` and `[shared_resources]` in a repository's `.parley/config.toml` are ignored, and so is a `[security]` section looser than yours. parley prints a warning that says what to set here instead. A repository's `.parley/config.toml` that is a link is ignored too, with a warning.
+
+### 4.3 Durable records
 
 Durable records are written as one YAML-frontmatter Markdown file per record under:
 - `.parley/decisions/<slug>.md`

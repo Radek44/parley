@@ -1,7 +1,9 @@
 use crate::brief::format_brief_markdown;
+use crate::config::{repo_config_path, Config};
 use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
 use crate::init::{resolve_enablement, DISABLED_MARKER, ENABLED_MARKER};
+use crate::store::resolve_existing_store_dir;
 use crate::telemetry::TelemetryRecord;
 use crate::util::{estimate_tokens, normalize_repo_path, now_utc, parse_ts};
 use crate::Engine;
@@ -18,9 +20,7 @@ pub(crate) fn is_parley_enabled_without_creating(
     if store_override.is_none() && std::env::var_os("PARLEY_DIR").is_none() {
         let maybe_store = git.map(|g| g.common_dir.join("parley"));
         let has_store_dir = maybe_store.as_ref().is_some_and(|d| d.exists());
-        let has_local_cfg = git
-            .map(|g| g.repo_root.join(".parley").join("config.toml").is_file())
-            .unwrap_or_else(|| cwd.join(".parley").join("config.toml").is_file());
+        let has_local_cfg = repo_config_path(git.map_or(cwd, |g| &g.repo_root)).is_some();
         if !has_store_dir && !has_local_cfg {
             return Ok((false, false));
         }
@@ -29,7 +29,13 @@ pub(crate) fn is_parley_enabled_without_creating(
                 return Ok((false, sd.join("state.db").is_file()));
             }
             let enabled = sd.join(ENABLED_MARKER).exists() || has_local_cfg;
-            return Ok((enabled, sd.join("state.db").is_file()));
+            let has_db = sd.join("state.db").is_file()
+                || (enabled && {
+                    let root = git.map_or(cwd, |g| &g.repo_root);
+                    let cfg = Config::load(root, git).unwrap_or_default();
+                    resolve_existing_store_dir(None, cwd, git, &cfg, None).is_some()
+                });
+            return Ok((enabled, has_db));
         }
     }
 

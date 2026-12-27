@@ -11,8 +11,8 @@ use crate::model::{
 use crate::security::{guard_opt_text, guard_text};
 use crate::util::{
     atomic_write, canonical_str, fmt_ts, format_relative_age, glob_covers, globs_overlap,
-    globs_overlap_with_exclusions, is_url, is_virtual_target, new_ulid, normalize_claim_target,
-    normalize_repo_path, normalize_scope_target, now_utc, parse_ts,
+    globs_overlap_with_exclusions, is_link, is_url, is_virtual_target, new_ulid,
+    normalize_claim_target, normalize_repo_path, normalize_scope_target, now_utc, parse_ts,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -64,7 +64,7 @@ fn short_sha256(input: &str, len: usize) -> String {
     hex::encode(hasher.finalize()).chars().take(len).collect()
 }
 
-fn sanitize_slug(input: &str, max_len: usize) -> String {
+pub(crate) fn sanitize_slug(input: &str, max_len: usize) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in input.chars() {
@@ -92,16 +92,20 @@ fn sanitize_slug(input: &str, max_len: usize) -> String {
 
 /// Derives a canonical `project_id` for the workspace:
 /// 1. `PARLEY_PROJECT` env var
-/// 2. `config.project_id` in `.parley/config.toml`
-/// 3. Normalized Git `origin` remote URL -> `<repo_name>-<8-char-sha256>`
-/// 4. Git root commit SHA -> `git-<first-12-chars>`
-/// 5. Fallback -> `<dir_slug>-<8-char-sha256-of-canonical-path>`
+/// 2. The shared store the user picked for this clone in `~/.parley/config.toml`
+/// 3. `config.project_id` in `.parley/config.toml`
+/// 4. Normalized Git `origin` remote URL -> `<repo_name>-<8-char-sha256>`
+/// 5. Git root commit SHA -> `git-<first-12-chars>`
+/// 6. Fallback -> `<dir_slug>-<8-char-sha256-of-canonical-path>`
 pub fn derive_project_id(config: &Config, git: Option<&GitContext>, cwd: &Path) -> String {
     if let Ok(env_proj) = std::env::var("PARLEY_PROJECT") {
         let trimmed = env_proj.trim();
         if !trimmed.is_empty() {
             return sanitize_slug(trimmed, 48);
         }
+    }
+    if let Some(ref shared) = config.shared_store {
+        return shared.clone();
     }
     if let Some(ref cfg_id) = config.project_id {
         let trimmed = cfg_id.trim();
@@ -136,54 +140,95 @@ pub fn resolve_home_dir(home_override: Option<&Path>) -> Option<PathBuf> {
         return Some(h.to_path_buf());
     }
     std::env::var_os("HOME")
-        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
 }
 
-/// Resolves the live local store directory:
+/// `<root>/.parley/local`, the store kept inside a project folder. Every part has to be a real
+/// folder or file, so that a project's store is always its own.
+pub fn folder_store_dir(root: &Path) -> Result<PathBuf, AppError> {
+    let durable = root.join(".parley");
+    let local = durable.join("local");
+    let entries = std::fs::read_dir(&local).into_iter().flatten().flatten();
+    let linked = [durable, local.clone()]
+        .into_iter()
+        .chain(entries.map(|entry| entry.path()))
+        .find(|path| is_link(path));
+    match linked {
+        Some(path) => Err(AppError::InvalidInput(format!(
+            "{} is a link, so the store in .parley/local is not used; replace it with a real \
+             file or folder, or pick a store yourself with --store or PARLEY_DIR",
+            path.display()
+        ))),
+        None => Ok(local),
+    }
+}
+
+/// A store folder named explicitly: the `--store` override, then `PARLEY_DIR`.
+fn explicit_store_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = override_dir {
+        return Some(dir.to_path_buf());
+    }
+    let env_dir = std::env::var("PARLEY_DIR").ok()?;
+    let trimmed = env_dir.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+/// `<home>/.local/share/parley/projects/<name>` when the user listed this clone under
+/// `[shared_stores]` in their own config. Nothing in the repository can select it.
+fn shared_store_dir(config: &Config, home_override: Option<&Path>) -> Option<PathBuf> {
+    let name = config.shared_store.as_deref()?;
+    Some(
+        resolve_home_dir(home_override)?
+            .join(".local")
+            .join("share")
+            .join("parley")
+            .join("projects")
+            .join(name),
+    )
+}
+
+/// The clone's own store folder, found without reading any config:
 /// 1. Explicit `--store` override
 /// 2. `PARLEY_DIR` env var
-/// 3. If `config.storage.is_shared()`: `<home>/.local/share/parley/projects/<project_id>` (if writable)
-/// 4. `<git.common_dir>/parley` (fallback to `<workspace>/.parley/local` if unwritable)
-/// 5. `<cwd>/.parley/local`
+/// 3. `<git.common_dir>/parley` (fallback to `<workspace>/.parley/local` if unwritable)
+/// 4. `<cwd>/.parley/local`
+///
+/// The `parley enable`/`disable` markers live here, so both work whatever the config files say.
+pub fn resolve_local_store_dir(
+    override_dir: Option<&Path>,
+    cwd: &Path,
+    git: Option<&GitContext>,
+) -> Result<PathBuf, AppError> {
+    if let Some(dir) = explicit_store_dir(override_dir) {
+        return Ok(dir);
+    }
+    if let Some(g) = git {
+        let candidate = g.common_dir.join("parley");
+        if is_dir_writable(&candidate) {
+            return Ok(candidate);
+        }
+        return folder_store_dir(&g.worktree_root);
+    }
+    folder_store_dir(cwd)
+}
+
+/// Resolves the live store directory: an explicit folder, then the shared store the user picked
+/// for this clone (if writable), then the clone's own store ([`resolve_local_store_dir`]).
 pub fn resolve_store_dir(
     override_dir: Option<&Path>,
     cwd: &Path,
     git: Option<&GitContext>,
     config: &Config,
-    project_id: &str,
     home_override: Option<&Path>,
-) -> PathBuf {
-    if let Some(dir) = override_dir {
-        return dir.to_path_buf();
+) -> Result<PathBuf, AppError> {
+    if let Some(dir) = explicit_store_dir(override_dir) {
+        return Ok(dir);
     }
-    if let Ok(env_dir) = std::env::var("PARLEY_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+    match shared_store_dir(config, home_override).filter(|dir| is_dir_writable(dir)) {
+        Some(dir) => Ok(dir),
+        None => resolve_local_store_dir(None, cwd, git),
     }
-    if config.storage.is_shared() {
-        if let Some(home) = resolve_home_dir(home_override) {
-            let shared_candidate = home
-                .join(".local")
-                .join("share")
-                .join("parley")
-                .join("projects")
-                .join(project_id);
-            if is_dir_writable(&shared_candidate) {
-                return shared_candidate;
-            }
-        }
-    }
-    if let Some(g) = git {
-        let candidate = g.common_dir.join("parley");
-        if is_dir_writable(&candidate) {
-            return candidate;
-        }
-        return g.worktree_root.join(".parley").join("local");
-    }
-    cwd.join(".parley").join("local")
 }
 
 /// Read-only store resolution that checks candidate locations for an existing `state.db`
@@ -193,45 +238,21 @@ pub fn resolve_existing_store_dir(
     cwd: &Path,
     git: Option<&GitContext>,
     config: &Config,
-    project_id: &str,
     home_override: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = override_dir {
-        return dir.join("state.db").is_file().then(|| dir.to_path_buf());
+    let has_db = |dir: &PathBuf| dir.join("state.db").is_file();
+    if let Some(dir) = explicit_store_dir(override_dir) {
+        return Some(dir).filter(has_db);
     }
-    if let Ok(env_dir) = std::env::var("PARLEY_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            return p.join("state.db").is_file().then_some(p);
-        }
-    }
-    if config.storage.is_shared() {
-        if let Some(home) = resolve_home_dir(home_override) {
-            let shared_candidate = home
-                .join(".local")
-                .join("share")
-                .join("parley")
-                .join("projects")
-                .join(project_id);
-            if shared_candidate.join("state.db").is_file() {
-                return Some(shared_candidate);
-            }
-        }
+    if let Some(dir) = shared_store_dir(config, home_override).filter(has_db) {
+        return Some(dir);
     }
     if let Some(g) = git {
-        let candidate = g.common_dir.join("parley");
-        if candidate.join("state.db").is_file() {
-            return Some(candidate);
-        }
-        let local = g.worktree_root.join(".parley").join("local");
-        if local.join("state.db").is_file() {
-            return Some(local);
-        }
-        return None;
+        return Some(g.common_dir.join("parley"))
+            .filter(has_db)
+            .or_else(|| folder_store_dir(&g.worktree_root).ok().filter(has_db));
     }
-    let local = cwd.join(".parley").join("local");
-    local.join("state.db").is_file().then_some(local)
+    folder_store_dir(cwd).ok().filter(has_db)
 }
 
 fn is_dir_writable(dir: &Path) -> bool {

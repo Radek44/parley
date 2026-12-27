@@ -306,17 +306,10 @@ impl Engine {
     pub fn open(cwd: &Path, store_override: Option<&Path>) -> Result<Self, AppError> {
         let cwd_abs = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let git = detect_git_context(&cwd_abs);
-        let repo_root = git.as_ref().map(|g| g.repo_root.as_path());
-        let config = Config::load(repo_root.or(Some(&cwd_abs)))?;
-        let project_id = derive_project_id(&config, git.as_ref(), repo_root.unwrap_or(&cwd_abs));
-        let store_dir = resolve_store_dir(
-            store_override,
-            &cwd_abs,
-            git.as_ref(),
-            &config,
-            &project_id,
-            None,
-        );
+        let root = git.as_ref().map_or(cwd_abs.as_path(), |g| &g.repo_root);
+        let config = Config::load(root, git.as_ref())?;
+        let project_id = derive_project_id(&config, git.as_ref(), root);
+        let store_dir = resolve_store_dir(store_override, &cwd_abs, git.as_ref(), &config, None)?;
         let store = Store::open(&store_dir, config.clone())?;
         if store.get_meta("project_id").ok().flatten().as_deref() != Some(project_id.as_str()) {
             let _ = store.set_meta("project_id", &project_id);

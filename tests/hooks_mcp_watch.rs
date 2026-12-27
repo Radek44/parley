@@ -49,7 +49,7 @@ fn test_durable_promote_and_fresh_store_ingest() {
 fn test_stdio_mcp_server_end_to_end() {
     let (_tmp, main_repo, _wt_auth) = setup_repo_with_worktree();
 
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&main_repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -293,7 +293,7 @@ fn test_mcp_dynamic_workspace_routing() {
         &["remote", "add", "origin", "https://github.com/org/beta.git"],
     );
 
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&neutral_cwd)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -986,7 +986,7 @@ fn test_discover_and_mcp_skip_disabled_repos() {
         run_parley_env(&repo, &["enable"], &[("PARLEY_HOME", &home_str)]).0,
         0
     );
-    let mut mcp_enable = Command::new(bin())
+    let mut mcp_enable = parley_command()
         .current_dir(&repo)
         .env("PARLEY_HOME", &home_str)
         .arg("mcp")
@@ -1043,7 +1043,7 @@ fn test_discover_and_mcp_skip_disabled_repos() {
         .iter()
         .any(|p| p["repo_root"] == repo_canon));
 
-    let mut mcp_root = Command::new(bin())
+    let mut mcp_root = parley_command()
         .current_dir("/")
         .env("PARLEY_HOME", &home_str)
         .arg("mcp")
@@ -1328,7 +1328,7 @@ fn test_sticky_mcp_identity_whoami_export_and_same_worktree_takeover_hint() {
     assert!(export_out.contains("export PARLEY_HARNESS='codex'"));
 
     // 2. Sticky MCP connection: first tool call binds agent_id/harness/workspace for later empty calls.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&neutral)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -1733,7 +1733,7 @@ fn test_upgrade_notifications_schema_guard_operator_cmd_and_mcp_reexec() {
         std::fs::set_permissions(&tmp_bin1, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::rename(&tmp_bin1, &live_bin).unwrap();
 
-        let mut child = Command::new(&live_bin)
+        let mut child = parley_command_for(Path::new(&live_bin))
             .current_dir(&mcp_repo)
             .env_remove("PARLEY_AGENT_ID")
             .env_remove("PARLEY_DIR")
@@ -1862,7 +1862,7 @@ fn test_blocked_session_notification_hook_preserves_claims_and_clears_on_progres
     assert_eq!(c, 0, "coord initial brief failed: {err}");
 
     // Simulate Claude Code Notification hook with permission_prompt payload on stdin.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -2270,7 +2270,7 @@ fn test_batch_task_and_fact_upserts_cli_and_mcp() {
     assert_eq!(fact_batch["failed"], 0);
 
     // MCP `action="batch"` for both `parley_task` and `parley_fact`.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -2679,7 +2679,7 @@ fn test_parley_ingest_dedup_attribution_and_http_mcp_endpoint() {
     assert!(err_nonloop.contains("auth-token"), "err={err_nonloop}");
 
     // 3. Spawn `parley mcp --http 127.0.0.1:0 --auth-token test-secret` and exercise endpoints.
-    let mut child = std::process::Command::new(bin())
+    let mut child = parley_command()
         .current_dir(repo)
         .args([
             "--agent",
@@ -2803,7 +2803,7 @@ fn test_http_mcp_origin_and_host_guard() {
         if let Some(tok) = token {
             args.extend(["--auth-token", tok]);
         }
-        let mut child = std::process::Command::new(bin())
+        let mut child = parley_command()
             .current_dir(repo)
             .env_remove("PARLEY_MCP_TOKEN")
             .args(&args)
@@ -2949,7 +2949,7 @@ fn test_http_mcp_origin_and_host_guard() {
 fn test_sweep_version_guard_outdated_mcp_warning_and_sweeper_build_events() {
     use rusqlite::Connection;
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let dir = TempDir::new().unwrap();
     let repo = dir.path();
@@ -3055,7 +3055,7 @@ fn test_sweep_version_guard_outdated_mcp_warning_and_sweeper_build_events() {
     }
 
     // Spawn MCP server on current binary (sweep v2 < store v99).
-    let mut mcp_child = Command::new(bin())
+    let mut mcp_child = parley_command()
         .args(["--format", "json", "mcp", "--no-auto-upgrade"])
         .current_dir(repo)
         .stdin(Stdio::piped())
@@ -3461,7 +3461,7 @@ fn test_board_task_notes_unattended_leave_task_and_mcp() {
     );
 
     // MCP parley_task(action="note") and parley_board over stdio JSON-RPC.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -3794,7 +3794,7 @@ fn test_message_corrections_and_retractions_cli_brief_watch_and_mcp() {
     );
 
     // MCP `parley_message` supports `corrects` & `retracts` (integer and string targets).
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -4922,17 +4922,11 @@ fn test_watch_once_renders_standalone_holds_and_shared_pools() {
         git(dir, &["commit", "-m", name]);
         let (code, _, err) = run_parley(dir, &["init"]);
         assert_eq!(code, 0, "init {name} stderr={err}");
-        let cfg_path = dir.join(".parley").join("config.toml");
-        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &cfg_path,
-            format!(
-                "[shared_resources.\"resource:watch-gpu\"]\nstore = {:?}\ncapacity = 1\n",
-                pool_db.to_string_lossy().as_ref()
-            ),
-        )
-        .unwrap();
     }
+    write_user_config(&format!(
+        "[shared_resources.\"resource:watch-gpu\"]\nstore = {:?}\ncapacity = 1\n",
+        pool_db.to_string_lossy().as_ref()
+    ));
 
     assert_eq!(
         run_parley(

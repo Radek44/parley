@@ -697,6 +697,17 @@ pub fn build_brief_with_meta(
             detail: Some(detail),
         });
     }
+    if !(mode == "delta" && cursor > 0) {
+        for warning in &config.warnings {
+            ws_warnings.push(RealityWarning {
+                kind: "config_warning".to_string(),
+                worktree: None,
+                paths: Vec::new(),
+                total_count: 0,
+                detail: Some(warning.clone()),
+            });
+        }
+    }
     ws_warnings.extend(workspace_warnings(
         store,
         &req.agent_id,
@@ -882,7 +893,8 @@ pub fn build_brief_with_meta(
     // Budgeted workspace warnings after direct messages.
     for rw in ws_warnings {
         let cost = estimate_json_tokens(&rw);
-        if used_tokens + cost <= max_tokens {
+        // A setting that is being ignored is always reported, even when the brief is full.
+        if rw.kind == "config_warning" || used_tokens + cost <= max_tokens {
             resp.reality_warnings.push(rw);
             used_tokens += cost;
         } else {

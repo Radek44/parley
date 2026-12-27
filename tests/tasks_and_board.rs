@@ -363,7 +363,7 @@ fn test_cheaper_polling_no_change_brief_done_count_and_own_tasks_first() {
     assert_eq!(nc_val["no_change"], true);
 
     // 3. MCP `parley_wait` accepts timeout_seconds > 120 (e.g. 300s) and wakes on reply.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -576,7 +576,7 @@ fn test_task_list_filters_compact_mode_and_limit() {
     assert!(compact_arr[0].get("status").is_some());
 
     // MCP parley_task(action="list") exposes total & remaining metadata and filters.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")
@@ -953,7 +953,7 @@ fn test_external_action_receipts_planned_overlap_warnings_and_timeline() {
     );
 
     // MCP parley_act (record + list) over stdio JSON-RPC.
-    let mut child = Command::new(bin())
+    let mut child = parley_command()
         .current_dir(&repo)
         .env_remove("PARLEY_AGENT_ID")
         .env_remove("PARLEY_DIR")

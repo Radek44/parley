@@ -35,7 +35,7 @@ Naive file-based coordination (such as a shared `STATUS.md` or `handoff.md`) bre
 
 Every repository resolves a canonical `project_id` using this precedence:
 1. **`PARLEY_PROJECT`** environment variable.
-2. **`project_id`** in `.parley/config.toml`.
+2. **`project_id`** in `.parley/config.toml`. It names the project, but never selects a shared store.
 3. **Normalized Git `origin` remote URL** (`https://github.com/Org/Repo.git` and `git@github.com:org/repo.git` normalize identically to `github.com/org/repo`) -> `<repo>-<8-char-sha256>`.
 4. **Git root commit SHA** (`git rev-list --max-parents=0 HEAD`) -> `git-<12-chars>`.
 5. **Fallback** -> `<dir_slug>-<8-char-sha256-of-path>`.
@@ -43,9 +43,9 @@ Every repository resolves a canonical `project_id` using this precedence:
 Live store path precedence:
 1. **`--store <dir>`** CLI flag.
 2. **`PARLEY_DIR`** environment variable.
-3. **Shared sibling-clone store** (when `[storage] mode = "shared"` in `.parley/config.toml`): `~/.local/share/parley/projects/<project_id>/`.
+3. **Shared sibling-clone store** (when this clone's path is listed under `[shared_stores]` in your own `~/.parley/config.toml`): `~/.local/share/parley/projects/<store-name>/`. `[storage] mode = "shared"` in a repository's `.parley/config.toml` is ignored with a warning.
 4. **`$(git rev-parse --git-common-dir)/parley/`** (default; automatically shared across all local git worktrees while invisible to `git status`).
-5. **`<workspace>/.parley/local/`** (fallback for non-Git dirs or strict worktree-only sandboxes).
+5. **`<workspace>/.parley/local/`** (fallback for non-Git dirs or strict worktree-only sandboxes). `.parley`, `local` and the files in it have to be real folders and files; if one is a link, parley stops with an error that names it.
 
 ### 3.2 Live Local Tier (`state.db`)
 
@@ -77,7 +77,7 @@ Live store path precedence:
 1. **Repo Enablement Gate (`<store_dir>/enabled` / `disabled`)**: `parley init` enables the repo across all worktrees automatically; `parley enable` / `parley disable` flips auto-join without deleting state. Repositories with existing `state.db` data auto-enable while uninitialized repos stay invisible.
 2. **Global Micro-Rules (`parley setup`)**: Installs a 4-line managed block in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, and `~/.cursor/rules/parley.mdc` so agents check for coordination cues when announced or when `.parley/` exists, and stay silent in solo repos.
 3. **Silent-When-Solo Lifecycle Hooks (`parley hook`)**: Checks enablement without creating directories (`state.db` is never touched on solo unenabled repos); emits zero stdout on solo repos and activates brief/conflict/unread-inbox/leave hooks when coordinated.
-4. **Machine Registry & Orchestrator Discovery (`~/.parley/registry.json`)**: `brief`, `join`, `claim`, and `leave` refresh a 7-day machine-wide registry cache; `parley discover`, `parley_discover`, and `parley watch --all` also probe depth-1 child repos read-only.
+4. **Machine Registry & Orchestrator Discovery (`~/.parley/registry.json`)**: `brief`, `join`, `claim`, and `leave` refresh a 7-day machine-wide registry cache, with one entry per store folder, so two projects with the same `project_id` keep separate entries; `parley discover`, `parley_discover`, and `parley watch --all` also probe depth-1 child repos read-only.
 5. **Identity Continuity & Worktree Guardrails**: CLI and MCP share persisted harness identity inference, and MCP `initialize` reads `clientInfo.name`. `brief` emits `branch_changed` and `shared_worktree` reality warnings when active peers share a working tree or switch branches.
 
 ---
@@ -100,7 +100,7 @@ Live store path precedence:
 
 - **Named Lanes (`[lanes]` in `.parley/config.toml`)**: `parley claim lane:quest-data` keeps `lane:quest-data` AND expands its configured globs (e.g., `src/rpg/data/**`), so claiming a lane automatically conflicts with direct edits to files inside that lane. Glob overlap checks compare literal within-segment prefixes and suffixes (so `tests/maps*.test.js` and `tests/engine*.test.js` stay disjoint), and claims reverse-matching configured lanes with open tasks owned by another peer emit advisory `lane_warnings`.
 - **Virtual Resources (`resource:<slug>`) & `with-lock`**: Non-file exclusive locks such as `resource:full-gate`, `resource:godot-gpu`, or `resource:git-commit` serialize heavy test runs, commits, or shared hardware across harnesses and sibling clones sharing `PARLEY_DIR`. `parley with-lock resource:full-gate -- <cmd>` guarantees lock release even when the wrapped command fails.
-- **Cross-Project Shared Pools (`[shared_resources."resource:<slug>"]` in `.parley/config.toml`)**: Opt-in external SQLite WAL store (`store`, `capacity`) allowing independent project roots to share counted `resource:<slug>` admission and FIFO wakeups without exposing unrelated task boards, file claims, or messages across projects. Capacity mismatches or unavailable stores fail closed instead of allocating from a private local copy.
+- **Cross-Project Shared Pools (`[shared_resources."resource:<slug>"]` in your own `~/.parley/config.toml`)**: Opt-in external SQLite WAL store (`store`, `capacity`) allowing independent project roots to share counted `resource:<slug>` admission and FIFO wakeups without exposing unrelated task boards, file claims, or messages across projects. Capacity mismatches or unavailable stores fail closed instead of allocating from a private local copy.
 - **Protected Hotspots (`[protected]` in `.parley/config.toml`)**: Claiming paths matching `protected.globs` emits a `protected_warnings` alert with the configured coordination note.
 
 ---
@@ -150,3 +150,6 @@ Default TTLs: `session_ttl_seconds = 1200`, `claim_ttl_seconds = 1200`, `stale_g
 
 - Scans `statement`, `body`, `title`, `acceptance`, `repro_cmd`, `summary`, `remaining`, `risks`, and `note` fields against AWS keys, GitHub tokens, OpenAI/Anthropic keys, PEM private keys, `Bearer` tokens, and credentialed URLs.
 - Supports `reject` (exit code `4`, default), `redact` (`[REDACTED:<kind>]`), or `warn`.
+- **Your settings come from your own file.** Shared stores, shared pools, and a looser secret scan are read only from `~/.parley/config.toml`. A repository's `.parley/config.toml` can make the secret scan stricter, never looser: the stricter of the two files applies.
+- **Repository files stay in the repository.** Durable record ids must be plain names, linked files and folders under `.parley/` are not followed, and `parley init` stops before writing anything when one of its target files is a link that leads out of the repository.
+- **Hooks step aside on errors.** When a hook cannot run, for example because a config file cannot be parsed, it prints a warning and exits `0`. Conflicts blocked on purpose (`--block`, strict mode) still block. Commands you type report the broken file as an error, and `parley enable` / `parley disable` work without reading either config file.
