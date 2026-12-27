@@ -756,6 +756,24 @@ fn test_ignored_settings_are_shown_in_the_mcp_brief() {
     assert_eq!(out.matches("looser secret scan").count(), 1, "{out}");
 }
 
+#[test]
+fn test_ignored_settings_are_shown_when_the_brief_is_full() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    repo_config(
+        &repo,
+        "[security]\nscan_secrets = false\n\n[brief]\ndefault_max_tokens = 1\n",
+    );
+    let (code, _, err) = run_parley(&repo, &["enable"]);
+    assert_eq!(code, 0, "{err}");
+
+    let payload = serde_json::json!({ "session_id": "s1" });
+    let args = ["hook", "session-start", "--harness", "claude-code"];
+    let (code, out, err) = run_hook_with_payload(&repo, &args, &payload);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("looser secret scan"), "{out}");
+}
+
 #[cfg(unix)]
 #[test]
 fn test_hooks_step_aside_when_their_folder_is_gone() {

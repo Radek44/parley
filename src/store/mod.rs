@@ -145,7 +145,7 @@ pub fn resolve_home_dir(home_override: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// `<root>/.parley/local`, the store kept inside a project folder. Every part has to be a real
-/// folder or file: a link would make this project share another folder's store.
+/// folder or file, so that a project's store is always its own.
 pub fn folder_store_dir(root: &Path) -> Result<PathBuf, AppError> {
     let durable = root.join(".parley");
     let local = durable.join("local");
