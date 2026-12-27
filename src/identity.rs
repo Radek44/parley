@@ -110,6 +110,8 @@ const CLAUDE_WINDOW_VERSION: [u32; 3] = [2, 1, 214];
 pub struct Window {
     pub pid: u32,
     pub session: String,
+    /// Told by the window's MCP server, which knows only the session it was started with.
+    pub from_server: bool,
 }
 
 impl Window {
@@ -126,6 +128,7 @@ impl Window {
         Some(Self {
             pid,
             session: Self::session_from_env()?,
+            from_server: false,
         })
     }
 
@@ -146,6 +149,7 @@ impl Window {
             Some(Self {
                 pid: std::os::unix::process::parent_id(),
                 session: Self::session_from_env()?,
+                from_server: true,
             })
         }
         #[cfg(not(unix))]

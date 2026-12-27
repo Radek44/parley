@@ -300,7 +300,7 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - `parley_claim` with `action: "release"` and `claim_id` releases that one claim of the caller; its other claims stay, including ones that overlap it.
 - A proposal waiting for the caller's vote is never omitted from a brief for budget.
 - `parley_message` with `answers` or `reply_to` naming a task id records the id in `refs` instead of failing.
-- Looking at existing claims and saving the new one is one locked step. When several agents ask at the same moment, one gets the claim without a conflict and each of the others sees it (or is refused under `--strict`); a pool never has more holders than its capacity.
+- Looking at existing claims and saving the new one is one locked step. When several agents ask at the same moment, one gets the claim without a conflict and each of the others sees it (or is refused under `--strict`); claims with `--capacity` never get more seats than that, and wait in the order they asked.
 - A claim granted over a live exclusive claim answers `CONTESTED claim …` instead of `ok claim …`, and the first owner receives one direct `warning` message naming the overlap. Renewals do not repeat it.
 - A proposal the caller has not voted on carries its text (`body`, up to 600 characters) in the brief.
 - The inbox hint names open requests (`1 open request(s) for you: R-1`) and open proposals awaiting the caller's vote, and gives the matching next step.

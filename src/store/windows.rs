@@ -8,26 +8,62 @@
 
 use super::*;
 use crate::identity::{short_hash, Window};
-use crate::util::{is_window_process_alive, window_process_start};
+use crate::util::{is_same_process_alive, process_started};
 
-/// Rows of windows that ended this long ago are dropped.
-const WINDOW_ROW_DAYS: i64 = 30;
+/// How long a closed window can be resumed as the same agent.
+const SESSION_ROW_DAYS: i64 = 30;
 
+/// A running window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct WindowRow {
+struct ProcessRow {
     agent: String,
-    /// The session the window shows now. Its MCP server may still report an older one.
+    /// The session it shows now.
     session: String,
-    /// Start time of the process, on `pid` rows: a pid alone can be reused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started: Option<String>,
+    /// Only the window's MCP server was heard so far. It may not know the real session, so
+    /// the first hook or shell command can still correct the agent.
+    #[serde(default)]
+    provisional: bool,
+}
+
+/// The agent a session was last.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionRow {
+    agent: String,
     at: String,
 }
 
+#[derive(Default)]
 struct WindowTable {
-    /// Rows by pid and by session id.
-    pids: Vec<(u32, WindowRow)>,
-    sessions: Vec<(String, WindowRow)>,
+    processes: Vec<(u32, ProcessRow)>,
+    sessions: Vec<(String, SessionRow)>,
+}
+
+impl WindowTable {
+    fn process(&self, pid: u32) -> Option<&ProcessRow> {
+        self.processes
+            .iter()
+            .find_map(|(p, row)| (*p == pid).then_some(row))
+    }
+
+    fn session(&self, session: &str) -> Option<&SessionRow> {
+        self.sessions
+            .iter()
+            .find_map(|(s, row)| (s == session).then_some(row))
+    }
+
+    /// The other running windows of `agent`. The table holds running ones only.
+    fn others<'t>(
+        &'t self,
+        agent: &'t str,
+        window: &'t Window,
+    ) -> impl Iterator<Item = &'t ProcessRow> {
+        self.processes
+            .iter()
+            .filter(move |(pid, row)| *pid != window.pid && row.agent == agent)
+            .map(|(_, row)| row)
+    }
 }
 
 fn pid_key(scope: &str, pid: u32) -> String {
@@ -39,97 +75,114 @@ fn session_key(scope: &str, session: &str) -> String {
 }
 
 impl Store {
-    /// The agent id `window` already has, if nothing about the window is new.
-    pub fn known_window_agent(
-        &self,
-        scope: &str,
-        window: &Window,
-    ) -> Result<Option<String>, AppError> {
-        let by_pid = self.window_row(&pid_key(scope, window.pid))?;
-        let by_session = self.window_row(&session_key(scope, &window.session))?;
-        Ok(match (by_pid, by_session) {
-            (Some(p), Some(s)) if p.agent == s.agent => Some(p.agent),
-            _ => None,
-        })
-    }
-
     /// The agent id of `window` in `scope` (one checkout and harness). `base` is the
-    /// checkout's stable id. `joined` is an agent that already works here without a known
-    /// window, and is taken over in preference to `base`.
+    /// checkout's stable id.
     pub fn agent_for_window(
         &self,
         scope: &str,
         window: &Window,
-        base: &str,
-        joined: Option<&str>,
+        base: impl FnOnce() -> Result<String, AppError>,
     ) -> Result<String, AppError> {
+        if let Some(agent) = self.known_window_agent(scope, window)? {
+            return Ok(agent);
+        }
+        let base = base()?;
         // Two windows that open together must not both get the stable id.
-        let started = window_process_start(window.pid);
         self.in_write_tx(|| {
-            let table = self.window_table(scope)?;
-            let agent = self.choose_window_agent(&table, window, &started, base, joined)?;
-            let row = WindowRow {
-                agent: agent.clone(),
-                session: window.session.clone(),
-                started,
-                at: fmt_ts(now_utc()),
-            };
-            self.set_window_row(&pid_key(scope, window.pid), &row)?;
-            let row = WindowRow {
-                started: None,
-                ..row
-            };
-            self.set_window_row(&session_key(scope, &window.session), &row)?;
+            let table = self.sweep_windows(scope)?;
+            let current = table.process(window.pid).cloned();
+            let agent = self.choose_window_agent(scope, &table, window, &base)?;
+            if let Some(guess) = current.filter(|row| row.agent != agent) {
+                // Nobody works as the agent the MCP server had picked before.
+                if table.others(&guess.agent, window).next().is_none() {
+                    self.leave_session(&guess.agent, None)?;
+                }
+            }
+            self.save_window(scope, window, &agent)?;
             Ok(agent)
         })
     }
 
+    /// Makes `agent` the agent of `window`, unless the window already works as another one:
+    /// an agent that joins next to it is a subagent then.
+    pub fn assign_window(&self, scope: &str, window: &Window, agent: &str) -> Result<(), AppError> {
+        self.in_write_tx(|| {
+            let table = self.sweep_windows(scope)?;
+            if let Some(row) = table.process(window.pid) {
+                let works = self.get_session(&row.agent)?.is_some_and(|s| {
+                    matches!(s.status.as_str(), "active" | "stale" | "blocked" | "away")
+                });
+                if row.agent == agent || works {
+                    return Ok(());
+                }
+            }
+            self.save_window(scope, window, agent)
+        })
+    }
+
+    /// The agent `window` already is, when nothing about the window is new.
+    fn known_window_agent(&self, scope: &str, window: &Window) -> Result<Option<String>, AppError> {
+        let Some(row) = self.window_row::<ProcessRow>(&pid_key(scope, window.pid))? else {
+            return Ok(None);
+        };
+        let started = process_started(window.pid);
+        if started.is_some() && row.started != started {
+            return Ok(None);
+        }
+        let known = if window.from_server {
+            true
+        } else {
+            !row.provisional
+                && row.session == window.session
+                && self
+                    .window_row::<SessionRow>(&session_key(scope, &window.session))?
+                    .is_some_and(|s| s.agent == row.agent)
+        };
+        Ok(known.then_some(row.agent))
+    }
+
     fn choose_window_agent(
         &self,
+        scope: &str,
         table: &WindowTable,
         window: &Window,
-        started: &Option<String>,
         base: &str,
-        joined: Option<&str>,
     ) -> Result<String, AppError> {
-        // The same process is the same window, whatever session it shows now.
-        let same_process = table.pids.iter().find(|(pid, row)| {
-            *pid == window.pid && (started.is_none() || row.started == *started)
-        });
-        if let Some((_, row)) = same_process {
-            return Ok(row.agent.clone());
-        }
-
         // A known session in a new process was resumed, unless its old window went on to
         // another session and still runs.
-        let known = table.sessions.iter().find(|(s, _)| *s == window.session);
-        if let Some((_, row)) = known {
-            let moved_on = self
-                .live_windows(table, &row.agent, window, started)?
-                .iter()
-                .any(|other| other.session != window.session);
-            if !moved_on {
-                return Ok(row.agent.clone());
-            }
+        let resumed = table
+            .session(&window.session)
+            .map(|row| row.agent.as_str())
+            .filter(|agent| {
+                table
+                    .others(agent, window)
+                    .all(|other| other.session == window.session)
+            });
+        // The same process is the same window, whatever session it shows now.
+        if let Some(row) = table.process(window.pid) {
+            let agent = match resumed {
+                Some(agent) if row.provisional && !window.from_server => agent,
+                _ => &row.agent,
+            };
+            return Ok(agent.to_string());
         }
-
-        for candidate in joined.into_iter().chain([base]) {
-            if self
-                .live_windows(table, candidate, window, started)?
-                .is_empty()
-            {
-                self.forget_windows_of(candidate)?;
-                self.forget_old_windows(table)?;
-                return Ok(candidate.to_string());
-            }
+        if let Some(agent) = resumed {
+            return Ok(agent.to_string());
         }
-        self.forget_old_windows(table)?;
+        if table.others(base, window).next().is_none() {
+            // The sessions of its former window are other agents from now on.
+            for (session, row) in &table.sessions {
+                if row.agent == base {
+                    self.delete_meta(&session_key(scope, session))?;
+                }
+            }
+            return Ok(base.to_string());
+        }
         let mut len = 4;
         loop {
             let own = format!("{base}-{}", short_hash(&window.session, len));
-            let taken = |row: &WindowRow| row.agent == own;
-            let used = table.pids.iter().any(|(_, r)| taken(r))
-                || table.sessions.iter().any(|(_, r)| taken(r));
+            let used = table.processes.iter().any(|(_, r)| r.agent == own)
+                || table.sessions.iter().any(|(_, r)| r.agent == own);
             if !used || len >= 32 {
                 return Ok(own);
             }
@@ -137,105 +190,91 @@ impl Store {
         }
     }
 
-    /// Rows of the other windows that still run as `agent`.
-    fn live_windows<'t>(
-        &self,
-        table: &'t WindowTable,
-        agent: &str,
-        window: &Window,
-        started: &Option<String>,
-    ) -> Result<Vec<&'t WindowRow>, AppError> {
-        // Where processes can't be looked up (some sandboxes), the session lease decides.
-        let agent_is_live = match started {
-            Some(_) => true,
-            None => self.get_session(agent)?.is_some_and(|s| {
-                matches!(s.status.as_str(), "active" | "stale" | "blocked" | "away")
-            }),
+    fn save_window(&self, scope: &str, window: &Window, agent: &str) -> Result<(), AppError> {
+        let key = pid_key(scope, window.pid);
+        let before = self.window_row::<ProcessRow>(&key)?;
+        let row = ProcessRow {
+            agent: agent.to_string(),
+            session: match &before {
+                Some(row) if window.from_server => row.session.clone(),
+                _ => window.session.clone(),
+            },
+            started: process_started(window.pid)
+                .or_else(|| before.as_ref().and_then(|row| row.started.clone())),
+            provisional: window.from_server && before.is_none_or(|row| row.provisional),
         };
-        Ok(table
-            .pids
-            .iter()
-            .filter(|(pid, row)| *pid != window.pid && row.agent == agent)
-            .filter(|(pid, row)| match started {
-                Some(_) => is_window_process_alive(*pid, row.started.as_deref()),
-                None => agent_is_live,
-            })
-            .map(|(_, row)| row)
-            .collect())
+        self.set_window_row(&key, &row)?;
+
+        let key = session_key(scope, &window.session);
+        if window.from_server && self.window_row::<SessionRow>(&key)?.is_some() {
+            return Ok(());
+        }
+        let row = SessionRow {
+            agent: agent.to_string(),
+            at: fmt_ts(now_utc()),
+        };
+        self.set_window_row(&key, &row)
     }
 
-    /// True when a window is, or was last, `agent`.
-    pub fn has_window(&self, scope: &str, agent: &str) -> Result<bool, AppError> {
-        let table = self.window_table(scope)?;
-        Ok(table.pids.iter().any(|(_, row)| row.agent == agent))
-    }
-
-    fn window_row(&self, key: &str) -> Result<Option<WindowRow>, AppError> {
-        Ok(self
-            .get_meta(key)?
-            .and_then(|raw| serde_json::from_str(&raw).ok()))
-    }
-
-    fn set_window_row(&self, key: &str, row: &WindowRow) -> Result<(), AppError> {
-        let raw = serde_json::to_string(row).map_err(|e| AppError::Internal(e.into()))?;
-        self.set_meta(key, &raw)
-    }
-
-    fn window_table(&self, scope: &str) -> Result<WindowTable, AppError> {
+    /// Reads the windows of `scope`, dropping processes that ended and sessions that
+    /// nobody resumed for a long time.
+    fn sweep_windows(&self, scope: &str) -> Result<WindowTable, AppError> {
         let prefix = format!("window:{scope}:");
-        let mut stmt = self
-            .conn
-            .prepare("SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1")?;
-        let rows = stmt
-            .query_map(params![prefix], |row| {
+        let rows = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?2")?;
+            // `;` is the character after `:`.
+            let end = format!("window:{scope};");
+            let rows = stmt.query_map(params![prefix, end], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut table = WindowTable {
-            pids: Vec::new(),
-            sessions: Vec::new(),
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
         };
-        for (key, raw) in rows {
-            let Ok(row) = serde_json::from_str::<WindowRow>(&raw) else {
-                continue;
-            };
+        let mut table = WindowTable::default();
+        for (key, raw) in &rows {
             let name = &key[prefix.len()..];
             if let Some(pid) = name.strip_prefix("pid:").and_then(|p| p.parse().ok()) {
-                table.pids.push((pid, row));
-            } else if let Some(session) = name.strip_prefix("session:") {
-                table.sessions.push((session.to_string(), row));
+                match serde_json::from_str::<ProcessRow>(raw) {
+                    Ok(row) if is_same_process_alive(pid, row.started.as_deref()) => {
+                        table.processes.push((pid, row));
+                    }
+                    _ => self.delete_meta(key)?,
+                }
+            }
+        }
+        let cutoff = fmt_ts(now_utc() - Duration::days(SESSION_ROW_DAYS));
+        for (key, raw) in &rows {
+            let name = &key[prefix.len()..];
+            if let Some(session) = name.strip_prefix("session:") {
+                match serde_json::from_str::<SessionRow>(raw) {
+                    Ok(row)
+                        if row.at >= cutoff
+                            || table.processes.iter().any(|(_, p)| p.agent == row.agent) =>
+                    {
+                        table.sessions.push((session.to_string(), row));
+                    }
+                    _ => self.delete_meta(key)?,
+                }
             }
         }
         Ok(table)
     }
 
-    fn forget_windows_of(&self, agent: &str) -> Result<(), AppError> {
-        self.conn.execute(
-            "DELETE FROM meta WHERE substr(key, 1, 7) = 'window:' AND json_valid(value) AND json_extract(value, '$.agent') = ?1",
-            params![agent],
-        )?;
+    fn delete_meta(&self, key: &str) -> Result<(), AppError> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
         Ok(())
     }
 
-    fn forget_old_windows(&self, table: &WindowTable) -> Result<(), AppError> {
-        let cutoff = fmt_ts(now_utc() - Duration::days(WINDOW_ROW_DAYS));
-        let all = || {
-            let pids = table.pids.iter().map(|(_, row)| row);
-            pids.chain(table.sessions.iter().map(|(_, row)| row))
-        };
-        let old: BTreeSet<&str> = all()
-            .filter(|row| row.at < cutoff)
-            .map(|row| row.agent.as_str())
-            .collect();
-        for agent in old {
-            let in_use = all().any(|row| row.agent == agent && row.at >= cutoff)
-                || table.pids.iter().any(|(pid, row)| {
-                    row.agent == agent && is_window_process_alive(*pid, row.started.as_deref())
-                });
-            if !in_use {
-                self.forget_windows_of(agent)?;
-            }
-        }
-        Ok(())
+    fn window_row<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>, AppError> {
+        Ok(self
+            .get_meta(key)?
+            .and_then(|raw| serde_json::from_str(&raw).ok()))
+    }
+
+    fn set_window_row<T: Serialize>(&self, key: &str, row: &T) -> Result<(), AppError> {
+        let raw = serde_json::to_string(row).map_err(|e| AppError::Internal(e.into()))?;
+        self.set_meta(key, &raw)
     }
 }

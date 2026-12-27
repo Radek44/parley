@@ -383,7 +383,7 @@ impl Engine {
             .filter(|s| !s.trim().is_empty());
         if self.infer_identity && explicit.is_none() && env_agent.is_none() && harness.is_none() {
             let detected = detect_harness_from_env();
-            if let Some(id) = self.window_agent(detected.as_deref(), true)? {
+            if let Some(id) = self.window_agent(detected.as_deref())? {
                 return Ok((id, "claude-code".to_string()));
             }
             if let Some(sess) = self.sole_worktree_session(detected.as_deref())? {
@@ -405,7 +405,7 @@ impl Engine {
             None => detect_harness_from_env().unwrap_or_else(|| normalize_harness(None)),
         };
         let own_window = if explicit.is_none() && env_agent.is_none() {
-            self.window_agent(Some(&h), false)?
+            self.window_agent(Some(&h))?
         } else {
             None
         };
@@ -424,24 +424,30 @@ impl Engine {
     }
 
     /// The agent id of the window this call comes from, when the call is Claude Code's own.
-    /// With `adopt`, the window takes over an agent that is alone here and has no window yet.
-    fn window_agent(&self, harness: Option<&str>, adopt: bool) -> Result<Option<String>, AppError> {
+    fn window_agent(&self, harness: Option<&str>) -> Result<Option<String>, AppError> {
         let (Some("claude-code"), Some(window)) = (harness, &self.window) else {
             return Ok(None);
         };
         let scope = identity_scope("claude-code", self.worktree_path());
-        if let Some(id) = self.store.known_window_agent(&scope, window)? {
-            return Ok(Some(id));
-        }
-        let base = resolve_agent_id(None, "claude-code", self.worktree_path(), &self.store_dir)?;
-        let joined = match self.sole_worktree_session(harness)? {
-            Some(s) if adopt && !self.store.has_window(&scope, &s.agent_id)? => Some(s.agent_id),
-            _ => None,
+        let base = || resolve_agent_id(None, "claude-code", self.worktree_path(), &self.store_dir);
+        self.store.agent_for_window(&scope, window, base).map(Some)
+    }
+
+    /// A window that joins under a name of its own is that agent in later calls too.
+    fn assign_window(
+        &self,
+        explicit: Option<&str>,
+        harness: &str,
+        parent: Option<&str>,
+    ) -> Result<(), AppError> {
+        let explicit = explicit.map(str::trim).filter(|s| !s.is_empty());
+        let (Some(agent), None, "claude-code", Some(window)) =
+            (explicit, parent, harness, &self.window)
+        else {
+            return Ok(());
         };
-        let id = self
-            .store
-            .agent_for_window(&scope, window, &base, joined.as_deref())?;
-        Ok(Some(id))
+        let scope = identity_scope("claude-code", self.worktree_path());
+        self.store.assign_window(&scope, window, agent)
     }
 
     /// The single active agent session registered in this worktree (optionally for one
@@ -539,6 +545,7 @@ impl Engine {
         replaces: Option<String>,
     ) -> Result<(BriefResponse, BriefTelemetryMeta), AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.assign_window(agent_override, &norm_h, parent_agent_id.as_deref())?;
         let res = build_brief_with_meta(
             &self.store,
             &self.config,
@@ -579,6 +586,7 @@ impl Engine {
         observer: bool,
     ) -> Result<Session, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
+        self.assign_window(agent_override, &norm_h, parent_agent_id)?;
         let sess = self.store.upsert_session(
             &agent_id,
             &norm_h,

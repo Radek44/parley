@@ -454,6 +454,20 @@ fn test_window_identity_steps_aside() {
     assert_ne!(a, b);
 }
 
+/// Who a shell command is whose window is this test process.
+fn own_shell_agent(repo: &Path, session: &str) -> String {
+    let out = parley_command()
+        .current_dir(repo)
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_PID", std::process::id().to_string())
+        .env("CLAUDE_CODE_SESSION_ID", session)
+        .args(["--format", "json", "whoami"])
+        .output()
+        .unwrap();
+    let who: Value = serde_json::from_slice(&out.stdout).unwrap();
+    who["agent_id"].as_str().unwrap().to_string()
+}
+
 /// Asks a stdio MCP server started by this test process who it is.
 fn mcp_agent(repo: &Path, session: &str, version: &str) -> String {
     let mut child = parley_command()
@@ -498,24 +512,178 @@ fn test_mcp_server_is_the_same_agent_as_its_window() {
     let base = other.agent(&repo);
 
     // This test process plays the window: it starts the MCP server and the shell command.
-    let shell = |session: &str| {
-        let out = parley_command()
-            .current_dir(&repo)
-            .env("CLAUDECODE", "1")
-            .env("CLAUDE_PID", std::process::id().to_string())
-            .env("CLAUDE_CODE_SESSION_ID", session)
-            .args(["--format", "json", "whoami"])
-            .output()
-            .unwrap();
-        let who: Value = serde_json::from_slice(&out.stdout).unwrap();
-        who["agent_id"].as_str().unwrap().to_string()
-    };
     let server = mcp_agent(&repo, "s-startup", "2.1.358");
     assert_ne!(server, base);
     // Same session, and one that the server never hears about.
-    assert_eq!(shell("s-startup"), server);
-    assert_eq!(shell("s-after-clear"), server);
+    assert_eq!(own_shell_agent(&repo, "s-startup"), server);
+    assert_eq!(own_shell_agent(&repo, "s-after-clear"), server);
     assert_eq!(mcp_agent(&repo, "s-startup", "2.1.358"), server);
     // A version whose shell can't name its window: the server doesn't split off alone.
     assert_eq!(mcp_agent(&repo, "s-startup", "2.1.100"), base);
+}
+
+#[test]
+fn test_a_resumed_window_is_itself_even_if_its_server_was_first() {
+    let tmp = TempDir::new().unwrap();
+    let repo = enabled_repo(&tmp);
+    let first = ClaudeWindow::open("s-first");
+    let mut second = ClaudeWindow::open("s-second");
+    let base = first.agent(&repo);
+    let id = second.agent(&repo);
+    second.close();
+
+    // This test process resumes it. Its server starts first and only knows a startup id.
+    assert_ne!(mcp_agent(&repo, "s-startup", "2.1.358"), base);
+    assert_eq!(own_shell_agent(&repo, "s-second"), id);
+    assert_eq!(mcp_agent(&repo, "s-startup", "2.1.358"), id);
+    let live = active_session_ids(&status_json(&repo));
+    assert!(
+        live.len() <= 2,
+        "the server's first guess is gone: {live:?}"
+    );
+}
+
+#[test]
+fn test_a_server_with_an_old_session_does_not_give_its_window_away() {
+    let tmp = TempDir::new().unwrap();
+    let repo = enabled_repo(&tmp);
+    let first = ClaudeWindow::open("s-first");
+    let base = first.agent(&repo);
+    // This test process is the second window; it moves on from its first session.
+    let own = own_shell_agent(&repo, "s-second");
+    assert_eq!(own_shell_agent(&repo, "s-second-cleared"), own);
+    let mut third = ClaudeWindow::open("s-second");
+    let third_id = third.agent(&repo);
+    assert_eq!(mcp_agent(&repo, "s-second", "2.1.358"), own);
+    third.close();
+    let fourth = ClaudeWindow::open("s-second");
+    assert_eq!(fourth.agent(&repo), third_id);
+    let distinct: std::collections::BTreeSet<_> = [base, own, third_id].into_iter().collect();
+    assert_eq!(distinct.len(), 3, "{distinct:?}");
+}
+
+#[test]
+fn test_windows_stay_apart_where_ps_cannot_run() {
+    let tmp = TempDir::new().unwrap();
+    let repo = enabled_repo(&tmp);
+    let (one, two) = (ClaudeWindow::open("s-one"), ClaudeWindow::open("s-two"));
+    let git_only = tmp.path().join("bin");
+    std::fs::create_dir_all(&git_only).unwrap();
+    let git = Command::new("/bin/sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let git = String::from_utf8(git.stdout).unwrap();
+    std::os::unix::fs::symlink(git.trim(), git_only.join("git")).unwrap();
+    let who = |w: &ClaudeWindow| {
+        let mut cmd = w.command(&repo, &["--format", "json", "whoami"]);
+        let out = cmd.env("PATH", &git_only).output().unwrap();
+        let who: Value = serde_json::from_slice(&out.stdout).unwrap();
+        who["agent_id"].as_str().unwrap().to_string()
+    };
+    let (a, b) = (who(&one), who(&two));
+    assert_ne!(a, b);
+    assert_eq!((one.agent(&repo), two.agent(&repo)), (a, b));
+}
+
+#[test]
+fn test_a_window_follows_the_agent_it_joined_as() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+    let one = ClaudeWindow::open("s-one");
+    let base = one.agent(&repo);
+    assert_eq!(one.run(&repo, &["join", "--agent", "me"]).0, 0);
+    assert_eq!(one.agent(&repo), "me");
+    // A subagent that joins next to a working window does not take the window over.
+    let sub = ["join", "--agent", "sub"];
+    assert_eq!(one.run(&repo, &sub).0, 0);
+    assert_eq!(one.agent(&repo), "me");
+    // Another window does not become an agent that belongs to this one.
+    let two = ClaudeWindow::open("s-two");
+    assert_eq!(two.agent(&repo), base);
+}
+
+#[test]
+fn test_ended_windows_leave_no_rows_behind() {
+    let tmp = TempDir::new().unwrap();
+    let repo = enabled_repo(&tmp);
+    let keep = ClaudeWindow::open("s-keep");
+    keep.agent(&repo);
+    for _ in 0..4 {
+        ClaudeWindow::open("s-again").agent(&repo);
+    }
+    let conn = rusqlite::Connection::open(repo.join(".git/parley/state.db")).unwrap();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key LIKE 'window:%:pid:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(rows <= 2, "{rows} process rows");
+}
+
+#[test]
+fn test_a_lapsed_claim_does_not_come_back_after_someone_took_it() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("store");
+    let mut config = Config::default();
+    config.leases.stale_grace_seconds = 0;
+    let (a, b) = (
+        Store::open(&dir, config.clone()).unwrap(),
+        Store::open(&dir, config).unwrap(),
+    );
+    let join = |store: &Store, id: &str| {
+        store
+            .upsert_session(
+                id,
+                "codex",
+                None,
+                "/tmp/race",
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                None,
+            )
+            .unwrap();
+    };
+    join(&a, "racer1");
+    a.acquire_claim(request(1, "src/a.rs"), None).unwrap();
+    // The other agent looks around just before the lease ends and claims just after.
+    b.sweep_leases(chrono::Utc::now()).unwrap();
+    let conn = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+    conn.execute_batch("UPDATE claims SET lease_expires_at = '2020-01-01T00:00:00Z'")
+        .unwrap();
+    let mine = b.acquire_claim(request(2, "src/a.rs"), None).unwrap();
+    assert!(mine.claim.is_some());
+    join(&a, "racer1");
+    let holders: Vec<String> = a
+        .list_claims(false)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.agent_id)
+        .collect();
+    assert_eq!(holders, vec!["racer2"]);
+}
+
+#[test]
+fn test_an_exclusive_holder_fills_a_pool_seat() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(&tmp.path().join("store"), Config::default()).unwrap();
+    store
+        .acquire_claim(request(0, "resource:gpu"), None)
+        .unwrap();
+    for agent in 1..4 {
+        let seat = ClaimAcquireRequest {
+            capacity: Some(1),
+            ..request(agent, "resource:gpu")
+        };
+        let res = store.acquire_claim(seat, None).unwrap();
+        assert!(res.claim.is_none(), "agent {agent} got a seat");
+        assert_eq!(res.queue_position, Some(agent));
+    }
 }

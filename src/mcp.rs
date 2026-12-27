@@ -1961,7 +1961,10 @@ fn call_tool(
                 .touch_mcp_server(std::process::id(), &state.transport, tracked_agent);
         }
         if let Some((ref aid, ref hid)) = caller_identity {
-            if state.bound_agent.is_none() {
+            // A window's agent is looked up on every call: the window's first hook may
+            // correct it, and it differs between checkouts.
+            let explicit = opt_str(&args, "agent_id").is_some();
+            if state.bound_agent.is_none() && (explicit || state.window.is_none()) {
                 state.bound_agent = Some(aid.clone());
             }
             if state.bound_harness.is_none()

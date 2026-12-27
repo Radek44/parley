@@ -272,6 +272,9 @@ impl Store {
         repo_root: Option<&Path>,
     ) -> Result<ClaimAcquireResult, AppError> {
         let now = now_utc();
+        // A lease that ran out since the last sweep ends here for good. Otherwise its
+        // owner could renew it after someone else got the claim.
+        self.last_swept_ms.set(None);
         self.sweep_leases(now)?;
 
         let expired_external_advisories = self.collect_expired_external_advisories(
@@ -353,7 +356,7 @@ impl Store {
             .any(|c| c.owner_status == "active" && (c.mode == "exclusive" || mode == "exclusive"));
 
         if let Some(cap) = req.capacity {
-            if !(req.force || has_blocking) {
+            if !(req.force || strict && has_blocking) {
                 let active_claims = self.list_claims(false)?;
                 let mut effective_cap = cap;
                 let mut full_res: Option<(String, u32, usize)> = None;
@@ -995,7 +998,7 @@ impl Store {
             .query_row(
                 "SELECT id, resource, agent_id, capacity, intent, status, created_at \
                  FROM resource_queues WHERE resource = ?1 AND agent_id = ?2 AND status = 'waiting' \
-                 ORDER BY created_at ASC, id ASC LIMIT 1",
+                 ORDER BY rowid ASC LIMIT 1",
                 params![resource, agent_id],
                 |row| {
                     let cap_i: i64 = row.get(3)?;
@@ -1047,7 +1050,7 @@ impl Store {
         };
 
         let mut stmt = self.conn.prepare(
-            "SELECT id FROM resource_queues WHERE resource = ?1 AND status = 'waiting' ORDER BY created_at ASC, id ASC",
+            "SELECT id FROM resource_queues WHERE resource = ?1 AND status = 'waiting' ORDER BY rowid ASC",
         )?;
         let ids: Vec<String> = stmt
             .query_map(params![resource], |row| row.get(0))?
@@ -1066,7 +1069,7 @@ impl Store {
     ) -> Result<Vec<ResourceQueueEntry>, AppError> {
         let sql = if waiting_only {
             "SELECT id, resource, agent_id, capacity, intent, status, created_at \
-             FROM resource_queues WHERE status = 'waiting' ORDER BY resource ASC, created_at ASC, id ASC"
+             FROM resource_queues WHERE status = 'waiting' ORDER BY resource ASC, rowid ASC"
         } else {
             "SELECT id, resource, agent_id, capacity, intent, status, created_at \
              FROM resource_queues ORDER BY created_at DESC LIMIT 100"
@@ -1100,7 +1103,7 @@ impl Store {
                 .query_row(
                     "SELECT id, resource, agent_id, capacity, intent, status, created_at \
                      FROM resource_queues WHERE resource = ?1 AND status = 'waiting' \
-                     ORDER BY created_at ASC, id ASC LIMIT 1",
+                     ORDER BY rowid ASC LIMIT 1",
                     params![g],
                     |row| {
                         let cap_i: i64 = row.get(3)?;
