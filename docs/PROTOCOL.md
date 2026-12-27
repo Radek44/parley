@@ -221,7 +221,7 @@ store = "~/.local/share/parley/pools/shared-gpu.sqlite"
 capacity = 1
 ```
 
-`[storage] mode = "shared"` and `[shared_resources]` in a repository's `.parley/config.toml` are ignored, and so is a `[security]` section looser than yours. parley prints a warning that says what to set here instead.
+`[storage] mode = "shared"` and `[shared_resources]` in a repository's `.parley/config.toml` are ignored, and so is a `[security]` section looser than yours. parley prints a warning that says what to set here instead. A repository's `.parley/config.toml` that is a link is ignored too, with a warning.
 
 ### 4.3 Durable records
 

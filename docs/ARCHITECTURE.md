@@ -45,7 +45,7 @@ Live store path precedence:
 2. **`PARLEY_DIR`** environment variable.
 3. **Shared sibling-clone store** (when this clone's path is listed under `[shared_stores]` in your own `~/.parley/config.toml`): `~/.local/share/parley/projects/<store-name>/`. `[storage] mode = "shared"` in a repository's `.parley/config.toml` is ignored with a warning.
 4. **`$(git rev-parse --git-common-dir)/parley/`** (default; automatically shared across all local git worktrees while invisible to `git status`).
-5. **`<workspace>/.parley/local/`** (fallback for non-Git dirs or strict worktree-only sandboxes).
+5. **`<workspace>/.parley/local/`** (fallback for non-Git dirs or strict worktree-only sandboxes). `.parley`, `local` and the files in it have to be real folders and files; if one is a link, parley stops with an error that names it.
 
 ### 3.2 Live Local Tier (`state.db`)
 
@@ -77,7 +77,7 @@ Live store path precedence:
 1. **Repo Enablement Gate (`<store_dir>/enabled` / `disabled`)**: `parley init` enables the repo across all worktrees automatically; `parley enable` / `parley disable` flips auto-join without deleting state. Repositories with existing `state.db` data auto-enable while uninitialized repos stay invisible.
 2. **Global Micro-Rules (`parley setup`)**: Installs a 4-line managed block in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, and `~/.cursor/rules/parley.mdc` so agents check for coordination cues when announced or when `.parley/` exists, and stay silent in solo repos.
 3. **Silent-When-Solo Lifecycle Hooks (`parley hook`)**: Checks enablement without creating directories (`state.db` is never touched on solo unenabled repos); emits zero stdout on solo repos and activates brief/conflict/unread-inbox/leave hooks when coordinated.
-4. **Machine Registry & Orchestrator Discovery (`~/.parley/registry.json`)**: `brief`, `join`, `claim`, and `leave` refresh a 7-day machine-wide registry cache; `parley discover`, `parley_discover`, and `parley watch --all` also probe depth-1 child repos read-only.
+4. **Machine Registry & Orchestrator Discovery (`~/.parley/registry.json`)**: `brief`, `join`, `claim`, and `leave` refresh a 7-day machine-wide registry cache, with one entry per store folder, so two projects with the same `project_id` keep separate entries; `parley discover`, `parley_discover`, and `parley watch --all` also probe depth-1 child repos read-only.
 5. **Identity Continuity & Worktree Guardrails**: CLI and MCP share persisted harness identity inference, and MCP `initialize` reads `clientInfo.name`. `brief` emits `branch_changed` and `shared_worktree` reality warnings when active peers share a working tree or switch branches.
 
 ---

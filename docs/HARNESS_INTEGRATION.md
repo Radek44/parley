@@ -159,6 +159,8 @@ When `--hooks` is enabled:
 1. **`pre-commit` claim check**: Checks staged files (`git diff --cached --name-only`) via `parley claim --check-only`.
    - In `advisory` mode: warns on overlapping active claims.
    - In `strict` mode: aborts commit with exit code `3` unless `PARLEY_FORCE=1` is set.
+   - If the check itself can't run (for example because a config file can't be read), it prints a note and the commit goes ahead.
+   - Hooks installed by an earlier version keep their old behavior until you run `parley init --hooks` again.
 
 ---
 
