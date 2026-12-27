@@ -149,34 +149,38 @@ impl Store {
         base: &str,
     ) -> Result<String, AppError> {
         // A known session in a new process was resumed, unless its old window went on to
-        // another session and still runs.
+        // another session and still runs. What a server guessed for its window doesn't count.
         let resumed = table
             .session(&window.session)
             .map(|row| row.agent.as_str())
             .filter(|agent| {
                 table
                     .others(agent, window)
-                    .all(|other| other.session == window.session)
+                    .all(|other| other.provisional || other.session == window.session)
             });
         // The same process is the same window, whatever session it shows now.
-        if let Some(row) = table.process(window.pid) {
-            let agent = match resumed {
-                Some(agent) if row.provisional && !window.from_server => agent,
-                _ => &row.agent,
-            };
-            return Ok(agent.to_string());
+        let row = table.process(window.pid);
+        if let Some(row) = row.filter(|row| window.from_server || !row.provisional) {
+            return Ok(row.agent.clone());
         }
         if let Some(agent) = resumed {
             return Ok(agent.to_string());
         }
-        if table.others(base, window).next().is_none() {
-            // The sessions of its former window are other agents from now on.
-            for (session, row) in &table.sessions {
-                if row.agent == base {
-                    self.delete_meta(&session_key(scope, session))?;
+        let guess = row.map(|row| row.agent.as_str());
+        for free in guess.into_iter().chain([base]) {
+            if table.others(free, window).next().is_some() {
+                continue;
+            }
+            if !window.from_server {
+                // Sessions of its former window are other agents from now on.
+                let own = |session: &str| row.is_some_and(|row| row.session == session);
+                for (session, former) in &table.sessions {
+                    if former.agent == free && !own(session) {
+                        self.delete_meta(&session_key(scope, session))?;
+                    }
                 }
             }
-            return Ok(base.to_string());
+            return Ok(free.to_string());
         }
         let mut len = 4;
         loop {
@@ -276,5 +280,82 @@ impl Store {
     fn set_window_row<T: Serialize>(&self, key: &str, row: &T) -> Result<(), AppError> {
         let raw = serde_json::to_string(row).map_err(|e| AppError::Internal(e.into()))?;
         self.set_meta(key, &raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Process(std::process::Child);
+
+    impl Process {
+        fn start() -> Self {
+            let mut sleep = std::process::Command::new("sleep");
+            Self(sleep.arg("60").spawn().unwrap())
+        }
+
+        fn seen(&self, session: &str, from_server: bool) -> Window {
+            Window {
+                pid: self.0.id(),
+                session: session.to_string(),
+                from_server,
+            }
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn test_windows_restored_together_find_themselves() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path(), Config::default()).unwrap();
+        let id = |w: Window| {
+            store
+                .agent_for_window("wt-claude-code", &w, || Ok("base".to_string()))
+                .unwrap()
+        };
+        let (a, b) = (Process::start(), Process::start());
+        assert_eq!(id(a.seen("s-a", false)), "base");
+        let b_id = id(b.seen("s-b", false));
+        assert_ne!(b_id, "base");
+        drop((a, b));
+
+        // Both servers start before any hook, and know only startup ids.
+        let (a, b, c) = (Process::start(), Process::start(), Process::start());
+        id(b.seen("start-b", true));
+        id(a.seen("start-a", true));
+        let c_guess = id(c.seen("start-c", true));
+        assert_eq!(id(a.seen("s-a", false)), "base");
+        assert_eq!(id(b.seen("s-b", false)), b_id);
+        assert_eq!(id(c.seen("s-new", false)), c_guess);
+        // The servers follow.
+        assert_eq!(id(a.seen("start-a", true)), "base");
+        assert_eq!(id(b.seen("start-b", true)), b_id);
+    }
+
+    #[test]
+    fn test_a_new_window_gives_way_to_the_resumed_owner_of_its_guess() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path(), Config::default()).unwrap();
+        let id = |w: Window| {
+            store
+                .agent_for_window("wt-claude-code", &w, || Ok("base".to_string()))
+                .unwrap()
+        };
+        let a = Process::start();
+        assert_eq!(id(a.seen("s-a", false)), "base");
+        drop(a);
+        let (a, new) = (Process::start(), Process::start());
+        assert_eq!(id(new.seen("start-new", true)), "base");
+        assert_eq!(id(a.seen("s-a", false)), "base");
+        let own = id(new.seen("s-new", false));
+        assert_ne!(own, "base");
+        assert_eq!(id(new.seen("start-new", true)), own);
     }
 }

@@ -139,9 +139,11 @@ impl Window {
         if harness_from_client_name(name).as_deref() != Some("claude-code") {
             return None;
         }
-        let mut parts = version.split(['.', '-', '+']).map(|p| p.parse::<u32>());
-        let mut next = || parts.next().and_then(Result::ok);
-        if [next()?, next()?, next()?] < CLAUDE_WINDOW_VERSION {
+        let numbers: Vec<u32> = version
+            .split(['.', '-', '+'])
+            .map_while(|part| part.parse().ok())
+            .collect();
+        if numbers.len() >= 3 && numbers[..3] < CLAUDE_WINDOW_VERSION[..] {
             return None;
         }
         #[cfg(unix)]

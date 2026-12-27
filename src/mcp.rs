@@ -1951,7 +1951,10 @@ fn call_tool(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .is_some_and(|s| !s.is_empty());
-            let tracked_agent = if name == "parley_join" || explicit_agent {
+            let tracked_agent = if name == "parley_join"
+                || explicit_agent
+                || (state.window.is_some() && state.bound_agent.is_none())
+            {
                 caller_identity.as_ref().map(|(a, _)| a.as_str())
             } else {
                 state.bound_agent.as_deref()
