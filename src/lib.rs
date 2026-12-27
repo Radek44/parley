@@ -24,7 +24,9 @@ use crate::brief::{build_brief_with_meta, BriefRequest, BriefTelemetryMeta};
 use crate::config::Config;
 use crate::error::AppError;
 use crate::git::{detect_git_context, GitContext};
-use crate::identity::{detect_harness_from_env, normalize_harness, resolve_agent_id};
+use crate::identity::{
+    detect_harness_from_env, identity_scope, normalize_harness, resolve_agent_id, Window,
+};
 use crate::model::{
     ActionRecord, ActionRecordResult, BoardReport, BriefResponse, Claim, ClaimReleaseRequest,
     Event, Fact, Handoff, Hold, McpServerRecord, Message, Proposal, ProposalVoteOutcome,
@@ -68,6 +70,8 @@ pub struct Engine {
     /// calls like `parley with-lock` act as the agent that ran them instead of spawning
     /// an `other-*` ghost session. MCP keeps this off: the client identifies itself.
     pub infer_identity: bool,
+    /// The Claude Code window this call comes from, if known.
+    pub window: Option<Window>,
 }
 
 pub const SCHEMA_VERSION: u32 = 2;
@@ -322,12 +326,14 @@ impl Engine {
             store_dir,
             store,
             infer_identity: false,
+            window: None,
         })
     }
 
     pub fn open_for_cli(cwd: &Path, store_override: Option<&Path>) -> Result<Self, AppError> {
         let mut engine = Self::open(cwd, store_override)?;
         engine.infer_identity = true;
+        engine.window = Window::from_env();
         Ok(engine)
     }
 
@@ -377,6 +383,9 @@ impl Engine {
             .filter(|s| !s.trim().is_empty());
         if self.infer_identity && explicit.is_none() && env_agent.is_none() && harness.is_none() {
             let detected = detect_harness_from_env();
+            if let Some(id) = self.window_agent(detected.as_deref(), true)? {
+                return Ok((id, "claude-code".to_string()));
+            }
             if let Some(sess) = self.sole_worktree_session(detected.as_deref())? {
                 return Ok((sess.agent_id, sess.harness));
             }
@@ -395,7 +404,15 @@ impl Engine {
             Some(raw) => normalize_harness(Some(raw)),
             None => detect_harness_from_env().unwrap_or_else(|| normalize_harness(None)),
         };
-        let id = resolve_agent_id(explicit, &h, self.worktree_path(), &self.store_dir)?;
+        let own_window = if explicit.is_none() && env_agent.is_none() {
+            self.window_agent(Some(&h), false)?
+        } else {
+            None
+        };
+        let id = match own_window {
+            Some(id) => id,
+            None => resolve_agent_id(explicit, &h, self.worktree_path(), &self.store_dir)?,
+        };
         if harness.is_none() {
             if let Some(sess) = self.store.get_session(&id)? {
                 if sess.harness != "other" {
@@ -404,6 +421,27 @@ impl Engine {
             }
         }
         Ok((id, h))
+    }
+
+    /// The agent id of the window this call comes from, when the call is Claude Code's own.
+    /// With `adopt`, the window takes over an agent that is alone here and has no window yet.
+    fn window_agent(&self, harness: Option<&str>, adopt: bool) -> Result<Option<String>, AppError> {
+        let (Some("claude-code"), Some(window)) = (harness, &self.window) else {
+            return Ok(None);
+        };
+        let scope = identity_scope("claude-code", self.worktree_path());
+        if let Some(id) = self.store.known_window_agent(&scope, window)? {
+            return Ok(Some(id));
+        }
+        let base = resolve_agent_id(None, "claude-code", self.worktree_path(), &self.store_dir)?;
+        let joined = match self.sole_worktree_session(harness)? {
+            Some(s) if adopt && !self.store.has_window(&scope, &s.agent_id)? => Some(s.agent_id),
+            _ => None,
+        };
+        let id = self
+            .store
+            .agent_for_window(&scope, window, &base, joined.as_deref())?;
+        Ok(Some(id))
     }
 
     /// The single active agent session registered in this worktree (optionally for one

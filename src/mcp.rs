@@ -1,5 +1,6 @@
 use crate::brief::format_brief_markdown;
 use crate::error::AppError;
+use crate::identity::Window;
 use crate::model::{FactEvidence, VerifiedCommand};
 use crate::Engine;
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,20 @@ struct McpSessionState {
     transport: String,
     #[serde(default)]
     last_store_dir: Option<PathBuf>,
+    /// The Claude Code window that started this server (stdio only).
+    #[serde(default)]
+    window: Option<Window>,
+}
+
+/// Opens the project at `cwd` on behalf of the client behind `window`.
+fn open_engine(
+    cwd: &Path,
+    store_override: Option<&Path>,
+    window: Option<&Window>,
+) -> Result<Engine, AppError> {
+    let mut engine = Engine::open(cwd, store_override)?;
+    engine.window = window.cloned();
+    Ok(engine)
 }
 
 impl McpSessionState {
@@ -71,6 +86,7 @@ impl McpSessionState {
             bound_harness: default_harness.map(str::to_string),
             transport: transport.to_string(),
             last_store_dir: None,
+            window: None,
         }
     }
 
@@ -701,6 +717,7 @@ fn auto_join_instructions(
     store_override: Option<&Path>,
     agent: Option<&str>,
     harness: Option<&str>,
+    window: Option<&Window>,
 ) -> Option<String> {
     let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let Some(git) = crate::git::detect_git_context(&cwd) else {
@@ -729,7 +746,7 @@ fn auto_join_instructions(
     if !enablement.enabled {
         return None;
     }
-    let engine = Engine::open(&cwd, store_override).ok()?;
+    let engine = open_engine(&cwd, store_override, window).ok()?;
     let me = engine
         .join(agent, harness, None, None, None, None, None, false)
         .ok()?;
@@ -844,6 +861,13 @@ fn handle_request(
                     .and_then(|v| v.as_str())
                     .and_then(crate::identity::harness_from_client_name);
             }
+            let client = |field: &str| {
+                let value = params.pointer(&format!("/clientInfo/{field}"));
+                value.and_then(|v| v.as_str()).unwrap_or_default()
+            };
+            if state.transport == "stdio" {
+                state.window = Window::from_mcp_client(client("name"), client("version"));
+            }
             let mut result = json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {
@@ -860,6 +884,7 @@ fn handle_request(
                 store_override,
                 state.bound_agent.as_deref(),
                 state.bound_harness.as_deref(),
+                state.window.as_ref(),
             ) {
                 result["instructions"] = Value::String(text);
             }
@@ -881,7 +906,8 @@ fn handle_request(
                 store_override,
             ) {
                 if enabled && has_db {
-                    if let Ok(engine) = Engine::open(&cwd_abs, store_override) {
+                    if let Ok(engine) = open_engine(&cwd_abs, store_override, state.window.as_ref())
+                    {
                         let (aid, hid) = engine
                             .identity(default_agent, default_harness)
                             .map(|(a, h)| (Some(a), Some(h)))
@@ -936,6 +962,7 @@ fn handle_request(
                 store_override,
                 state.bound_agent.as_deref(),
                 state.bound_harness.as_deref(),
+                state.window.as_ref(),
                 uri,
             )
         }
@@ -978,7 +1005,7 @@ fn call_tool(
             let projects = crate::registry::discover_projects(&target_cwd, None, include_all);
             return Ok(json!({ "projects": projects }));
         }
-        let engine = Engine::open(&target_cwd, store_override)?;
+        let engine = open_engine(&target_cwd, store_override, state.window.as_ref())?;
         caller_identity = engine.identity(agent_override, harness_override).ok();
 
         let mut val = match name {
@@ -2027,7 +2054,9 @@ fn call_tool(
             if name != "parley_discover" {
                 if let Ok(target_cwd) = resolve_target_cwd(&base_cwd, workspace_override.as_deref())
                 {
-                    if let Ok(engine) = Engine::open(&target_cwd, store_override) {
+                    if let Ok(engine) =
+                        open_engine(&target_cwd, store_override, state.window.as_ref())
+                    {
                         let ident = engine.identity(agent_override, harness_override).ok();
                         let aid = ident.as_ref().map(|(a, _)| a.as_str()).or(agent_override);
                         let hid = ident.as_ref().map(|(_, h)| h.as_str()).or(harness_override);
@@ -2081,12 +2110,14 @@ fn read_resource(
     store_override: Option<&Path>,
     default_agent: Option<&str>,
     default_harness: Option<&str>,
+    window: Option<&Window>,
     uri: &str,
 ) -> Result<Value, (i32, String)> {
     let (base_uri, ws) = parse_resource_uri(uri);
     let target_cwd =
         resolve_target_cwd(session_cwd, ws.as_deref()).map_err(|e| (-32602, e.to_string()))?;
-    let engine = Engine::open(&target_cwd, store_override).map_err(|e| (-32000, e.to_string()))?;
+    let engine =
+        open_engine(&target_cwd, store_override, window).map_err(|e| (-32000, e.to_string()))?;
 
     match base_uri {
         "parley://brief" => {

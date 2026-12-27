@@ -570,6 +570,38 @@ pub fn parse_ps_etime_seconds(s: &str) -> Option<u64> {
     }
 }
 
+/// Start time of a harness window's process, in a form that does not depend on the caller's
+/// time zone or language: hooks, shells and MCP servers of one window compare it.
+/// `None` when the process is gone or processes can't be looked up here.
+pub fn window_process_start(pid: u32) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())?;
+        let start = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!start.is_empty()).then_some(start)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// True when `pid` runs and is still the process that started at `started`.
+pub fn is_window_process_alive(pid: u32, started: Option<&str>) -> bool {
+    match (window_process_start(pid), started) {
+        (Some(now), Some(then)) => now == then,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 /// Returns the OS process start-time token (`ps -p <pid> -o lstart=`) when `pid` is live.
 pub fn process_start_token(pid: u32) -> Option<String> {
     if pid == 0 {

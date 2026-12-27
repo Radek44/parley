@@ -1295,6 +1295,7 @@ mod facts_messages_proposals;
 mod handoffs_alerts;
 mod sessions;
 mod tasks_board;
+mod windows;
 
 fn parse_message_targets(raw: &[String]) -> Vec<String> {
     let mut out = Vec::new();

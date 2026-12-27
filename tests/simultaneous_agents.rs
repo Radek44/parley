@@ -223,3 +223,299 @@ fn test_simultaneous_with_lock_runs_one_command_at_a_time() {
         }
     }
 }
+
+/// A Claude Code window: a running process and the session it shows.
+struct ClaudeWindow {
+    process: std::process::Child,
+    session: String,
+}
+
+impl ClaudeWindow {
+    fn open(session: &str) -> Self {
+        Self {
+            process: Command::new("sleep").arg("300").spawn().unwrap(),
+            session: session.to_string(),
+        }
+    }
+
+    fn command(&self, repo: &Path, args: &[&str]) -> Command {
+        let mut cmd = parley_command();
+        cmd.current_dir(repo)
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_PID", self.process.id().to_string())
+            .env("CLAUDE_CODE_SESSION_ID", &self.session)
+            .args(args);
+        cmd
+    }
+
+    fn run(&self, repo: &Path, args: &[&str]) -> (i32, String) {
+        let out = self.command(repo, args).output().unwrap();
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        (out.status.code().unwrap_or(-1), text)
+    }
+
+    /// Calls a hook the way Claude Code does, with its JSON on stdin.
+    fn hook(&self, repo: &Path, name: &str, payload: Value) -> String {
+        let mut child = self
+            .command(repo, &["hook", name, "--harness", "claude-code"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(payload.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn agent(&self, repo: &Path) -> String {
+        let (code, out) = self.run(repo, &["--format", "json", "whoami"]);
+        assert_eq!(code, 0, "{out}");
+        let who: Value = serde_json::from_str(&out).unwrap();
+        who["agent_id"].as_str().unwrap().to_string()
+    }
+
+    fn close(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Drop for ClaudeWindow {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn enabled_repo(tmp: &TempDir) -> std::path::PathBuf {
+    let repo = init_plain_repo(tmp);
+    assert_eq!(run_parley(&repo, &["enable"]).0, 0);
+    repo
+}
+
+fn worktree_agent(repo: &Path) -> String {
+    let args = ["--format", "json", "--harness", "claude-code", "whoami"];
+    let (code, out, err) = run_parley(repo, &args);
+    assert_eq!(code, 0, "{err}");
+    let who: Value = serde_json::from_str(&out).unwrap();
+    who["agent_id"].as_str().unwrap().to_string()
+}
+
+fn claim_owners(repo: &Path) -> Vec<String> {
+    let mut owners: Vec<String> = status_json(repo)["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["status"] == "active")
+        .map(|c| c["agent_id"].as_str().unwrap().to_string())
+        .collect();
+    owners.sort();
+    owners
+}
+
+#[test]
+fn test_two_windows_in_one_checkout_are_two_agents() {
+    let tmp = TempDir::new().unwrap();
+    let repo = enabled_repo(&tmp);
+    let (one, two) = (ClaudeWindow::open("s-one"), ClaudeWindow::open("s-two"));
+    one.hook(&repo, "session-start", json!({ "session_id": "s-one" }));
+    let brief = two.hook(&repo, "session-start", json!({ "session_id": "s-two" }));
+
+    let (a, b) = (one.agent(&repo), two.agent(&repo));
+    assert_eq!(a, worktree_agent(&repo), "the first window keeps the id");
+    assert!(b.starts_with(&format!("{a}-")), "{b}");
+    assert!(brief.contains("share this worktree"), "{brief}");
+
+    // Each is warned about the other's file, and not about its own.
+    assert_eq!(one.run(&repo, &["claim", "README.md"]).0, 0);
+    let edit = json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Edit",
+        "tool_input": { "file_path": repo.join("README.md") },
+    });
+    let warned = two.hook(&repo, "pre-edit", edit.clone());
+    assert!(warned.contains(&a), "{warned}");
+    let own = one.hook(&repo, "pre-edit", edit);
+    assert!(!own.contains("claim"), "{own}");
+    let (code, out) = two.run(&repo, &["claim", "README.md", "--strict"]);
+    assert_eq!(code, 3, "{out}");
+
+    // Closing one leaves the other's claims alone.
+    assert_eq!(two.run(&repo, &["claim", "docs/**"]).0, 0);
+    let mut both = vec![a.clone(), b];
+    both.sort();
+    assert_eq!(claim_owners(&repo), both);
+    two.hook(&repo, "session-end", json!({ "session_id": "s-two" }));
+    assert_eq!(claim_owners(&repo), vec![a]);
+}
+
+#[test]
+fn test_windows_that_open_together_get_one_id_each() {
+    let tmp = TempDir::new().unwrap();
+    let repo = enabled_repo(&tmp);
+    let windows: Vec<_> = (0..6)
+        .map(|i| ClaudeWindow::open(&format!("s-{i}")))
+        .collect();
+    // Two calls per window: its hook and its shell may both be first.
+    let calls: Vec<_> = windows
+        .iter()
+        .flat_map(|w| [w, w])
+        .map(|w| {
+            let mut cmd = w.command(&repo, &["--format", "json", "whoami"]);
+            cmd.stdout(Stdio::piped()).spawn().unwrap()
+        })
+        .collect();
+    let ids: Vec<String> = calls
+        .into_iter()
+        .map(|c| {
+            let out = c.wait_with_output().unwrap();
+            let who: Value = serde_json::from_slice(&out.stdout).unwrap();
+            who["agent_id"].as_str().unwrap().to_string()
+        })
+        .collect();
+    for pair in ids.chunks(2) {
+        assert_eq!(pair[0], pair[1], "one window, one id");
+    }
+    let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), windows.len(), "{ids:?}");
+    assert!(distinct.contains(&worktree_agent(&repo)), "{ids:?}");
+}
+
+#[test]
+fn test_a_window_keeps_its_id_through_clear_and_resume() {
+    let tmp = TempDir::new().unwrap();
+    let repo = enabled_repo(&tmp);
+    let one = ClaudeWindow::open("s-one");
+    let mut two = ClaudeWindow::open("s-two");
+    let (a, b) = (one.agent(&repo), two.agent(&repo));
+    assert_ne!(a, b);
+
+    // `/clear` gives the process a new session.
+    two.session = "s-two-cleared".to_string();
+    assert_eq!(two.agent(&repo), b);
+
+    // The session it left, resumed next to it, is another window.
+    let mut left_behind = ClaudeWindow::open("s-two");
+    let c = left_behind.agent(&repo);
+    assert!(c != a && c != b, "{c}");
+    left_behind.close();
+
+    // Closed and resumed later: a new process, the same agent.
+    two.close();
+    let resumed = ClaudeWindow::open("s-two-cleared");
+    assert_eq!(resumed.agent(&repo), b);
+    assert_eq!(one.agent(&repo), a);
+}
+
+#[test]
+fn test_the_next_window_continues_as_the_same_agent() {
+    let tmp = TempDir::new().unwrap();
+    let repo = enabled_repo(&tmp);
+    let mut first = ClaudeWindow::open("s-monday");
+    let id = first.agent(&repo);
+    assert_eq!(first.run(&repo, &["claim", "README.md"]).0, 0);
+    // Killed without a SessionEnd hook: its claims are still there for the next one.
+    first.close();
+    let next = ClaudeWindow::open("s-tuesday");
+    assert_eq!(next.agent(&repo), id);
+    assert_eq!(next.run(&repo, &["claim", "README.md", "--strict"]).0, 0);
+}
+
+#[test]
+fn test_window_identity_steps_aside() {
+    let tmp = TempDir::new().unwrap();
+    let repo = enabled_repo(&tmp);
+    let (one, two) = (ClaudeWindow::open("s-one"), ClaudeWindow::open("s-two"));
+    let (a, b) = (one.agent(&repo), two.agent(&repo));
+
+    let (_, out) = two.run(&repo, &["--agent", "me", "whoami", "--export"]);
+    assert!(out.contains("PARLEY_AGENT_ID='me'"), "{out}");
+    let out = two
+        .command(&repo, &["whoami", "--export"])
+        .env("PARLEY_AGENT_ID", "pinned")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("PARLEY_AGENT_ID='pinned'"), "{text}");
+    // Another harness started from the window's shell is not the window.
+    let (_, out) = two.run(&repo, &["--harness", "codex", "whoami", "--export"]);
+    assert!(out.contains("PARLEY_AGENT_ID='codex-"), "{out}");
+    // Versions that don't name their process share the checkout's id, as before.
+    let out = two
+        .command(&repo, &["whoami", "--export"])
+        .env_remove("CLAUDE_PID")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains(&format!("PARLEY_AGENT_ID='{a}'")), "{text}");
+    assert_ne!(a, b);
+}
+
+/// Asks a stdio MCP server started by this test process who it is.
+fn mcp_agent(repo: &Path, session: &str, version: &str) -> String {
+    let mut child = parley_command()
+        .current_dir(repo)
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_SESSION_ID", session)
+        // Inherited from a window further up; not the one that started this server.
+        .env("CLAUDE_PID", "1")
+        .args(["--format", "json", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |req: Value| -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "clientInfo": { "name": "claude-code", "version": version } }
+    }));
+    let brief = send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": { "name": "parley_brief", "arguments": {} }
+    }));
+    drop(stdin);
+    let _ = child.wait();
+    let id = mcp_json(&brief)["agent_id"].as_str().unwrap().to_string();
+    id
+}
+
+#[test]
+fn test_mcp_server_is_the_same_agent_as_its_window() {
+    let tmp = TempDir::new().unwrap();
+    let repo = enabled_repo(&tmp);
+    let other = ClaudeWindow::open("s-other");
+    let base = other.agent(&repo);
+
+    // This test process plays the window: it starts the MCP server and the shell command.
+    let shell = |session: &str| {
+        let out = parley_command()
+            .current_dir(&repo)
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_PID", std::process::id().to_string())
+            .env("CLAUDE_CODE_SESSION_ID", session)
+            .args(["--format", "json", "whoami"])
+            .output()
+            .unwrap();
+        let who: Value = serde_json::from_slice(&out.stdout).unwrap();
+        who["agent_id"].as_str().unwrap().to_string()
+    };
+    let server = mcp_agent(&repo, "s-startup", "2.1.358");
+    assert_ne!(server, base);
+    // Same session, and one that the server never hears about.
+    assert_eq!(shell("s-startup"), server);
+    assert_eq!(shell("s-after-clear"), server);
+    assert_eq!(mcp_agent(&repo, "s-startup", "2.1.358"), server);
+    // A version whose shell can't name its window: the server doesn't split off alone.
+    assert_eq!(mcp_agent(&repo, "s-startup", "2.1.100"), base);
+}
