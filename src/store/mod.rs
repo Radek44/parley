@@ -15,7 +15,7 @@ use crate::util::{
     normalize_claim_target, normalize_repo_path, normalize_scope_target, now_utc, parse_ts,
 };
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -253,6 +253,33 @@ pub fn resolve_existing_store_dir(
             .or_else(|| folder_store_dir(&g.worktree_root).ok().filter(has_db));
     }
     folder_store_dir(cwd).ok().filter(has_db)
+}
+
+/// Switches the store to write-ahead logging, or to a plain journal where the filesystem
+/// can't do that. Being busy is neither: SQLite does not wait for this lock by itself, and
+/// several agents often open a new store together.
+fn enter_wal_mode(conn: &Connection) -> Result<String, AppError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => {
+                let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
+                return Ok("WAL".to_string());
+            }
+            Err(err) if crate::shared_pool::is_sqlite_busy(&err) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(err.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = conn.execute_batch("PRAGMA journal_mode = DELETE;");
+                return Ok("DELETE".to_string());
+            }
+        }
+    }
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
@@ -507,45 +534,7 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
 
-        let journal_mode = match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| {
-            row.get::<_, String>(0)
-        }) {
-            Ok(mode) if mode.eq_ignore_ascii_case("wal") => {
-                let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
-                "WAL".to_string()
-            }
-            _ => {
-                let _ = conn.execute_batch("PRAGMA journal_mode = DELETE;");
-                "DELETE".to_string()
-            }
-        };
-
-        let has_meta: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if has_meta {
-            let min_req: Option<u32> = conn
-                .query_row(
-                    "SELECT value FROM meta WHERE key = 'min_compatible_schema'",
-                    [],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-                .and_then(|s| s.parse::<u32>().ok());
-            if let Some(req) = min_req {
-                if req > crate::SCHEMA_VERSION {
-                    return Err(AppError::InvalidInput(format!(
-                        "store requires schema v{req}, but this parley build ({}) supports up to schema v{}; restart this session on the upgraded binary",
-                        crate::build_version(),
-                        crate::SCHEMA_VERSION
-                    )));
-                }
-            }
-        }
+        let journal_mode = enter_wal_mode(&conn)?;
 
         let store = Self {
             conn,
@@ -554,9 +543,58 @@ impl Store {
             journal_mode,
             last_swept_ms: std::cell::Cell::new(None),
         };
+        store.require_compatible_schema()?;
         store.init_schema()?;
-        store.record_build_upgrade_check()?;
+        if !store.is_build_recorded()? {
+            store.in_write_tx(|| store.record_build_upgrade_check())?;
+        }
         Ok(store)
+    }
+
+    /// Runs `f` as one locked step: no other process can write between its reads and its
+    /// writes, and it is saved completely or, on an error, not at all. Inside a step that
+    /// already runs, `f` joins it.
+    fn in_write_tx<T>(&self, f: impl FnOnce() -> Result<T, AppError>) -> Result<T, AppError> {
+        if !self.conn.is_autocommit() {
+            return f();
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let swept = self.last_swept_ms.get();
+        let done = f().and_then(|out| {
+            tx.commit()?;
+            Ok(out)
+        });
+        if done.is_err() {
+            // A sweep inside this step was undone with it.
+            self.last_swept_ms.set(swept);
+        }
+        done
+    }
+
+    /// Refuses a store that a newer parley has made unreadable for this build.
+    fn require_compatible_schema(&self) -> Result<(), AppError> {
+        let has_meta: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !has_meta {
+            return Ok(());
+        }
+        let min_req = self
+            .get_meta("min_compatible_schema")?
+            .and_then(|s| s.parse::<u32>().ok());
+        match min_req {
+            Some(req) if req > crate::SCHEMA_VERSION => Err(AppError::InvalidInput(format!(
+                "store requires schema v{req}, but this parley build ({}) supports up to schema v{}; restart this session on the upgraded binary",
+                crate::build_version(),
+                crate::SCHEMA_VERSION
+            ))),
+            _ => Ok(()),
+        }
     }
 
     pub fn journal_mode(&self) -> &str {
@@ -590,14 +628,29 @@ impl Store {
             .map_err(AppError::from)
     }
 
-    fn init_schema(&self) -> Result<(), AppError> {
+    fn is_schema_current(&self) -> bool {
         let user_ver: i64 = self
             .conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap_or(0);
-        if user_ver == SQLITE_USER_VERSION {
+        user_ver == SQLITE_USER_VERSION
+    }
+
+    fn init_schema(&self) -> Result<(), AppError> {
+        if self.is_schema_current() {
             return Ok(());
         }
+        self.in_write_tx(|| {
+            // Another process may have done it, or gone further, while this one waited.
+            self.require_compatible_schema()?;
+            if self.is_schema_current() {
+                return Ok(());
+            }
+            self.create_or_upgrade_schema()
+        })
+    }
+
+    fn create_or_upgrade_schema(&self) -> Result<(), AppError> {
         self.conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS meta (
@@ -956,6 +1009,22 @@ impl Store {
         Ok(())
     }
 
+    /// True when `record_build_upgrade_check` has nothing to write.
+    fn is_build_recorded(&self) -> Result<bool, AppError> {
+        let build = self.get_meta("latest_build")?;
+        let rank = self.get_meta("latest_build_rank")?;
+        let build_known = match (build, rank) {
+            (None, _) => false,
+            (Some(b), None) => b == crate::build_version(),
+            (Some(b), Some(r)) => b == crate::build_version() || crate::build_rank() <= r,
+        };
+        let sweep = self
+            .get_meta("sweep_rules_version")?
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        Ok(build_known && crate::SWEEP_RULES_VERSION <= sweep)
+    }
+
     fn record_build_upgrade_check(&self) -> Result<(), AppError> {
         let cur_build = crate::build_version();
         let cur_rank = crate::build_rank();
@@ -1119,16 +1188,20 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
 
         for agent_id in expired_agents {
-            self.conn.execute(
-                "UPDATE sessions SET status = 'expired' WHERE agent_id = ?1",
-                params![agent_id],
+            // Checked again on write: the agent may have come back since the list was read.
+            let n = self.conn.execute(
+                "UPDATE sessions SET status = 'expired' WHERE agent_id = ?1 \
+                 AND status IN ('active', 'stale') AND lease_expires_at < ?2",
+                params![agent_id, cutoff],
             )?;
-            self.append_event(
-                "system",
-                "session.expired",
-                Some(&agent_id),
-                &serde_json::json!({ "agent_id": agent_id, "sweeper_build": sweeper_build }),
-            )?;
+            if n > 0 {
+                self.append_event(
+                    "system",
+                    "session.expired",
+                    Some(&agent_id),
+                    &serde_json::json!({ "agent_id": agent_id, "sweeper_build": sweeper_build }),
+                )?;
+            }
         }
 
         let mut claim_stmt = self.conn.prepare(
@@ -1145,8 +1218,10 @@ impl Store {
         let ended_at_str = fmt_ts(now);
         for (claim_id, owner, globs_json, lease_expires_at) in expired_claims {
             let n = self.conn.execute(
-                "UPDATE claims SET status = 'expired', ended_at = ?2, ended_by = 'system' WHERE id = ?1 AND status IN ('active', 'stale')",
-                params![claim_id, ended_at_str],
+                "UPDATE claims SET status = 'expired', ended_at = ?2, ended_by = 'system' \
+                 WHERE id = ?1 AND status IN ('active', 'stale') AND lease_expires_at < ?3 \
+                 AND agent_id NOT IN (SELECT agent_id FROM sessions WHERE status IN ('blocked', 'away'))",
+                params![claim_id, ended_at_str, cutoff],
             )?;
             if n > 0 {
                 let globs: Vec<String> = serde_json::from_str(&globs_json).unwrap_or_default();
@@ -1191,10 +1266,13 @@ impl Store {
             h.status = "expired".to_string();
             let updated_json =
                 serde_json::to_string(&h).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-            self.conn.execute(
-                "UPDATE handoffs SET status = 'expired', payload_json = ?2 WHERE id = ?1",
+            let n = self.conn.execute(
+                "UPDATE handoffs SET status = 'expired', payload_json = ?2 WHERE id = ?1 AND status = 'pending'",
                 params![h.id, updated_json],
             )?;
+            if n == 0 {
+                continue;
+            }
             self.append_event(
                 "system",
                 "handoff.expired",

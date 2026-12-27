@@ -97,7 +97,7 @@ pub fn resolve_pool_db_path(store_spec: &str, base_dir: &Path) -> Result<PathBuf
     Ok(expanded.join("shared-pool.sqlite"))
 }
 
-fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+pub(crate) fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     matches!(
         err,
         rusqlite::Error::SqliteFailure(inner, _)
