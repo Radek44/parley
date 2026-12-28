@@ -2084,3 +2084,124 @@ fn test_recipient_validation_handoff_at_strip_placeholders_lease_expiry_and_orph
     assert!(ok_text.contains("warn:"), "{ok_text}");
     assert!(ok_text.contains("@unknown-mcp"), "{ok_text}");
 }
+
+fn join_all(repo: &std::path::Path, agents: &[&str]) {
+    for a in agents {
+        let (code, _, err) = run_parley(repo, &["--agent", a, "join"]);
+        assert_eq!(code, 0, "{a} join: {err}");
+    }
+}
+
+/// Sends a message and returns it as stored.
+fn send(repo: &std::path::Path, agent: &str, args: &[&str]) -> Value {
+    let mut full = vec!["--format", "json", "--agent", agent, "msg"];
+    full.extend_from_slice(args);
+    let (code, out, err) = run_parley(repo, &full);
+    assert_eq!(code, 0, "{agent} msg {args:?}: {err}");
+    serde_json::from_str(&out).unwrap()
+}
+
+/// `@name` at the start of a message addresses that agent, the way the README writes it.
+#[test]
+fn test_leading_names_address_the_agents_named() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    join_all(&repo, &["alice", "bob", "carol"]);
+
+    let quoted = send(&repo, "alice", &["@bob please check src/a.rs"]);
+    assert_eq!(quoted["to"], json!(["@bob"]));
+    assert_eq!(quoted["body"], "@bob please check src/a.rs");
+    let own_arg = send(
+        &repo,
+        "alice",
+        &["@bob", "--kind", "question", "Keep the 15m TTL?"],
+    );
+    assert_eq!(own_arg["to"], json!(["@bob"]));
+    for two in ["@bob, @carol: rebase", "@bob,@carol rebase"] {
+        assert_eq!(
+            send(&repo, "alice", &[two])["to"],
+            json!(["@bob", "@carol"])
+        );
+    }
+
+    // An explicit recipient wins, and only names at the start count.
+    let explicit = send(&repo, "alice", &["--to", "#all", "@bob found the bug"]);
+    assert_eq!(explicit["to"], json!(["#all"]));
+    let later = send(&repo, "alice", &["thanks to @bob this is fixed"]);
+    assert_eq!(later["to"], json!(["#all"]));
+    let all = send(&repo, "alice", &["@all freeze at noon"]);
+    assert_eq!(all["to"], json!(["#all"]));
+
+    // A name nobody has is refused, with the way to send it to everyone.
+    let (code, _, err) = run_parley(&repo, &["--agent", "alice", "msg", "@nobodyhere hello"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("unknown recipient `nobodyhere`"), "{err}");
+    assert!(err.contains("--to \"#all\""), "{err}");
+
+    let (_, carol, _) = run_parley(
+        &repo,
+        &["--agent", "carol", "brief", "--max-tokens", "4000"],
+    );
+    assert!(!carol.contains("please check src/a.rs"), "{carol}");
+    assert!(!carol.contains("Keep the 15m TTL"), "{carol}");
+    let (_, bob, _) = run_parley(&repo, &["--agent", "bob", "brief", "--max-tokens", "4000"]);
+    assert!(bob.contains("please check src/a.rs"), "{bob}");
+}
+
+/// A reply without a named recipient goes to the author of the message it answers.
+#[test]
+fn test_replies_go_to_the_author_being_answered() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    join_all(&repo, &["alice", "bob", "carol"]);
+
+    let q = send(
+        &repo,
+        "alice",
+        &["--to", "#all", "--kind", "question", "who?"],
+    );
+    let seq = q["seq"].to_string();
+    for flag in ["--reply-to", "--answers"] {
+        let reply = send(&repo, "bob", &[flag, &seq, "me"]);
+        assert_eq!(reply["to"], json!(["@alice"]), "{flag}");
+    }
+    let named = send(&repo, "bob", &["--reply-to", &seq, "@carol can you?"]);
+    assert_eq!(named["to"], json!(["@carol"]));
+    let explicit = send(&repo, "bob", &["--to", "#all", "--reply-to", &seq, "me"]);
+    assert_eq!(explicit["to"], json!(["#all"]));
+
+    // Following up on your own message reaches the agents it went to.
+    let own = send(&repo, "alice", &["--to", "@bob", "first half"]);
+    let own_seq = own["seq"].to_string();
+    let follow_up = send(&repo, "alice", &["--reply-to", &own_seq, "second half"]);
+    assert_eq!(follow_up["to"], json!(["@bob"]));
+
+    // A notice from parley itself has no author to answer.
+    let slot = ["claim", "resource:gpu", "--capacity", "1"];
+    run_parley(&repo, &[&["--agent", "bob"], &slot[..]].concat());
+    run_parley(&repo, &[&["--agent", "alice"], &slot[..]].concat());
+    let (code, _, err) = run_parley(&repo, &["--agent", "bob", "release", "resource:gpu"]);
+    assert_eq!(code, 0, "{err}");
+    let (_, brief, _) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "brief",
+            "--max-tokens",
+            "4000",
+        ],
+    );
+    let brief: Value = serde_json::from_str(&brief).unwrap();
+    let notice = brief["unread_messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["from"] == "system")
+        .unwrap_or_else(|| panic!("system notice expected: {brief}"));
+    let notice_seq = notice["seq"].to_string();
+    let answer = send(&repo, "alice", &["--reply-to", &notice_seq, "still mine"]);
+    assert_eq!(answer["to"], json!(["#all"]));
+}

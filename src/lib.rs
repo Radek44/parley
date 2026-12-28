@@ -1345,6 +1345,17 @@ impl Engine {
     ) -> Result<Message, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
+        let to = if to.is_empty() {
+            self.recipients_named_in(
+                &body,
+                &agent_id,
+                &corrects,
+                &retracts,
+                allow_unknown_recipient,
+            )?
+        } else {
+            to
+        };
         self.store.send_message(MessageSendRequest {
             from: agent_id,
             to,
@@ -1358,6 +1369,36 @@ impl Engine {
             allow_secret_like,
             allow_unknown_recipient,
         })
+    }
+
+    /// Recipients for a message sent without any: the agents its text starts with, plus the
+    /// recipients of the messages it corrects or retracts. Empty when the text names nobody.
+    fn recipients_named_in(
+        &self,
+        body: &str,
+        from: &str,
+        corrects: &[String],
+        retracts: &[String],
+        allow_unknown: bool,
+    ) -> Result<Vec<String>, AppError> {
+        let mut to = leading_names(body);
+        for name in to.iter().filter(|n| n.starts_with('@')) {
+            self.store
+                .validate_recipient_agent(name, allow_unknown, crate::util::now_utc())
+                .map_err(|e| match e {
+                    AppError::InvalidInput(msg) => AppError::InvalidInput(format!(
+                        "{msg}. The message starts with `{name}`, which addresses that agent; \
+                         to send it to everyone, pass `--to \"#all\"` (MCP: `to: [\"#all\"]`)"
+                    )),
+                    other => other,
+                })?;
+        }
+        if !to.is_empty() {
+            for (targets, verb) in [(corrects, "correct"), (retracts, "retract")] {
+                to.extend(self.store.recipients_of_own_messages(targets, from, verb)?);
+            }
+        }
+        Ok(to)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2743,6 +2784,28 @@ fn parse_batch_fact_item(
     })
 }
 
+/// The names a message starts with (`@bob, @carol: ...`), as recipients. A colon ends the
+/// list, so `@bob: @carol is away` addresses only `@bob`. `@all` is everyone.
+fn leading_names(body: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for word in body.split_whitespace() {
+        for part in word.split(',').filter(|p| !p.is_empty()) {
+            let name = part.trim_end_matches([':', ';', '.', '!', '?']);
+            if !name.starts_with('@') || name.trim_start_matches('@').is_empty() {
+                return names;
+            }
+            names.push(match name {
+                "@all" => "#all".to_string(),
+                _ => name.to_string(),
+            });
+        }
+        if word.ends_with(':') {
+            break;
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2800,5 +2863,24 @@ mod tests {
         assert!(!entry.notify_eligible);
         assert!(!report.notified_agents.contains(&"legacy-agent".to_string()));
         assert!(report.notified_agents.contains(&"live-legacy".to_string()));
+    }
+
+    #[test]
+    fn leading_names_stop_at_the_text() {
+        for (body, expected) in [
+            ("@bob please", vec!["@bob"]),
+            ("  @bob, @carol: hi", vec!["@bob", "@carol"]),
+            ("@bob,@carol hi", vec!["@bob", "@carol"]),
+            ("@bob: @carol is away", vec!["@bob"]),
+            ("@bob,thanks @carol", vec!["@bob"]),
+            ("@bob", vec!["@bob"]),
+            ("@bob! look", vec!["@bob"]),
+            ("@all hi", vec!["#all"]),
+            ("hi @bob", vec![]),
+            ("@ 5pm", vec![]),
+            ("", vec![]),
+        ] {
+            assert_eq!(leading_names(body), expected, "{body:?}");
+        }
     }
 }

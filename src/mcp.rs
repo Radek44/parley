@@ -2559,7 +2559,7 @@ fn tool_definitions() -> Value {
                     "workspace": ws_prop,
                     "agent_id": { "type": "string" },
                     "harness": { "type": "string" },
-                    "to": { "type": "array", "items": { "type": "string" } },
+                    "to": { "type": "array", "items": { "type": "string" }, "description": "Default: agents named at the start of body (`@bob ...`), else the author being replied to, else #all" },
                     "kind": { "type": "string", "enum": ["info", "question", "warning", "request", "blocker", "intent"] },
                     "body": { "type": "string" },
                     "refs": { "type": "array", "items": { "type": "string" } },

@@ -4980,3 +4980,47 @@ fn test_watch_once_renders_standalone_holds_and_shared_pools() {
     assert!(watch_md.contains("remote-holder@"), "{watch_md}");
     assert!(watch_md.contains("local-waiter"), "{watch_md}");
 }
+
+/// Over MCP a message addresses agents the same way as on the command line.
+#[test]
+fn test_mcp_messages_and_replies_go_to_the_agent_named() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    for a in ["bob", "carol"] {
+        assert_eq!(run_parley(&repo, &["--agent", a, "join"]).0, 0);
+    }
+    let sent = mcp_session(
+        &repo,
+        &["--agent", "alice", "mcp"],
+        &[
+            mcp_call(1, "parley_message", json!({ "body": "@bob ready?" })),
+            mcp_call(2, "parley_message", json!({ "body": "@nobodyhere hi" })),
+            mcp_call(
+                3,
+                "parley_message",
+                json!({ "body": "who can review?", "kind": "question" }),
+            ),
+        ],
+    );
+    assert!(mcp_text(&sent[0]).contains("to @bob"), "{}", sent[0]);
+    assert_eq!(sent[1]["result"]["isError"], true, "{}", sent[1]);
+    assert!(mcp_text(&sent[1]).contains("#all"), "{}", sent[1]);
+    assert!(mcp_text(&sent[2]).contains("to #all"), "{}", sent[2]);
+    let seq: String = mcp_text(&sent[2])
+        .split('#')
+        .nth(1)
+        .unwrap()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let reply = mcp_session(
+        &repo,
+        &["--agent", "carol", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_message",
+            json!({ "body": "I can", "answers": seq }),
+        )],
+    );
+    assert!(mcp_text(&reply[0]).contains("to @alice"), "{}", reply[0]);
+}

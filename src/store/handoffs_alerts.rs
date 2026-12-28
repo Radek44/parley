@@ -283,7 +283,7 @@ impl Store {
         })
     }
 
-    pub(super) fn validate_recipient_agent(
+    pub(crate) fn validate_recipient_agent(
         &self,
         raw: &str,
         allow_unknown: bool,
