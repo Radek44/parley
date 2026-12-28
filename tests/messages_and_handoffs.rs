@@ -2084,3 +2084,291 @@ fn test_recipient_validation_handoff_at_strip_placeholders_lease_expiry_and_orph
     assert!(ok_text.contains("warn:"), "{ok_text}");
     assert!(ok_text.contains("@unknown-mcp"), "{ok_text}");
 }
+
+fn join_all(repo: &std::path::Path, agents: &[&str]) {
+    for a in agents {
+        let (code, _, err) = run_parley(repo, &["--agent", a, "join"]);
+        assert_eq!(code, 0, "{a} join: {err}");
+    }
+}
+
+/// Sends a message and returns it as stored.
+fn send(repo: &std::path::Path, agent: &str, args: &[&str]) -> Value {
+    let mut full = vec!["--format", "json", "--agent", agent, "msg"];
+    full.extend_from_slice(args);
+    let (code, out, err) = run_parley(repo, &full);
+    assert_eq!(code, 0, "{agent} msg {args:?}: {err}");
+    serde_json::from_str(&out).unwrap()
+}
+
+/// `@name` at the start of a message addresses that agent, the way the README writes it.
+#[test]
+fn test_leading_names_address_the_agents_named() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    join_all(&repo, &["alice", "bob", "carol"]);
+
+    let quoted = send(&repo, "alice", &["@bob please check src/a.rs"]);
+    assert_eq!(quoted["to"], json!(["@bob"]));
+    assert_eq!(quoted["body"], "@bob please check src/a.rs");
+    let own_arg = send(
+        &repo,
+        "alice",
+        &["@bob", "--kind", "question", "Keep the 15m TTL?"],
+    );
+    assert_eq!(own_arg["to"], json!(["@bob"]));
+    for two in ["@bob, @carol: rebase", "@bob,@carol rebase"] {
+        assert_eq!(
+            send(&repo, "alice", &[two])["to"],
+            json!(["@bob", "@carol"])
+        );
+    }
+
+    // An explicit recipient wins, and only names at the start count.
+    let explicit = send(&repo, "alice", &["--to", "#all", "@bob found the bug"]);
+    assert_eq!(explicit["to"], json!(["#all"]));
+    let later = send(&repo, "alice", &["thanks to @bob this is fixed"]);
+    assert_eq!(later["to"], json!(["#all"]));
+    let all = send(&repo, "alice", &["@all freeze at noon"]);
+    assert_eq!(all["to"], json!(["#all"]));
+
+    // A name nobody has is refused, with the way to send it to everyone.
+    let (code, _, err) = run_parley(&repo, &["--agent", "alice", "msg", "@nobodyhere hello"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("unknown recipient `nobodyhere`"), "{err}");
+    assert!(err.contains("--to \"#all\""), "{err}");
+
+    let (_, carol, _) = run_parley(
+        &repo,
+        &["--agent", "carol", "brief", "--max-tokens", "4000"],
+    );
+    assert!(!carol.contains("please check src/a.rs"), "{carol}");
+    assert!(!carol.contains("Keep the 15m TTL"), "{carol}");
+    let (_, bob, _) = run_parley(&repo, &["--agent", "bob", "brief", "--max-tokens", "4000"]);
+    assert!(bob.contains("please check src/a.rs"), "{bob}");
+}
+
+/// A reply without a named recipient goes to the author of the message it answers.
+#[test]
+fn test_replies_go_to_the_author_being_answered() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    join_all(&repo, &["alice", "bob", "carol"]);
+
+    let q = send(
+        &repo,
+        "alice",
+        &["--to", "#all", "--kind", "question", "who?"],
+    );
+    let seq = q["seq"].to_string();
+    for flag in ["--reply-to", "--answers"] {
+        let reply = send(&repo, "bob", &[flag, &seq, "me"]);
+        assert_eq!(reply["to"], json!(["@alice"]), "{flag}");
+    }
+    let named = send(&repo, "bob", &["--reply-to", &seq, "@carol can you?"]);
+    assert_eq!(named["to"], json!(["@carol"]));
+    let explicit = send(&repo, "bob", &["--to", "#all", "--reply-to", &seq, "me"]);
+    assert_eq!(explicit["to"], json!(["#all"]));
+
+    // Following up on your own message reaches the agents it went to.
+    let own = send(&repo, "alice", &["--to", "@bob", "first half"]);
+    let own_seq = own["seq"].to_string();
+    let follow_up = send(&repo, "alice", &["--reply-to", &own_seq, "second half"]);
+    assert_eq!(follow_up["to"], json!(["@bob"]));
+
+    // A notice from parley itself has no author to answer.
+    let slot = ["claim", "resource:gpu", "--capacity", "1"];
+    run_parley(&repo, &[&["--agent", "bob"], &slot[..]].concat());
+    run_parley(&repo, &[&["--agent", "alice"], &slot[..]].concat());
+    let (code, _, err) = run_parley(&repo, &["--agent", "bob", "release", "resource:gpu"]);
+    assert_eq!(code, 0, "{err}");
+    let (_, brief, _) = run_parley(
+        &repo,
+        &[
+            "--format",
+            "json",
+            "--agent",
+            "alice",
+            "brief",
+            "--max-tokens",
+            "4000",
+        ],
+    );
+    let brief: Value = serde_json::from_str(&brief).unwrap();
+    let notice = brief["unread_messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["from"] == "system")
+        .unwrap_or_else(|| panic!("system notice expected: {brief}"));
+    let notice_seq = notice["seq"].to_string();
+    let answer = send(&repo, "alice", &["--reply-to", &notice_seq, "still mine"]);
+    assert_eq!(answer["to"], json!(["#all"]));
+}
+
+/// Messages to everyone that do not fit into a brief stay unread and come next, in order.
+#[test]
+fn test_broadcasts_that_do_not_fit_are_delivered_later() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    join_all(&repo, &["peer"]);
+    assert_eq!(run_parley(&repo, &["--agent", "me", "brief"]).0, 0);
+    let long = "interface note about the shared contract ".repeat(6);
+    for i in 1..=8 {
+        send(
+            &repo,
+            "peer",
+            &["--to", "#all", &format!("BCAST-{i} {long}")],
+        );
+    }
+    send(&repo, "me", &["--to", "@peer", "reading"]);
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor = 0;
+    for round in 0..12 {
+        let (code, out, err) = run_parley(
+            &repo,
+            &[
+                "--format", "json", "--agent", "me", "brief", "--mode", "delta",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let b: Value = serde_json::from_str(&out).unwrap();
+        assert!(!out.contains("stale_cursor"), "round {round}: {b}");
+        assert!(b["omitted"].get("older_broadcasts").is_none(), "{b}");
+        let next = b["next_cursor"].as_i64().unwrap();
+        assert!(next >= cursor, "{b}");
+        cursor = next;
+        let bodies = b["unread_messages"].as_array().cloned().unwrap_or_default();
+        seen.extend(bodies.iter().map(|m| {
+            let body = m["body"].as_str().unwrap();
+            body.split(' ').next().unwrap().to_string()
+        }));
+        if round == 0 {
+            assert!(seen.len() < 8, "the budget must be short: {b}");
+            assert_eq!(
+                b["unread_remaining"].as_u64().unwrap() as usize,
+                8 - seen.len(),
+                "{b}"
+            );
+            // A newer direct message does not make the waiting ones count as read.
+            send(&repo, "peer", &["--to", "@me", "DIRECT now"]);
+        }
+        if b["unread_remaining"] == 0 {
+            break;
+        }
+    }
+    let broadcasts: Vec<&String> = seen.iter().filter(|s| s.starts_with("BCAST")).collect();
+    let expected: Vec<String> = (1..=8).map(|i| format!("BCAST-{i}")).collect();
+    assert_eq!(broadcasts, expected.iter().collect::<Vec<_>>());
+    assert_eq!(seen.iter().filter(|s| *s == "DIRECT").count(), 1);
+}
+
+/// A newly joined agent gets the newest few; the ones that did not fit still come later.
+#[test]
+fn test_first_brief_keeps_recent_broadcasts_that_do_not_fit() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let long = "interface note about the shared contract ".repeat(6);
+    for i in 1..=5 {
+        send(&repo, "peer", &["--to", "#all", &format!("B{i} {long}")]);
+    }
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let (code, out, err) = run_parley(
+            &repo,
+            &[
+                "--format",
+                "json",
+                "--agent",
+                "new",
+                "brief",
+                "--max-tokens",
+                "120",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let b: Value = serde_json::from_str(&out).unwrap();
+        for m in b["unread_messages"].as_array().unwrap() {
+            seen.push(m["body"].as_str().unwrap()[..2].to_string());
+        }
+        // Later news is not subject to the limit for newly joined agents.
+        if seen.len() == 1 {
+            send(&repo, "peer", &["--to", "#all", "B6 later"]);
+        }
+    }
+    assert_eq!(seen, ["B3", "B4", "B5", "B6"]);
+}
+
+/// The exit code of a handoff's test command is what the sender reported, or nothing.
+#[test]
+fn test_handoff_without_exit_code_is_not_a_pass() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let handoff = |args: &[&str]| -> Value {
+        let mut full = vec!["--format", "json", "--agent", "alice", "handoff"];
+        full.extend_from_slice(args);
+        let (code, out, err) = run_parley(&repo, &full);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let cmd = ["--verified-cmd", "cargo test"];
+
+    let mut args = vec!["create", "--summary", "s", "--durable"];
+    args.extend(cmd);
+    let h = handoff(&args);
+    assert_eq!(h["verified"][0]["command"], "cargo test");
+    assert_eq!(h["verified"][0].get("exit_code"), Some(&Value::Null), "{h}");
+
+    let id = h["id"].as_str().unwrap().to_string();
+    let mut args = vec!["amend", &id, "--verified-exit", "1"];
+    args.extend(cmd);
+    assert_eq!(handoff(&args)["verified"][0]["exit_code"], 1);
+    let mut args = vec!["amend", id.as_str()];
+    args.extend(cmd);
+    assert!(handoff(&args)["verified"][0]["exit_code"].is_null());
+
+    // An exit code that belongs to no command would be lost.
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "handoff",
+            "create",
+            "--summary",
+            "s",
+            "--verified-exit",
+            "1",
+        ],
+    );
+    assert_eq!(code, 2, "{err}");
+
+    // Shared files, with and without the field, are read as they were written.
+    let path = std::path::PathBuf::from(h["durable_path"].as_str().unwrap());
+    let path = if path.is_absolute() {
+        path
+    } else {
+        repo.join(path)
+    };
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("exit_code: null"), "{text}");
+    for (written, expected) in [("exit_code: 0", json!(0)), ("commit: abc", Value::Null)] {
+        let tmp2 = TempDir::new().unwrap();
+        let clone = init_plain_repo(&tmp2);
+        let dir = clone.join(".parley/handoffs");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(path.file_name().unwrap()),
+            text.replace("exit_code: null", written),
+        )
+        .unwrap();
+        assert_eq!(run_parley(&clone, &["--agent", "bob", "brief"]).0, 0);
+        let (_, out, _) = run_parley(
+            &clone,
+            &["--format", "json", "--agent", "bob", "handoff", "list"],
+        );
+        let list: Value = serde_json::from_str(&out).unwrap();
+        let first = list.get("handoffs").unwrap_or(&list)[0].clone();
+        assert_eq!(first["verified"][0]["exit_code"], expected, "{out}");
+        assert_eq!(first["verified"][0]["command"], "cargo test", "{out}");
+    }
+}

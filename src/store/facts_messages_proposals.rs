@@ -1,5 +1,13 @@
 use super::*;
 
+/// The message a reply answers.
+struct RepliedMessage {
+    seq: i64,
+    sender: String,
+    to: Vec<String>,
+    thread_id: Option<String>,
+}
+
 impl Store {
     pub fn record_fact(
         &self,
@@ -241,6 +249,65 @@ impl Store {
         Ok((seq, orig_to, thread_id))
     }
 
+    /// The recipients of messages `from` sent earlier and now corrects or retracts.
+    pub(crate) fn recipients_of_own_messages(
+        &self,
+        targets: &[String],
+        from: &str,
+        verb: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let mut out = Vec::new();
+        for raw in parse_message_targets(targets) {
+            out.extend(self.resolve_owned_message(&raw, from, verb)?.1);
+        }
+        Ok(out)
+    }
+
+    fn resolve_replied_message(&self, target: &str) -> Result<RepliedMessage, AppError> {
+        // No message has seq 0, so a target that is not a number only matches by id.
+        let seq: i64 = target.trim_start_matches('#').parse().unwrap_or(0);
+        self.conn
+            .query_row(
+                "SELECT seq, sender, to_json, thread_id FROM messages WHERE id = ?1 OR seq = ?2 LIMIT 1",
+                params![target, seq],
+                |row| {
+                    Ok(RepliedMessage {
+                        seq: row.get(0)?,
+                        sender: row.get(1)?,
+                        to: serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default(),
+                        thread_id: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "reply_to `{target}` does not match any existing message id or seq"
+                ))
+            })
+    }
+
+    /// Who a reply goes to when the sender names nobody: the author of the message, or its
+    /// recipients when an agent follows up on its own message. Empty for a notice from parley
+    /// itself, which nobody can answer. Never an error: the sender did not choose these.
+    fn default_reply_recipients(
+        &self,
+        parent: &RepliedMessage,
+        from: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> (Vec<String>, Vec<String>) {
+        if parent.sender == from {
+            return (parent.to.clone(), Vec::new());
+        }
+        if parent.sender == "system" {
+            return (Vec::new(), Vec::new());
+        }
+        match self.validate_recipient_agent(&parent.sender, true, now) {
+            Ok((id, warnings)) => (vec![format!("@{id}")], warnings),
+            Err(_) => (Vec::new(), Vec::new()),
+        }
+    }
+
     pub fn send_message(&self, req: MessageSendRequest) -> Result<Message, AppError> {
         let kind = req.kind.to_ascii_lowercase();
         if !matches!(
@@ -346,6 +413,23 @@ impl Store {
                 to.push(normalized);
             }
         }
+        let reply_to = req
+            .reply_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let replied_parent = reply_to
+            .as_deref()
+            .map(|target| self.resolve_replied_message(target))
+            .transpose()?;
+        if to.is_empty() {
+            if let Some(ref parent) = replied_parent {
+                let (inherited, warns) = self.default_reply_recipients(parent, &req.from, now);
+                to = inherited;
+                warnings.extend(warns);
+            }
+        }
         if to.is_empty() {
             to.push("#all".to_string());
         }
@@ -371,48 +455,14 @@ impl Store {
             }
         }
 
-        let reply_to = req
-            .reply_to
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         let mut thread_id = req
             .thread_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let mut replied_parent_seq: Option<i64> = None;
-        if let Some(ref target) = reply_to {
-            let parsed_seq: Option<i64> = target.trim_start_matches('#').parse().ok();
-            let parent_row: Option<(i64, Option<String>)> = match parsed_seq {
-                Some(seq_num) => self
-                    .conn
-                    .query_row(
-                        "SELECT seq, thread_id FROM messages WHERE id = ?1 OR seq = ?2 LIMIT 1",
-                        params![target, seq_num],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?,
-                None => self
-                    .conn
-                    .query_row(
-                        "SELECT seq, thread_id FROM messages WHERE id = ?1 LIMIT 1",
-                        params![target],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?,
-            };
-            let (parent_seq, parent_thread) = parent_row.ok_or_else(|| {
-                AppError::InvalidInput(format!(
-                    "reply_to `{target}` does not match any existing message id or seq"
-                ))
-            })?;
-            replied_parent_seq = Some(parent_seq);
-            if thread_id.is_none() {
-                thread_id = parent_thread;
-            }
+        if thread_id.is_none() {
+            thread_id = replied_parent.as_ref().and_then(|p| p.thread_id.clone());
         }
         if thread_id.is_none() {
             thread_id = target_details.iter().find_map(|(_, _, tid)| tid.clone());
@@ -474,7 +524,7 @@ impl Store {
             )?;
         }
 
-        if let Some(parent_seq) = replied_parent_seq {
+        if let Some(parent_seq) = replied_parent.map(|p| p.seq) {
             if req.from != "system" {
                 let _ = self.record_message_reads(&req.from, &[parent_seq]);
                 let cursor: i64 = self

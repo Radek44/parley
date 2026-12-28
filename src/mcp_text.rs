@@ -423,7 +423,12 @@ fn handoff(out: &mut String, rest: &mut Map<String, Value>, action: &str) {
             }
             if let Some(verified) = h.get("verified").and_then(Value::as_array) {
                 for v in verified {
-                    push_line(out, &format!("  verified: {}", inline(v)));
+                    let unreported = if v.get("exit_code").is_none_or(Value::is_null) {
+                        " (exit code not reported)"
+                    } else {
+                        ""
+                    };
+                    push_line(out, &format!("  verified: {}{unreported}", inline(v)));
                 }
             }
         }

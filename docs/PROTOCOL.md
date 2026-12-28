@@ -250,10 +250,10 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | `parley release [<target>...\|--all]` | Release claims. |
 | `parley task <add\|update\|list>` | Manage tasks and cross-lane requests (`--kind task\|request`, `--scope`, `--repro-cmd`, `--doc-ref`, `--durable`). |
 | `parley fact <key> <statement>` | Record/supersede fact (`--scope`, `--pinned`, `--doc-ref`, `--evidence-cmd`, `--commit`, `--passed`, `--durable`). |
-| `parley msg <body...>` | Send targeted/threaded message (`--to`, `--kind`, `--ref`, `--thread`, `--reply-to`). |
+| `parley msg <body...>` | Send targeted/threaded message (`--to`, `--kind`, `--ref`, `--thread`, `--reply-to`, `--answers`). Without `--to` it goes to the agents named at the start of the text (`@bob, @carol: …`), otherwise to the author of the message it answers, otherwise to everyone. An unknown name is refused; `--to "#all"` sends to everyone regardless of the text. |
 | `parley propose <create\|vote\|list>` | Open proposal (`--key`, `--title`, `--body`, `--max-rounds`, `--durable`) or vote (`--stance agree\|counter\|object`, `--note`, `--escalate`, `--ratify`). |
 | `parley wait` | Block up to `--timeout` seconds for thread/direct messages, proposal updates, `--watch-glob` claim releases, or `--on-handoff` arrivals. |
-| `parley handoff <create\|accept\|dismiss\|list>` | Structured baton handoffs (creating supersedes prior pending handoffs for the same sender/task; `--to`, `--task`, `--summary`, `--changed-file`, `--verified-cmd`, `--remaining`, `--risk`, `--durable`). |
+| `parley handoff <create\|accept\|dismiss\|list>` | Structured baton handoffs (creating supersedes prior pending handoffs for the same sender/task; `--to`, `--task`, `--summary`, `--changed-file`, `--verified-cmd`, `--verified-exit`, `--remaining`, `--risk`, `--durable`). Without `--verified-exit` the exit code is stored as `null`, meaning not reported. |
 | `parley with-lock <target>... -- <cmd...>` | Acquire an exclusive strict lock over target(s), run the command, and always release the lock on exit. |
 | `parley promote <id>` | Export a live fact, task, handoff, or proposal to `.parley/`. |
 | `parley leave` | Leave session cleanly and release active claims. |
@@ -297,6 +297,9 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - `parley_task` accepts `add` and `update` as aliases of `upsert`.
 - Guessed parameter names are accepted, because harnesses that load schemas on demand let a model call a tool before it has seen the schema: `parley_claim` takes `paths`, `path`, `files`, `file`, `glob` or `patterns` for `globs`; `parley_message` takes `message`, `text` or `content` for `body` and maps the kinds `answer`, `reply`, `response`, `note`, `status` and `update` to `info`; `parley_fact` takes `evidence` as a plain string (a commit hash becomes `kind: "commit"`, anything else `kind: "inspection"` plus a `doc_refs` entry).
 - Every list parameter also accepts a single string or a JSON array serialized into a string.
+- `parley_message` without `to` picks its recipients like `parley msg` does.
+- `parley_handoff` takes `verified` as a list of commands, each as text or as `{"command", "exit_code"?, "commit"?}`. A missing `exit_code` is stored as `null` (not reported). Anything it cannot read, unknown fields included, is refused instead of dropped.
+- Messages that do not fit into a brief stay unread: the read position stops before the first one, and the next brief continues there. Messages to everyone arrive oldest first.
 - `parley_claim` with `action: "release"` and `claim_id` releases that one claim of the caller; its other claims stay, including ones that overlap it.
 - A proposal waiting for the caller's vote is never omitted from a brief for budget.
 - `parley_message` with `answers` or `reply_to` naming a task id records the id in `refs` instead of failing.

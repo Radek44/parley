@@ -688,14 +688,17 @@ pub fn build_brief_with_meta(
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
-    if let Some(detail) = store.stale_cursor_detail(&req.agent_id, cursor)? {
-        ws_warnings.push(RealityWarning {
-            kind: "stale_cursor".to_string(),
-            worktree: None,
-            paths: Vec::new(),
-            total_count: 0,
-            detail: Some(detail),
-        });
+    // The remedy it names is a brief that acknowledges, so one that does says nothing.
+    if !req.ack {
+        if let Some(detail) = store.stale_cursor_detail(&req.agent_id, cursor)? {
+            ws_warnings.push(RealityWarning {
+                kind: "stale_cursor".to_string(),
+                worktree: None,
+                paths: Vec::new(),
+                total_count: 0,
+                detail: Some(detail),
+            });
+        }
     }
     if !(mode == "delta" && cursor > 0) {
         for warning in &config.warnings {
@@ -985,30 +988,27 @@ pub fn build_brief_with_meta(
         }
     }
 
-    // Tier 4a: Broadcast / topic messages (newest-first when constrained by budget).
-    let mut admitted_broadcasts: Vec<BriefMessage> = Vec::new();
-    for msg in tier4_broadcast.into_iter().rev() {
+    // Tier 4a: Broadcast / topic messages, oldest first. One that does not fit stays unread,
+    // and so does everything after it, so the next brief continues exactly there.
+    let mut budget_spent = false;
+    for msg in tier4_broadcast {
         // Already listed as an open question in this brief: delivered, not repeated.
         if resp.open_questions.iter().any(|q| q.seq == msg.seq) {
             delivered_msg_seqs.push(msg.seq);
             continue;
         }
         let cost = estimate_json_tokens(&msg);
-        let allow_first = resp.unread_messages.is_empty()
-            && admitted_broadcasts.is_empty()
-            && (!is_fresh_cursor || config.brief.initial_broadcast_limit > 0);
-        if used_tokens + cost <= max_tokens || allow_first {
+        // Every brief carries at least one message, so a backlog always shrinks.
+        let allow_first = resp.unread_messages.is_empty();
+        if !budget_spent && (used_tokens + cost <= max_tokens || allow_first) {
             used_tokens += cost;
-            admitted_broadcasts.push(msg);
+            delivered_msg_seqs.push(msg.seq);
+            resp.unread_messages.push(msg);
         } else {
-            skipped_broadcast_seqs.push(msg.seq);
-            older_broadcasts_omitted += 1;
+            budget_spent = true;
+            omitted_msg_seqs.push(msg.seq);
+            *resp.omitted.entry("messages".to_string()).or_insert(0) += 1;
         }
-    }
-    admitted_broadcasts.reverse();
-    for msg in admitted_broadcasts {
-        delivered_msg_seqs.push(msg.seq);
-        resp.unread_messages.push(msg);
     }
     if older_broadcasts_omitted > 0 {
         *resp

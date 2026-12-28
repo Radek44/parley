@@ -4980,3 +4980,148 @@ fn test_watch_once_renders_standalone_holds_and_shared_pools() {
     assert!(watch_md.contains("remote-holder@"), "{watch_md}");
     assert!(watch_md.contains("local-waiter"), "{watch_md}");
 }
+
+/// Test results sent with a handoff over MCP are stored as sent or refused, never dropped.
+#[test]
+fn test_mcp_handoff_results_are_stored_or_refused() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    assert_eq!(run_parley(&repo, &["--agent", "bob", "join"]).0, 0);
+    let server = ["--format", "json", "--agent", "alice", "mcp"];
+    let create = |verified: Value| {
+        mcp_call(
+            1,
+            "parley_handoff",
+            json!({ "action": "create", "summary": "s", "verified": verified }),
+        )
+    };
+    let cmd = |exit: Value| json!([{ "command": "cargo test", "exit_code": exit }]);
+
+    let accepted = [
+        (json!(["cargo test"]), cmd(Value::Null)),
+        (json!("cargo test"), cmd(Value::Null)),
+        (json!([{ "command": "cargo test" }]), cmd(Value::Null)),
+        (
+            json!({ "command": "cargo test", "commit": "abc1234", "exit_code": 0 }),
+            json!([{ "command": "cargo test", "exit_code": 0, "commit": "abc1234" }]),
+        ),
+        (
+            json!("[{\"command\": \"cargo test\", \"exit_code\": 1}]"),
+            cmd(json!(1)),
+        ),
+        (cmd(json!(0)), cmd(json!(0))),
+        (cmd(json!("0")), cmd(json!(0))),
+        (
+            json!("[ -f Cargo.toml ]"),
+            json!([{ "command": "[ -f Cargo.toml ]", "exit_code": null }]),
+        ),
+        (Value::Null, json!([])),
+        (json!([]), json!([])),
+    ];
+    let reqs: Vec<Value> = accepted.iter().map(|(v, _)| create(v.clone())).collect();
+    for (resp, (sent, stored)) in mcp_session(&repo, &server, &reqs).iter().zip(&accepted) {
+        assert_ne!(resp["result"]["isError"], true, "{sent}: {resp}");
+        assert_eq!(&mcp_json(resp)["handoff"]["verified"], stored, "{sent}");
+    }
+
+    let refused = [
+        json!([{ "command": "cargo test", "passed": true }]),
+        json!([{ "cmd": "cargo test", "exit_code": 1 }]),
+        json!([{ "exit_code": 1 }]),
+        json!([{ "command": "  ", "exit_code": 1 }]),
+        json!([{ "command": "cargo test", "exit_code": "failed" }]),
+        json!([{ "command": "cargo test", "exit_code": true }]),
+        json!([{ "command": "cargo test", "exit_code": 1.5 }]),
+        json!([{ "command": "cargo test", "exit_code": 4294967296i64 }]),
+        json!([{ "command": "cargo test", "commit": 7 }]),
+        json!(["cargo test", 1]),
+        json!(true),
+    ];
+    let id = mcp_json(&mcp_session(&repo, &server, &[create(cmd(json!(1)))])[0])["handoff"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let amend = |v: &Value| {
+        mcp_call(
+            1,
+            "parley_handoff",
+            json!({ "action": "amend", "handoff_id": id, "verified": v }),
+        )
+    };
+    let mut reqs: Vec<Value> = refused.iter().map(|v| create(v.clone())).collect();
+    reqs.extend(refused.iter().map(amend));
+    for (req, resp) in reqs.iter().zip(mcp_session(&repo, &server, &reqs)) {
+        assert_eq!(resp["result"]["isError"], true, "{req}: {resp}");
+        assert!(mcp_text(&resp).contains("`verified`"), "{resp}");
+        assert!(mcp_text(&resp).contains("exit_code"), "{resp}");
+    }
+
+    // Amending keeps, replaces or clears the results; the receiver reads "not reported".
+    let resps = mcp_session(
+        &repo,
+        &server,
+        &[
+            amend(&Value::Null),
+            amend(&json!([])),
+            amend(&json!("cargo test")),
+        ],
+    );
+    assert_eq!(mcp_json(&resps[0])["handoff"]["verified"], cmd(json!(1)));
+    assert_eq!(mcp_json(&resps[1])["handoff"]["verified"], json!([]));
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "bob", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_handoff",
+            json!({ "action": "accept", "handoff_id": id }),
+        )],
+    );
+    let text = mcp_text(&resps[0]);
+    assert!(text.contains("cargo test"), "{text}");
+    assert!(text.contains("exit code not reported"), "{text}");
+}
+
+/// Over MCP a message addresses agents the same way as on the command line.
+#[test]
+fn test_mcp_messages_and_replies_go_to_the_agent_named() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    for a in ["bob", "carol"] {
+        assert_eq!(run_parley(&repo, &["--agent", a, "join"]).0, 0);
+    }
+    let sent = mcp_session(
+        &repo,
+        &["--agent", "alice", "mcp"],
+        &[
+            mcp_call(1, "parley_message", json!({ "body": "@bob ready?" })),
+            mcp_call(2, "parley_message", json!({ "body": "@nobodyhere hi" })),
+            mcp_call(
+                3,
+                "parley_message",
+                json!({ "body": "who can review?", "kind": "question" }),
+            ),
+        ],
+    );
+    assert!(mcp_text(&sent[0]).contains("to @bob"), "{}", sent[0]);
+    assert_eq!(sent[1]["result"]["isError"], true, "{}", sent[1]);
+    assert!(mcp_text(&sent[1]).contains("#all"), "{}", sent[1]);
+    assert!(mcp_text(&sent[2]).contains("to #all"), "{}", sent[2]);
+    let seq: String = mcp_text(&sent[2])
+        .split('#')
+        .nth(1)
+        .unwrap()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let reply = mcp_session(
+        &repo,
+        &["--agent", "carol", "mcp"],
+        &[mcp_call(
+            1,
+            "parley_message",
+            json!({ "body": "I can", "answers": seq }),
+        )],
+    );
+    assert!(mcp_text(&reply[0]).contains("to @alice"), "{}", reply[0]);
+}

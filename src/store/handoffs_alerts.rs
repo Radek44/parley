@@ -283,7 +283,7 @@ impl Store {
         })
     }
 
-    pub(super) fn validate_recipient_agent(
+    pub(crate) fn validate_recipient_agent(
         &self,
         raw: &str,
         allow_unknown: bool,
@@ -1206,7 +1206,9 @@ impl Store {
             Some(seq) => (seq - 1).max(current_cursor),
             None => ceiling,
         };
-        if safe_cursor > current_cursor {
+        // A position that did not move is still saved the first time: without one the next
+        // brief would treat the agent as newly joined and skip messages it has not seen.
+        if safe_cursor > current_cursor || self.get_cursor_opt(agent_id)?.is_none() {
             self.advance_cursor(agent_id, safe_cursor)?;
             self.prune_message_reads(agent_id, safe_cursor)?;
         }

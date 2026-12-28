@@ -390,7 +390,9 @@ pub struct Proposal {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VerifiedCommand {
     pub command: String,
-    pub exit_code: i32,
+    /// `None` when the sender did not report one; never assume a pass.
+    #[serde(default)]
+    pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
 }
