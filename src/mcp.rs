@@ -1602,12 +1602,7 @@ fn call_tool(
                         let summary = opt_str(&args, "summary").ok_or_else(|| {
                             AppError::InvalidInput("`summary` is required".into())
                         })?;
-                        let verified = args
-                            .get("verified")
-                            .and_then(|v| {
-                                serde_json::from_value::<Vec<VerifiedCommand>>(v.clone()).ok()
-                            })
-                            .unwrap_or_default();
+                        let verified = verified_commands(&args)?.unwrap_or_default();
                         let allow_unknown_recipient = args
                             .get("allow_unknown_recipient")
                             .and_then(|v| v.as_bool())
@@ -1678,9 +1673,7 @@ fn call_tool(
                         let changed_files = args
                             .get("changed_files")
                             .map(|_| str_array(&args, "changed_files"));
-                        let verified = args.get("verified").and_then(|v| {
-                            serde_json::from_value::<Vec<VerifiedCommand>>(v.clone()).ok()
-                        });
+                        let verified = verified_commands(&args)?;
                         let remaining = args
                             .get("remaining")
                             .map(|_| str_array(&args, "remaining"));
@@ -2357,6 +2350,79 @@ fn normalize_args(name: &str, args: &mut Value) {
     }
 }
 
+/// Test results of a handoff: a list of commands, one command, or the list serialized into a
+/// string. `None` when nothing was sent. The receiver relies on these, so anything that would
+/// be lost or guessed is refused instead.
+fn verified_commands(args: &Value) -> Result<Option<Vec<VerifiedCommand>>, AppError> {
+    let sent = match args.get("verified") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok(None),
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(v @ (Value::Array(_) | Value::Object(_))) => v,
+            _ => Value::String(s.clone()),
+        },
+        Some(v) => v.clone(),
+    };
+    let items = match sent {
+        Value::Array(items) => items,
+        one => vec![one],
+    };
+    items
+        .iter()
+        .map(verified_command)
+        .collect::<Result<Vec<_>, String>>()
+        .map(Some)
+        .map_err(|why| {
+            AppError::InvalidInput(format!(
+                "cannot read `verified`: {why}. Send a list of commands, each as text or as \
+                 {{\"command\": \"cargo test\", \"exit_code\": 0, \"commit\": \"abc1234\"}}; \
+                 leave `exit_code` out if it is not known"
+            ))
+        })
+}
+
+fn verified_command(item: &Value) -> Result<VerifiedCommand, String> {
+    let fields = match item {
+        Value::String(s) if !s.trim().is_empty() => {
+            return Ok(VerifiedCommand {
+                command: s.trim().to_string(),
+                exit_code: None,
+                commit: None,
+            })
+        }
+        Value::Object(fields) => fields,
+        other => return Err(format!("`{other}` is not a command")),
+    };
+    if let Some((key, _)) = fields
+        .iter()
+        .find(|(k, v)| !v.is_null() && !matches!(k.as_str(), "command" | "exit_code" | "commit"))
+    {
+        return Err(format!("unknown field `{key}`"));
+    }
+    let exit_code = match fields.get("exit_code") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let code = match v {
+                Value::Number(n) => n.as_i64().and_then(|n| i32::try_from(n).ok()),
+                Value::String(s) => s.trim().parse().ok(),
+                _ => None,
+            };
+            Some(code.ok_or_else(|| format!("`exit_code` {v} is not an exit code"))?)
+        }
+    };
+    if !matches!(
+        fields.get("commit"),
+        None | Some(Value::Null | Value::String(_))
+    ) {
+        return Err("`commit` is not text".to_string());
+    }
+    Ok(VerifiedCommand {
+        command: opt_str(item, "command").ok_or("`command` is missing")?,
+        exit_code,
+        commit: opt_str(item, "commit"),
+    })
+}
+
 fn str_or_int_array(v: &Value, key: &str) -> Vec<String> {
     match v.get(key) {
         Some(Value::Array(arr)) => arr
@@ -2635,13 +2701,16 @@ fn tool_definitions() -> Value {
                     "changed_files": { "type": "array", "items": { "type": "string" } },
                     "verified": {
                         "type": "array",
+                        "description": "Commands you ran and their exit codes; leave exit_code out if unknown",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "command": { "type": "string" },
                                 "exit_code": { "type": "integer" },
                                 "commit": { "type": "string" }
-                            }
+                            },
+                            "required": ["command"],
+                            "additionalProperties": false
                         }
                     },
                     "remaining": { "type": "array", "items": { "type": "string" } },

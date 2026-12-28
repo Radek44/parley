@@ -2299,3 +2299,76 @@ fn test_first_brief_keeps_recent_broadcasts_that_do_not_fit() {
     }
     assert_eq!(seen, ["B3", "B4", "B5", "B6"]);
 }
+
+/// The exit code of a handoff's test command is what the sender reported, or nothing.
+#[test]
+fn test_handoff_without_exit_code_is_not_a_pass() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let handoff = |args: &[&str]| -> Value {
+        let mut full = vec!["--format", "json", "--agent", "alice", "handoff"];
+        full.extend_from_slice(args);
+        let (code, out, err) = run_parley(&repo, &full);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let cmd = ["--verified-cmd", "cargo test"];
+
+    let mut args = vec!["create", "--summary", "s", "--durable"];
+    args.extend(cmd);
+    let h = handoff(&args);
+    assert_eq!(h["verified"][0]["command"], "cargo test");
+    assert_eq!(h["verified"][0].get("exit_code"), Some(&Value::Null), "{h}");
+
+    let id = h["id"].as_str().unwrap().to_string();
+    let mut args = vec!["amend", &id, "--verified-exit", "1"];
+    args.extend(cmd);
+    assert_eq!(handoff(&args)["verified"][0]["exit_code"], 1);
+    let mut args = vec!["amend", id.as_str()];
+    args.extend(cmd);
+    assert!(handoff(&args)["verified"][0]["exit_code"].is_null());
+
+    // An exit code that belongs to no command would be lost.
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "handoff",
+            "create",
+            "--summary",
+            "s",
+            "--verified-exit",
+            "1",
+        ],
+    );
+    assert_eq!(code, 2, "{err}");
+
+    // Shared files, with and without the field, are read as they were written.
+    let path = std::path::PathBuf::from(h["durable_path"].as_str().unwrap());
+    let path = if path.is_absolute() {
+        path
+    } else {
+        repo.join(path)
+    };
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("exit_code: null"), "{text}");
+    for (written, expected) in [("exit_code: 0", json!(0)), ("commit: abc", Value::Null)] {
+        let tmp2 = TempDir::new().unwrap();
+        let clone = init_plain_repo(&tmp2);
+        let dir = clone.join(".parley/handoffs");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(path.file_name().unwrap()),
+            text.replace("exit_code: null", written),
+        )
+        .unwrap();
+        assert_eq!(run_parley(&clone, &["--agent", "bob", "brief"]).0, 0);
+        let (_, out, _) = run_parley(
+            &clone,
+            &["--format", "json", "--agent", "bob", "handoff", "list"],
+        );
+        let list: Value = serde_json::from_str(&out).unwrap();
+        let first = list.get("handoffs").unwrap_or(&list)[0].clone();
+        assert_eq!(first["verified"][0]["exit_code"], expected, "{out}");
+        assert_eq!(first["verified"][0]["command"], "cargo test", "{out}");
+    }
+}

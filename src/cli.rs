@@ -751,8 +751,9 @@ pub enum HandoffSubcommand {
         changed_files: Vec<String>,
         #[arg(long = "verified-cmd")]
         verified_cmds: Vec<String>,
-        #[arg(long, default_value_t = 0)]
-        verified_exit: i32,
+        /// Exit code of the `--verified-cmd` commands; stored as not reported when left out
+        #[arg(long, requires = "verified_cmds")]
+        verified_exit: Option<i32>,
         #[arg(long)]
         commit: Option<String>,
         #[arg(long)]
@@ -781,8 +782,9 @@ pub enum HandoffSubcommand {
         changed_files: Vec<String>,
         #[arg(long = "verified-cmd")]
         verified_cmds: Vec<String>,
-        #[arg(long, default_value_t = 0)]
-        verified_exit: i32,
+        /// Exit code of the `--verified-cmd` commands; stored as not reported when left out
+        #[arg(long, requires = "verified_cmds")]
+        verified_exit: Option<i32>,
         #[arg(long)]
         commit: Option<String>,
         #[arg(long)]
