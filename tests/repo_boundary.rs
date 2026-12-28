@@ -582,7 +582,7 @@ fn test_the_live_store_folder_is_never_a_link() {
     }
     assert_eq!(fact_values(&other), ["other-project-fact"]);
 
-    // In a fresh clone the same folder is the fallback for reading.
+    // In a git repository that folder is not a store at all.
     let repo = init_plain_repo(&tmp);
     repo_config(&repo, "");
     symlink(&other_store, repo.join(".parley/local")).unwrap();
@@ -895,6 +895,7 @@ fn test_claims_are_not_granted_while_the_store_is_read_only() {
         "ada",
     ];
     assert_eq!(run_parley(&repo, &held).0, 0);
+    assert_eq!(run_parley(&repo, &["enable"]).0, 0);
     let Some(read_only) = ReadOnly::new(&store) else {
         return;
     };
@@ -911,6 +912,8 @@ fn test_claims_are_not_granted_while_the_store_is_read_only() {
         let (code, _, err) = run_parley(dir, &["log"]);
         assert_eq!(code, 1, "{err}");
         assert_store_error(&err, &store);
+        let shown = assert_hooks_step_aside(dir);
+        assert!(shown.contains("parley status"), "{shown}");
         assert!(!dir.join(".parley").exists());
     }
 
@@ -1012,12 +1015,14 @@ fn test_a_store_left_in_the_project_folder_is_pointed_out_and_not_read() {
     let args = ["fact", "k", "left-behind", "--agent", "ben"];
     let with_flag = [&["--store", left.to_str().unwrap()][..], &args].concat();
     assert_eq!(run_parley(&repo, &with_flag).0, 0);
+    std::fs::write(left.join("disabled"), "").unwrap();
 
     let (code, out, err) = run_parley(&repo, &["log"]);
     assert_eq!(code, 0, "{err}");
     assert!(!out.contains("fact"), "{out}");
     let (_, out, _) = run_parley(&repo, &["discover", "--format", "json"]);
     assert!(!out.contains(".parley/local"), "{out}");
+    assert!(out.contains("repo/.git/parley"), "{out}");
     let (code, out, err) = run_parley(&repo, &["doctor"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("WARNING: another store"), "{out}");

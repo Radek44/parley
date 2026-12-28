@@ -201,11 +201,10 @@ fn is_entry_enabled(repo_root: &Path, store_dir: &Path) -> bool {
     }
     // A clone that uses a shared store keeps its markers in its own store folder.
     marker_in(store_dir)
-        .or_else(|| {
-            let git = detect_git_context(repo_root)?;
-            marker_in(&git.common_dir.join("parley"))
+        .or_else(|| match detect_git_context(repo_root) {
+            Some(git) => marker_in(&git.common_dir.join("parley")),
+            None => marker_in(&folder_store?),
         })
-        .or_else(|| marker_in(&folder_store?))
         .unwrap_or_else(|| repo_config_path(repo_root).is_some())
 }
 
