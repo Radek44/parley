@@ -248,6 +248,78 @@ pub struct DoctorReport {
     pub hooks_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orphan_pending_handoffs: Vec<Handoff>,
+    /// Why the store can't be used, when it can't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_error: Option<String>,
+    /// A `.parley/local` store in a git repository, where parley doesn't look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_store_dir: Option<String>,
+}
+
+impl DoctorReport {
+    /// The report for a project whose store can't be opened because of `err`.
+    pub fn for_unusable_store(cwd: &Path, store_dir: &Path, err: &AppError) -> Self {
+        let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let git = detect_git_context(&cwd);
+        let root = git.as_ref().map_or(cwd.as_path(), |g| &g.repo_root);
+        let config = Config::load(root, git.as_ref()).unwrap_or_default();
+        let project_id = derive_project_id(&config, git.as_ref(), root);
+        Self {
+            store_error: Some(err.to_string()),
+            ..Self::without_store(&cwd, git.as_ref(), store_dir, project_id)
+        }
+    }
+
+    /// Everything that can be said without reading the store.
+    fn without_store(
+        cwd: &Path,
+        git: Option<&GitContext>,
+        store_dir: &Path,
+        project_id: String,
+    ) -> Self {
+        let root = git.map_or(cwd, |g| &g.repo_root);
+        // Hooks count wherever Claude Code reads them: this repository's settings
+        // (`parley init --hooks`) or the user-level settings (`parley setup`).
+        let repo_hooks = std::fs::read_to_string(root.join(".claude").join("settings.json"))
+            .map(|s| s.contains("parley hook") || s.contains("parley brief"))
+            .unwrap_or(false);
+        let (missing_claude_hooks, hooks_warning) = claude_hooks_audit();
+        let folder_store = root.join(".parley").join("local");
+        let same_dir = |a: &Path, b: &Path| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+        let has_unused_store = git.is_some()
+            && folder_store.join("state.db").is_file()
+            && !same_dir(&folder_store, store_dir);
+        Self {
+            ok: false,
+            project_id,
+            build_version: build_version(),
+            schema_version: None,
+            store_sweep_version: 0,
+            compiled_sweep_version: SWEEP_RULES_VERSION,
+            session_builds: BTreeMap::new(),
+            mixed_builds_warning: None,
+            outdated_mcp_servers: Vec::new(),
+            store_dir: store_dir.to_string_lossy().into_owned(),
+            db_path: store_dir.join("state.db").to_string_lossy().into_owned(),
+            journal_mode: "-".to_string(),
+            git_detected: git.is_some(),
+            repo_root: git.map(|g| g.repo_root.to_string_lossy().into_owned()),
+            common_dir: git.map(|g| g.common_dir.to_string_lossy().into_owned()),
+            branch: git.and_then(|g| g.branch.clone()),
+            durable_dir_exists: root.join(".parley").is_dir(),
+            mcp_json_exists: root.join(".mcp.json").is_file(),
+            agents_md_managed: std::fs::read_to_string(root.join("AGENTS.md"))
+                .map(|s| s.contains("<!-- parley:start -->"))
+                .unwrap_or(false),
+            claude_hooks_configured: repo_hooks
+                || crate::setup::global_claude_hooks_configured(None),
+            missing_claude_hooks,
+            hooks_warning,
+            orphan_pending_handoffs: Vec::new(),
+            store_error: None,
+            unused_store_dir: has_unused_store.then(|| folder_store.to_string_lossy().into_owned()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2261,68 +2333,36 @@ impl Engine {
     }
 
     pub fn doctor(&self) -> DoctorReport {
-        let root = self.repo_root().unwrap_or(&self.cwd);
-        let durable_dir_exists = root.join(".parley").is_dir();
-        let mcp_json_exists = root.join(".mcp.json").is_file();
-        let agents_md_managed = std::fs::read_to_string(root.join("AGENTS.md"))
-            .map(|s| s.contains("<!-- parley:start -->"))
-            .unwrap_or(false);
-        // Hooks count wherever Claude Code reads them: this repository's settings
-        // (`parley init --hooks`) or the user-level settings (`parley setup`).
-        let repo_hooks = std::fs::read_to_string(root.join(".claude").join("settings.json"))
-            .map(|s| s.contains("parley hook") || s.contains("parley brief"))
-            .unwrap_or(false);
-        let claude_hooks_configured =
-            repo_hooks || crate::setup::global_claude_hooks_configured(None);
-        let current_build = build_version();
         let sessions = self.store.list_sessions(false).unwrap_or_default();
         let (session_builds, mixed_builds_warning) =
-            session_builds_and_mixed_warning(&current_build, &sessions);
-        let schema_version = self.store.get_meta("schema_version").ok().flatten();
-        let store_sweep_version = self
-            .store
-            .stored_sweep_rules_version()
-            .unwrap_or(SWEEP_RULES_VERSION);
-        let outdated_mcp_servers: Vec<McpServerRecord> = self
-            .store
-            .list_mcp_servers(None)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|m| !m.up_to_date)
-            .collect();
-        let (missing_claude_hooks, hooks_warning) = claude_hooks_audit();
-        let orphan_pending_handoffs = self
-            .store
-            .list_orphan_pending_handoffs()
-            .unwrap_or_default();
-
+            session_builds_and_mixed_warning(&build_version(), &sessions);
         DoctorReport {
             ok: self.store.db_path().is_file(),
-            project_id: self.project_id.clone(),
-            build_version: current_build,
-            schema_version,
-            store_sweep_version,
-            compiled_sweep_version: SWEEP_RULES_VERSION,
+            schema_version: self.store.get_meta("schema_version").ok().flatten(),
+            store_sweep_version: self
+                .store
+                .stored_sweep_rules_version()
+                .unwrap_or(SWEEP_RULES_VERSION),
             session_builds,
             mixed_builds_warning,
-            outdated_mcp_servers,
-            store_dir: self.store_dir.to_string_lossy().into_owned(),
-            db_path: self.store.db_path().to_string_lossy().into_owned(),
+            outdated_mcp_servers: self
+                .store
+                .list_mcp_servers(None)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| !m.up_to_date)
+                .collect(),
             journal_mode: self.store.journal_mode().to_string(),
-            git_detected: self.git.is_some(),
-            repo_root: self.repo_root().map(|p| p.to_string_lossy().into_owned()),
-            common_dir: self
-                .git
-                .as_ref()
-                .map(|g| g.common_dir.to_string_lossy().into_owned()),
-            branch: self.branch(),
-            durable_dir_exists,
-            mcp_json_exists,
-            agents_md_managed,
-            claude_hooks_configured,
-            missing_claude_hooks,
-            hooks_warning,
-            orphan_pending_handoffs,
+            orphan_pending_handoffs: self
+                .store
+                .list_orphan_pending_handoffs()
+                .unwrap_or_default(),
+            ..DoctorReport::without_store(
+                &self.cwd,
+                self.git.as_ref(),
+                &self.store_dir,
+                self.project_id.clone(),
+            )
         }
     }
 

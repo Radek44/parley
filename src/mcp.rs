@@ -746,7 +746,15 @@ fn auto_join_instructions(
     if !enablement.enabled {
         return None;
     }
-    let engine = open_engine(&cwd, store_override, window).ok()?;
+    let engine = match open_engine(&cwd, store_override, window) {
+        Ok(engine) => engine,
+        Err(err @ AppError::StoreUnwritable { .. }) => {
+            return Some(format!(
+                "This repository is coordinated with parley, but this server {err}."
+            ));
+        }
+        Err(_) => return None,
+    };
     let me = engine
         .join(agent, harness, None, None, None, None, None, false)
         .ok()?;

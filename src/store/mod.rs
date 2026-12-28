@@ -191,11 +191,13 @@ fn shared_store_dir(config: &Config, home_override: Option<&Path>) -> Option<Pat
 /// The clone's own store folder, found without reading any config:
 /// 1. Explicit `--store` override
 /// 2. `PARLEY_DIR` env var
-/// 3. `<git.common_dir>/parley` (fallback to `<workspace>/.parley/local` if unwritable)
-/// 4. `<cwd>/.parley/local`
+/// 3. `<git.common_dir>/parley`
+/// 4. `<cwd>/.parley/local` in a folder without git
 ///
 /// The `parley enable`/`disable` markers live here, so both work whatever the config files say.
-pub fn resolve_local_store_dir(
+/// The answer never depends on whether the folder can be written to: agents that ended up in
+/// different stores would not see each other's claims.
+pub fn local_store_location(
     override_dir: Option<&Path>,
     cwd: &Path,
     git: Option<&GitContext>,
@@ -203,18 +205,31 @@ pub fn resolve_local_store_dir(
     if let Some(dir) = explicit_store_dir(override_dir) {
         return Ok(dir);
     }
-    if let Some(g) = git {
-        let candidate = g.common_dir.join("parley");
-        if is_dir_writable(&candidate) {
-            return Ok(candidate);
-        }
-        return folder_store_dir(&g.worktree_root);
+    match git {
+        Some(g) => Ok(g.common_dir.join("parley")),
+        None => folder_store_dir(cwd),
     }
-    folder_store_dir(cwd)
 }
 
-/// Resolves the live store directory: an explicit folder, then the shared store the user picked
-/// for this clone (if writable), then the clone's own store ([`resolve_local_store_dir`]).
+/// The live store folder: an explicit one, then the shared store the user picked for this
+/// clone, then the clone's own ([`local_store_location`]). Touches nothing on disk.
+pub fn store_location(
+    override_dir: Option<&Path>,
+    cwd: &Path,
+    git: Option<&GitContext>,
+    config: &Config,
+    home_override: Option<&Path>,
+) -> Result<PathBuf, AppError> {
+    if let Some(dir) = explicit_store_dir(override_dir) {
+        return Ok(dir);
+    }
+    match shared_store_dir(config, home_override) {
+        Some(dir) => Ok(dir),
+        None => local_store_location(None, cwd, git),
+    }
+}
+
+/// [`store_location`], created if needed and checked to be writable.
 pub fn resolve_store_dir(
     override_dir: Option<&Path>,
     cwd: &Path,
@@ -222,17 +237,12 @@ pub fn resolve_store_dir(
     config: &Config,
     home_override: Option<&Path>,
 ) -> Result<PathBuf, AppError> {
-    if let Some(dir) = explicit_store_dir(override_dir) {
-        return Ok(dir);
-    }
-    match shared_store_dir(config, home_override).filter(|dir| is_dir_writable(dir)) {
-        Some(dir) => Ok(dir),
-        None => resolve_local_store_dir(None, cwd, git),
-    }
+    let dir = store_location(override_dir, cwd, git, config, home_override)?;
+    require_writable(&dir)?;
+    Ok(dir)
 }
 
-/// Read-only store resolution that checks candidate locations for an existing `state.db`
-/// without creating directories or probing the filesystem.
+/// [`store_location`] if there is a store already. Creates nothing.
 pub fn resolve_existing_store_dir(
     override_dir: Option<&Path>,
     cwd: &Path,
@@ -240,19 +250,22 @@ pub fn resolve_existing_store_dir(
     config: &Config,
     home_override: Option<&Path>,
 ) -> Option<PathBuf> {
-    let has_db = |dir: &PathBuf| dir.join("state.db").is_file();
-    if let Some(dir) = explicit_store_dir(override_dir) {
-        return Some(dir).filter(has_db);
-    }
-    if let Some(dir) = shared_store_dir(config, home_override).filter(has_db) {
-        return Some(dir);
-    }
-    if let Some(g) = git {
-        return Some(g.common_dir.join("parley"))
-            .filter(has_db)
-            .or_else(|| folder_store_dir(&g.worktree_root).ok().filter(has_db));
-    }
-    folder_store_dir(cwd).ok().filter(has_db)
+    store_location(override_dir, cwd, git, config, home_override)
+        .ok()
+        .filter(|dir| dir.join("state.db").is_file())
+}
+
+/// Creates the store folder if needed and makes sure that this process can write to it.
+pub fn require_writable(dir: &Path) -> Result<(), AppError> {
+    let probe = dir.join(format!(".probe-{}", new_ulid()));
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&probe, b""))
+        .map_err(|cause| AppError::StoreUnwritable {
+            dir: dir.to_path_buf(),
+            cause,
+        })?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
 }
 
 /// Switches the store to write-ahead logging, or to a plain journal where the filesystem
@@ -279,20 +292,6 @@ fn enter_wal_mode(conn: &Connection) -> Result<String, AppError> {
                 return Ok("DELETE".to_string());
             }
         }
-    }
-}
-
-fn is_dir_writable(dir: &Path) -> bool {
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let probe = dir.join(format!(".probe-{}", new_ulid()));
-    match std::fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
     }
 }
 

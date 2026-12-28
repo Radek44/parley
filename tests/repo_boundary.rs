@@ -810,3 +810,232 @@ fn test_a_relative_home_is_not_used() {
         assert!(!repo.join(".parley/registry.json").exists());
     }
 }
+
+/// Makes `dir` read-only until dropped. `None` when that doesn't stop this user (root).
+#[cfg(unix)]
+struct ReadOnly(std::path::PathBuf);
+
+#[cfg(unix)]
+impl ReadOnly {
+    fn new(dir: &Path) -> Option<Self> {
+        let guard = Self(dir.to_path_buf());
+        guard.set_mode(0o555);
+        let probe = dir.join("probe");
+        if std::fs::write(&probe, "").is_ok() {
+            std::fs::remove_file(probe).unwrap();
+            return None;
+        }
+        Some(guard)
+    }
+
+    fn set_mode(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        self.set_mode(0o755);
+    }
+}
+
+/// An opted-in repo whose store folder can't be created, because a file has its name.
+fn repo_without_a_usable_store(tmp: &tempfile::TempDir) -> std::path::PathBuf {
+    let repo = init_plain_repo(tmp);
+    repo_config(&repo, "");
+    std::fs::write(repo.join(".git/parley"), "in the way").unwrap();
+    std::fs::canonicalize(repo).unwrap()
+}
+
+fn assert_store_error(err: &str, store: &Path) {
+    assert!(err.contains(store.to_str().unwrap()), "{err}");
+    assert!(err.contains("can't write"), "{err}");
+    assert!(err.contains("did not start a separate store"), "{err}");
+}
+
+#[test]
+fn test_an_unusable_store_is_reported_and_never_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_without_a_usable_store(&tmp);
+    let store = repo.join(".git/parley");
+    for args in [
+        &["claim", "README.md", "--strict", "--agent", "ben"][..],
+        &["brief", "--agent", "ben"],
+        &["status"],
+        &["enable"],
+        &["disable"],
+        &["init"],
+        &["init", "--uninstall"],
+    ] {
+        let (code, _, err) = run_parley(&repo, args);
+        assert_eq!(code, 1, "{args:?}: {err}");
+        assert_store_error(&err, &store);
+    }
+    assert!(!repo.join(".parley/local").exists());
+    assert!(!repo.join("AGENTS.md").exists());
+    let shown = assert_hooks_step_aside(&repo);
+    assert!(shown.contains("parley status"), "{shown}");
+    assert!(!repo.join(".parley/local").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_claims_are_not_granted_while_the_store_is_read_only() {
+    let (_tmp, repo, tree) = setup_repo_with_worktree();
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let store = repo.join(".git/parley");
+    let held = [
+        "claim",
+        "README.md",
+        "resource:gpu",
+        "--strict",
+        "--agent",
+        "ada",
+    ];
+    assert_eq!(run_parley(&repo, &held).0, 0);
+    let Some(read_only) = ReadOnly::new(&store) else {
+        return;
+    };
+    for dir in [&repo, &tree] {
+        let args = ["claim", "README.md", "--strict", "--agent", "ben"];
+        let (code, _, err) = run_parley(dir, &args);
+        assert_eq!(code, 1, "{err}");
+        assert_store_error(&err, &store);
+        let lock = ["--agent", "ben", "with-lock", "resource:gpu", "--"];
+        let (code, _, err) = run_parley(dir, &[&lock[..], &["touch", "ran.txt"]].concat());
+        assert_eq!(code, 1, "{err}");
+        assert_store_error(&err, &store);
+        assert!(!dir.join("ran.txt").exists());
+        let (code, _, err) = run_parley(dir, &["log"]);
+        assert_eq!(code, 1, "{err}");
+        assert_store_error(&err, &store);
+        assert!(!dir.join(".parley").exists());
+    }
+
+    drop(read_only);
+    let args = ["claim", "README.md", "--strict", "--agent", "ben"];
+    assert_eq!(run_parley(&repo, &args).0, 3);
+}
+
+#[test]
+fn test_an_unusable_shared_store_is_reported_and_never_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    write_user_config(&format!("[shared_stores]\n{repo:?} = \"team\"\n"));
+    let projects = test_home().join(".local/share/parley/projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    let store = projects.join("team");
+    std::fs::write(&store, "in the way").unwrap();
+
+    let args = ["claim", "README.md", "--strict", "--agent", "ben"];
+    let (code, _, err) = run_parley(&repo, &args);
+    assert_eq!(code, 1, "{err}");
+    assert_store_error(&err, &store);
+    assert!(!repo.join(".git/parley/state.db").exists());
+
+    // Turning parley off only needs the clone's own folder.
+    for args in [&["disable"][..], &["init", "--uninstall"]] {
+        let (code, _, err) = run_parley(&repo, args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn test_doctor_shows_an_unusable_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_without_a_usable_store(&tmp);
+    let store = repo.join(".git/parley");
+    let (code, out, _) = run_parley(&repo, &["doctor"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("Store OK: `false`"), "{out}");
+    assert_store_error(&out, &store);
+
+    let (code, out, _) = run_parley(&repo, &["--format", "json", "doctor"]);
+    assert_eq!(code, 1, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["store_dir"], store.to_str().unwrap());
+    assert_store_error(report["store_error"].as_str().unwrap(), &store);
+    assert!(!repo.join(".parley/local").exists());
+}
+
+#[test]
+fn test_the_mcp_server_reports_an_unusable_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_without_a_usable_store(&tmp);
+    let store = repo.join(".git/parley");
+    let hello = mcp_initialize(&repo, "codex");
+    assert_store_error(hello["instructions"].as_str().unwrap_or_default(), &store);
+
+    let args = serde_json::json!({ "action": "acquire", "globs": ["README.md"] });
+    let replies = mcp_session(&repo, &["mcp"], &[mcp_call(1, "parley_claim", args)]);
+    let text = replies[0].to_string();
+    assert_store_error(&text, &store);
+    assert!(!repo.join(".parley/local").exists());
+}
+
+#[test]
+fn test_a_store_picked_on_purpose_works_when_the_default_one_does_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_without_a_usable_store(&tmp);
+    let picked = repo.join(".parley/local");
+    let dir = picked.to_str().unwrap();
+    let env = [("PARLEY_DIR", dir)];
+    let claim = |agent| ["claim", "README.md", "--strict", "--agent", agent];
+    let (code, _, err) = run_parley_env(&repo, &claim("ada"), &env);
+    assert_eq!(code, 0, "{err}");
+    let with_flag = [&["--store", dir][..], &claim("ben")].concat();
+    let (code, _, err) = run_parley(&repo, &with_flag);
+    assert_eq!(code, 3, "{err}");
+    let (code, out, _) = run_parley_env(&repo, &["doctor"], &env);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Store OK: `true`"), "{out}");
+    assert!(!out.contains("WARNING: another store"), "{out}");
+
+    // One that can't be written to is reported like any other.
+    let blocked = tmp.path().join("blocked");
+    std::fs::write(&blocked, "in the way").unwrap();
+    let env = [("PARLEY_DIR", blocked.to_str().unwrap())];
+    let (code, _, err) = run_parley_env(&repo, &claim("cleo"), &env);
+    assert_eq!(code, 1, "{err}");
+    assert_store_error(&err, &blocked);
+}
+
+#[test]
+fn test_a_store_left_in_the_project_folder_is_pointed_out_and_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_plain_repo(&tmp);
+    repo_config(&repo, "");
+    let left = repo.join(".parley/local");
+    let args = ["fact", "k", "left-behind", "--agent", "ben"];
+    let with_flag = [&["--store", left.to_str().unwrap()][..], &args].concat();
+    assert_eq!(run_parley(&repo, &with_flag).0, 0);
+
+    let (code, out, err) = run_parley(&repo, &["log"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("fact"), "{out}");
+    let (_, out, _) = run_parley(&repo, &["discover", "--format", "json"]);
+    assert!(!out.contains(".parley/local"), "{out}");
+    let (code, out, err) = run_parley(&repo, &["doctor"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("WARNING: another store"), "{out}");
+    assert!(out.contains(".parley/local"), "{out}");
+    assert!(left.join("state.db").is_file());
+}
+
+#[test]
+fn test_a_folder_without_git_keeps_its_store_inside() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("plain");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (code, _, err) = run_parley(&dir, &["claim", "a.txt", "--strict", "--agent", "ada"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, _) = run_parley(&dir, &["claim", "a.txt", "--strict", "--agent", "ben"]);
+    assert_eq!(code, 3);
+    assert!(dir.join(".parley/local/state.db").is_file());
+    let (code, out, _) = run_parley(&dir, &["doctor"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("another store"), "{out}");
+}

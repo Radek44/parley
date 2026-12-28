@@ -1198,7 +1198,9 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     args.since,
                     args.limit,
                     args.event_type.as_deref(),
-                )?,
+                )
+                // SQLite can need to write even for reading, so say it if that is the cause.
+                .map_err(|err| crate::store::require_writable(sd).err().unwrap_or(err))?,
                 None => Vec::new(),
             };
             return format_output(cli.format, &events, || {
@@ -1228,7 +1230,17 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
         _ => {}
     }
 
-    let engine = Engine::open_for_cli(cwd, cli.store.as_deref())?;
+    let engine = match Engine::open_for_cli(cwd, cli.store.as_deref()) {
+        Err(ref err @ AppError::StoreUnwritable { ref dir, .. })
+            if matches!(cli.command, Commands::Doctor(_)) =>
+        {
+            let report = DoctorReport::for_unusable_store(cwd, dir, err);
+            let out = format_output(cli.format, &report, || format_doctor_md(&report))?;
+            print!("{out}");
+            return Err(AppError::ChildExit(err.exit_code()));
+        }
+        opened => opened?,
+    };
     for warning in &engine.config.warnings {
         eprintln!("warning: {warning}");
     }
@@ -3067,7 +3079,7 @@ fn format_doctor_md(d: &DoctorReport) -> String {
          - Project ID: `{}`\n\
          - Build: `{}`\n\
          - Schema Version: `{}`\n\
-         - Sweep Rules Version: compiled `v{}` / store `v{}`\n\
+         - Sweep Rules Version: compiled `v{}` / store `{}`\n\
          - Store Dir: `{}`\n\
          - DB Path: `{}` ({})\n\
          - Git Detected: `{}`\n\
@@ -3083,7 +3095,10 @@ fn format_doctor_md(d: &DoctorReport) -> String {
         d.build_version,
         d.schema_version.as_deref().unwrap_or("-"),
         d.compiled_sweep_version,
-        d.store_sweep_version,
+        match d.store_error {
+            Some(_) => "-".to_string(),
+            None => format!("v{}", d.store_sweep_version),
+        },
         d.store_dir,
         d.db_path,
         d.journal_mode,
@@ -3096,6 +3111,15 @@ fn format_doctor_md(d: &DoctorReport) -> String {
         d.agents_md_managed,
         d.claude_hooks_configured,
     );
+    if let Some(ref problem) = d.store_error {
+        out.push_str(&format!("- PROBLEM: {problem}\n"));
+    }
+    if let Some(ref dir) = d.unused_store_dir {
+        out.push_str(&format!(
+            "- WARNING: another store in `{dir}` is not used here, so the claims and messages \
+             in it are not shared. Read it with `parley --store {dir} log`, or delete the folder\n"
+        ));
+    }
     if !d.session_builds.is_empty() {
         let parts: Vec<String> = d
             .session_builds

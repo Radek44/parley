@@ -23,7 +23,7 @@ Review and track remaining Phase 2 design choices.
 
 **Question**: What if a sandboxed harness blocks writes to `$(git rev-parse --git-common-dir)/parley/` (outside the worktree) or blocks SQLite WAL `-shm` files?
 
-- **Current behavior**: `parley` falls back automatically from `WAL` to `DELETE` journal mode and from `<git-common-dir>/parley` to `<workspace>/.parley/local/state.db`.
+- **Current behavior**: `parley` falls back automatically from `WAL` to `DELETE` journal mode. When `<git-common-dir>/parley` can't be written to, it stops with an error and does not open a store elsewhere: agents in different stores would not see each other's claims.
 - **Phase 2 option**: Per-event atomic JSON files + materialized `snapshot.json` if strict container mounts ever disallow SQLite file locking altogether.
 
 ---
