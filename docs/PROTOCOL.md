@@ -260,7 +260,7 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | `parley status` | Full diagnostic view for humans. |
 | `parley watch` | Live 5-tab terminal UI (`--interval <ms>`, `--once`, `--all` multi-repo discovery lobby) to monitor peers, conversations, proposals (with `a` human ratify shortcut), tasks/requests, handoffs, and events. |
 | `parley stats` | Token spend (negative overhead) and positive coordination impact summary (`--all` across repos, `--since <24h\|7d\|30m\|all\|RFC3339>`, `--home`). |
-| `parley doctor` | Inspect store health, `project_id`, WAL mode, git discovery, or global harness setup (`--global`). |
+| `parley doctor` | Inspect store health, `project_id`, WAL mode, git discovery, or global harness setup (`--global`). When the store can't be written to, it reports `ok: false` with the reason in `store_error` and exits `1`. `unused_store_dir` names a leftover `.parley/local` store in a git repository. |
 | `parley mcp` | Start synchronous JSON-RPC 2.0 stdio MCP server with dynamic per-call `workspace` routing. |
 
 ### Exit Codes

@@ -4,7 +4,7 @@ use crate::model::StoppedPeerSummary;
 #[cfg(not(test))]
 use crate::store::resolve_home_dir;
 use crate::store::{
-    derive_project_id, folder_store_dir, resolve_existing_store_dir, resolve_store_dir,
+    derive_project_id, folder_store_dir, resolve_existing_store_dir, store_location,
 };
 use crate::util::{atomic_write, fmt_ts, format_relative_age, now_utc, parse_ts};
 use chrono::Duration;
@@ -201,11 +201,10 @@ fn is_entry_enabled(repo_root: &Path, store_dir: &Path) -> bool {
     }
     // A clone that uses a shared store keeps its markers in its own store folder.
     marker_in(store_dir)
-        .or_else(|| {
-            let git = detect_git_context(repo_root)?;
-            marker_in(&git.common_dir.join("parley"))
+        .or_else(|| match detect_git_context(repo_root) {
+            Some(git) => marker_in(&git.common_dir.join("parley")),
+            None => marker_in(&folder_store?),
         })
-        .or_else(|| marker_in(&folder_store?))
         .unwrap_or_else(|| repo_config_path(repo_root).is_some())
 }
 
@@ -320,14 +319,9 @@ fn probe_and_insert_dir(
     let store_dir = if let Some(shared) = shared {
         Ok(shared)
     } else if let Some(ref g) = git {
-        let candidate = g.common_dir.join("parley");
-        if candidate.join("state.db").is_file() || candidate.join("enabled").is_file() {
-            Ok(candidate)
-        } else {
-            folder_store_dir(&g.worktree_root)
-        }
+        Ok(g.common_dir.join("parley"))
     } else {
-        resolve_store_dir(None, dir, None, &cfg, None)
+        store_location(None, dir, None, &cfg, None)
     };
     let Ok(store_dir) = store_dir else {
         return;

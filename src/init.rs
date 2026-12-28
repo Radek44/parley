@@ -1,7 +1,9 @@
 use crate::config::{is_users_home, repo_config_path, Config};
 use crate::error::AppError;
 use crate::git::GitContext;
-use crate::store::{derive_project_id, resolve_local_store_dir, resolve_store_dir, Store};
+use crate::store::{
+    derive_project_id, local_store_location, require_writable, store_location, Store,
+};
 use crate::util::{atomic_write, atomic_write_through_links, stays_inside};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -99,9 +101,8 @@ pub struct Enablement {
     pub store_dir: String,
 }
 
-/// Decides enablement without opening or creating the store database, so it is safe
-/// to call from MCP `initialize` in arbitrary repositories (store-dir resolution may
-/// still create the empty `<git-common-dir>/parley` directory while probing it).
+/// Decides enablement without creating anything, so it is safe to call from MCP
+/// `initialize` in arbitrary repositories.
 /// Precedence: an explicit `parley disable` wins, then `parley enable`/`init`'s marker,
 /// then a committed `.parley/config.toml`. A bare live store does NOT count: any CLI
 /// call creates one, so it says nothing about whether the user opted in.
@@ -112,8 +113,8 @@ pub fn resolve_enablement(
 ) -> Result<Enablement, AppError> {
     let repo_root = git.map(|g| g.repo_root.as_path());
     let cfg = load_config_or_default(cwd, git);
-    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, None)?;
-    let marker_dir = resolve_local_store_dir(store_override, cwd, git)?;
+    let store_dir = store_location(store_override, cwd, git, &cfg, None)?;
+    let marker_dir = local_store_location(store_override, cwd, git)?;
 
     let reason = if marker_dir.join(DISABLED_MARKER).exists() {
         "disabled_marker"
@@ -145,8 +146,8 @@ pub fn set_enabled(
     store_override: Option<&Path>,
     enabled: bool,
 ) -> Result<Enablement, AppError> {
-    let marker_dir = resolve_local_store_dir(store_override, cwd, git)?;
-    std::fs::create_dir_all(&marker_dir)?;
+    let marker_dir = local_store_location(store_override, cwd, git)?;
+    require_writable(&marker_dir)?;
     let (add, remove) = if enabled {
         (ENABLED_MARKER, DISABLED_MARKER)
     } else {
@@ -181,11 +182,16 @@ pub fn run_init(
         Config::load(git.map_or(cwd, |g| &g.repo_root), git)?
     };
     let project_id = derive_project_id(&cfg, git, root);
-    let store_dir = resolve_store_dir(store_override, cwd, git, &cfg, None)?;
-    let marker_dir = resolve_local_store_dir(store_override, cwd, git)?;
+    let store_dir = store_location(store_override, cwd, git, &cfg, None)?;
+    let marker_dir = local_store_location(store_override, cwd, git)?;
     let mut actions = Vec::new();
 
     if opts.uninstall {
+        // Checked before anything is removed. In a git repository the folder is created if
+        // needed, because the marker that keeps parley off goes there.
+        if !opts.dry_run && (git.is_some() || marker_dir.exists()) {
+            require_writable(&marker_dir)?;
+        }
         let shared_store = cfg.shared_store.is_some().then_some(store_dir.as_path());
         uninstall_managed(root, git, &marker_dir, shared_store, opts, &mut actions)?;
         return Ok(InitReport {
@@ -199,6 +205,8 @@ pub fn run_init(
     check_init_targets(root, opts)?;
 
     if !opts.dry_run {
+        require_writable(&marker_dir)?;
+        require_writable(&store_dir)?;
         let store = Store::open(&store_dir, cfg)?;
         let _ = store.set_meta("project_id", &project_id);
         remove_if_exists(&marker_dir.join(DISABLED_MARKER))?;
@@ -389,7 +397,7 @@ fn uninstall_managed(
                 shared.display()
             ));
         }
-    } else if local_store_dir.exists() || shared_store.is_some() {
+    } else if local_store_dir.exists() || git.is_some() || shared_store.is_some() {
         // The store survives, so mark it disabled; a committed `.parley/config.toml`
         // would otherwise keep auto-joining agents into a repo parley was removed from.
         if !opts.dry_run {

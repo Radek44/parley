@@ -44,8 +44,10 @@ Live store path precedence:
 1. **`--store <dir>`** CLI flag.
 2. **`PARLEY_DIR`** environment variable.
 3. **Shared sibling-clone store** (when this clone's path is listed under `[shared_stores]` in your own `~/.parley/config.toml`): `~/.local/share/parley/projects/<store-name>/`. `[storage] mode = "shared"` in a repository's `.parley/config.toml` is ignored with a warning.
-4. **`$(git rev-parse --git-common-dir)/parley/`** (default; automatically shared across all local git worktrees while invisible to `git status`).
-5. **`<workspace>/.parley/local/`** (fallback for non-Git dirs or strict worktree-only sandboxes). `.parley`, `local` and the files in it have to be real folders and files; if one is a link, parley stops with an error that names it.
+4. **`$(git rev-parse --git-common-dir)/parley/`** (default; automatically shared across all local git worktrees while invisible to `git status`). The clone's `enable`/`disable` marker is always here, unless `--store` or `PARLEY_DIR` names another folder.
+5. **`<workspace>/.parley/local/`** (only in a folder without Git). `.parley`, `local` and the files in it have to be real folders and files; if one is a link, parley stops with an error that names it.
+
+When the store in this list can't be written to, for example in a sandbox that keeps `.git` read-only, parley stops with exit code `1` and names the folder. It never switches to another store, because agents in different stores don't see each other's claims. Hooks print a warning and let the agent continue.
 
 ### 3.2 Live Local Tier (`state.db`)
 
@@ -66,7 +68,7 @@ Live store path precedence:
 │   └── <ulid>.md               # Consensus proposals & human-escalated decisions
 ├── handoffs/
 │   └── <ulid>.md               # Structured handoff batons
-└── local/                      # Gitignored fallback live store (only if needed)
+└── local/                      # Gitignored live store of a folder without git
 ```
 
 - **Ingest-on-read**: `parley brief` / `parley status` checks file SHA-256 hashes against `durable_ingest` and upserts new or updated `.parley/**/*.md` files in O(1) when unchanged.

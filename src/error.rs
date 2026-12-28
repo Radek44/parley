@@ -1,4 +1,5 @@
 use crate::model::Conflict;
+use std::path::PathBuf;
 use thiserror::Error;
 
 /// Application error type mapped to deterministic CLI exit codes.
@@ -15,6 +16,16 @@ pub enum AppError {
 
     #[error("secret rejected in `{field}`: detected {kind}")]
     SecretRejected { kind: String, field: String },
+
+    #[error(
+        "can't write to the parley store in {}: {cause}. Other agents' claims and messages are \
+         kept there, so parley did not start a separate store. If a sandbox blocks that folder, \
+         run parley outside the sandbox or allow writing to the folder (in Codex: \
+         `writable_roots` under `[sandbox_workspace_write]` in `~/.codex/config.toml`). To use \
+         another store on purpose, set PARLEY_DIR to the same folder for every agent",
+        dir.display()
+    )]
+    StoreUnwritable { dir: PathBuf, cause: std::io::Error },
 
     #[error("internal error: {0}")]
     Internal(#[from] anyhow::Error),
@@ -37,7 +48,10 @@ impl AppError {
             AppError::StrictConflict { .. } => 3,
             AppError::SecretRejected { .. } => 4,
             AppError::ChildExit(code) => *code,
-            AppError::Internal(_) | AppError::Io(_) | AppError::Db(_) => 1,
+            AppError::StoreUnwritable { .. }
+            | AppError::Internal(_)
+            | AppError::Io(_)
+            | AppError::Db(_) => 1,
         }
     }
 }

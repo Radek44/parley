@@ -109,7 +109,13 @@ Global `parley mcp` instances inspect the caller's working directory on `initial
    args = ["mcp", "--harness", "codex"]
    ```
 2. **`AGENTS.md`**: Managed snippet instructing Codex to call `parley_brief` (or `parley brief`) before exploring.
-3. **Codex Cloud / Remote Sandboxes**:
+3. **Local sandbox**: by default Codex keeps `.git` read-only for shell commands, and the store is in `.git/parley`. `parley claim`, `parley with-lock` and other commands then stop with an error that names the folder. To allow only that folder, add its full path to `~/.codex/config.toml`:
+   ```toml
+   [sandbox_workspace_write]
+   writable_roots = ["/path/to/repo/.git/parley"]
+   ```
+   For a linked worktree, use the main repository's `.git/parley`. `parley doctor` shows the path. Tested on macOS with Codex 0.163.0.
+4. **Codex Cloud / Remote Sandboxes**:
    - Ingests committed files under `<repo-root>/.parley/{decisions,tasks,handoffs,proposals}/`.
    - Emits durable handoffs (`parley handoff create --durable ...`) and commits them alongside PR branch changes.
 
