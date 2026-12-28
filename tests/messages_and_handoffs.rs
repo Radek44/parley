@@ -2205,3 +2205,97 @@ fn test_replies_go_to_the_author_being_answered() {
     let answer = send(&repo, "alice", &["--reply-to", &notice_seq, "still mine"]);
     assert_eq!(answer["to"], json!(["#all"]));
 }
+
+/// Messages to everyone that do not fit into a brief stay unread and come next, in order.
+#[test]
+fn test_broadcasts_that_do_not_fit_are_delivered_later() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    join_all(&repo, &["peer"]);
+    assert_eq!(run_parley(&repo, &["--agent", "me", "brief"]).0, 0);
+    let long = "interface note about the shared contract ".repeat(6);
+    for i in 1..=8 {
+        send(
+            &repo,
+            "peer",
+            &["--to", "#all", &format!("BCAST-{i} {long}")],
+        );
+    }
+    send(&repo, "me", &["--to", "@peer", "reading"]);
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor = 0;
+    for round in 0..12 {
+        let (code, out, err) = run_parley(
+            &repo,
+            &[
+                "--format", "json", "--agent", "me", "brief", "--mode", "delta",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let b: Value = serde_json::from_str(&out).unwrap();
+        assert!(!out.contains("stale_cursor"), "round {round}: {b}");
+        assert!(b["omitted"].get("older_broadcasts").is_none(), "{b}");
+        let next = b["next_cursor"].as_i64().unwrap();
+        assert!(next >= cursor, "{b}");
+        cursor = next;
+        let bodies = b["unread_messages"].as_array().cloned().unwrap_or_default();
+        seen.extend(bodies.iter().map(|m| {
+            let body = m["body"].as_str().unwrap();
+            body.split(' ').next().unwrap().to_string()
+        }));
+        if round == 0 {
+            assert!(seen.len() < 8, "the budget must be short: {b}");
+            assert_eq!(
+                b["unread_remaining"].as_u64().unwrap() as usize,
+                8 - seen.len(),
+                "{b}"
+            );
+            // A newer direct message does not make the waiting ones count as read.
+            send(&repo, "peer", &["--to", "@me", "DIRECT now"]);
+        }
+        if b["unread_remaining"] == 0 {
+            break;
+        }
+    }
+    let broadcasts: Vec<&String> = seen.iter().filter(|s| s.starts_with("BCAST")).collect();
+    let expected: Vec<String> = (1..=8).map(|i| format!("BCAST-{i}")).collect();
+    assert_eq!(broadcasts, expected.iter().collect::<Vec<_>>());
+    assert_eq!(seen.iter().filter(|s| *s == "DIRECT").count(), 1);
+}
+
+/// A newly joined agent gets the newest few; the ones that did not fit still come later.
+#[test]
+fn test_first_brief_keeps_recent_broadcasts_that_do_not_fit() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let long = "interface note about the shared contract ".repeat(6);
+    for i in 1..=5 {
+        send(&repo, "peer", &["--to", "#all", &format!("B{i} {long}")]);
+    }
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let (code, out, err) = run_parley(
+            &repo,
+            &[
+                "--format",
+                "json",
+                "--agent",
+                "new",
+                "brief",
+                "--max-tokens",
+                "120",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let b: Value = serde_json::from_str(&out).unwrap();
+        for m in b["unread_messages"].as_array().unwrap() {
+            seen.push(m["body"].as_str().unwrap()[..2].to_string());
+        }
+        // Later news is not subject to the limit for newly joined agents.
+        if seen.len() == 1 {
+            send(&repo, "peer", &["--to", "#all", "B6 later"]);
+        }
+    }
+    assert_eq!(seen, ["B3", "B4", "B5", "B6"]);
+}

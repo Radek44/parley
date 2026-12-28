@@ -298,6 +298,7 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - Guessed parameter names are accepted, because harnesses that load schemas on demand let a model call a tool before it has seen the schema: `parley_claim` takes `paths`, `path`, `files`, `file`, `glob` or `patterns` for `globs`; `parley_message` takes `message`, `text` or `content` for `body` and maps the kinds `answer`, `reply`, `response`, `note`, `status` and `update` to `info`; `parley_fact` takes `evidence` as a plain string (a commit hash becomes `kind: "commit"`, anything else `kind: "inspection"` plus a `doc_refs` entry).
 - Every list parameter also accepts a single string or a JSON array serialized into a string.
 - `parley_message` without `to` picks its recipients like `parley msg` does.
+- Messages that do not fit into a brief stay unread: the read position stops before the first one, and the next brief continues there. Messages to everyone arrive oldest first.
 - `parley_claim` with `action: "release"` and `claim_id` releases that one claim of the caller; its other claims stay, including ones that overlap it.
 - A proposal waiting for the caller's vote is never omitted from a brief for budget.
 - `parley_message` with `answers` or `reply_to` naming a task id records the id in `refs` instead of failing.
