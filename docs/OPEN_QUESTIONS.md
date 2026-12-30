@@ -6,7 +6,7 @@ Review and track remaining Phase 2 design choices.
 
 ## 1. Implementation Runtime & Distribution *(Resolved: Rust)*
 
-**Decision**: Built in **Rust** (`parley` single static binary using `rusqlite` bundled SQLite, `clap`, `globset`, and synchronous JSON-RPC stdio MCP) for `<5ms` hook latency and zero runtime dependencies.
+**Decision**: Built in **Rust** (`parley` single static binary using `rusqlite` bundled SQLite, `clap`, `globset`, and synchronous JSON-RPC stdio MCP) for low hook latency and zero runtime dependencies.
 
 ---
 

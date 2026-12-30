@@ -1,12 +1,12 @@
 use crate::brief::format_brief_markdown;
 use crate::config::{repo_config_path, Config};
 use crate::error::AppError;
-use crate::git::{detect_git_context, GitContext};
+use crate::git::GitContext;
 use crate::init::{resolve_enablement, DISABLED_MARKER, ENABLED_MARKER};
 use crate::store::resolve_existing_store_dir;
 use crate::telemetry::TelemetryRecord;
 use crate::util::{estimate_tokens, normalize_repo_path, now_utc, parse_ts};
-use crate::Engine;
+use crate::{locate, Engine};
 use serde_json::{json, Map, Value};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
@@ -53,12 +53,12 @@ pub fn run_hook_session_start(
     harness: Option<&str>,
     ack: bool,
 ) -> Result<String, AppError> {
-    let git = detect_git_context(cwd);
-    let (enabled, _) = is_parley_enabled_without_creating(cwd, git.as_ref(), store_override)?;
+    let (cwd, git) = locate(cwd);
+    let (enabled, _) = is_parley_enabled_without_creating(&cwd, git.as_ref(), store_override)?;
     if !enabled {
         return Ok(String::new());
     }
-    let engine = Engine::open_for_cli(cwd, store_override)?;
+    let engine = Engine::open_for_cli_located(cwd, git, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
     let (brief, meta) = engine.brief_with_meta(
         agent,
@@ -287,8 +287,8 @@ pub fn run_hook_notification(
     notification_type: Option<&str>,
     reason: Option<&str>,
 ) -> Result<String, AppError> {
-    let git = detect_git_context(cwd);
-    let (enabled, has_db) = is_parley_enabled_without_creating(cwd, git.as_ref(), store_override)?;
+    let (cwd, git) = locate(cwd);
+    let (enabled, has_db) = is_parley_enabled_without_creating(&cwd, git.as_ref(), store_override)?;
     if !enabled || !has_db {
         return Ok(String::new());
     }
@@ -317,7 +317,7 @@ pub fn run_hook_notification(
             _ => return Ok(String::new()),
         }
     };
-    let engine = Engine::open_for_cli(cwd, store_override)?;
+    let engine = Engine::open_for_cli_located(cwd, git, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
     // An agent that called `parley_leave` still gets idle notifications from its harness;
     // those must not bring the session back as "blocked on human".
@@ -357,9 +357,9 @@ pub fn run_hook_pre_edit(
 ) -> Result<String, AppError> {
     const EVENT: &str = "PreToolUse";
     let envelope = input.is_event(EVENT);
-    let git = detect_git_context(cwd);
-    let (enabled, has_db) = is_parley_enabled_without_creating(cwd, git.as_ref(), store_override)?;
-    if !enabled && !has_db {
+    let (cwd, git) = locate(cwd);
+    let (enabled, has_db) = is_parley_enabled_without_creating(&cwd, git.as_ref(), store_override)?;
+    if !enabled || !has_db {
         return Ok(String::new());
     }
     let target = file.map(str::to_string).or_else(|| input.file_path.clone());
@@ -371,7 +371,7 @@ pub fn run_hook_pre_edit(
         return Ok(String::new());
     };
 
-    let engine = Engine::open_for_cli(cwd, store_override)?;
+    let engine = Engine::open_for_cli_located(cwd, git, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
     let _ = engine.store.clear_session_blocked(&agent_id);
     let upgrade_warn = engine
@@ -531,12 +531,12 @@ pub fn run_hook_pre_tool(
 ) -> Result<String, AppError> {
     const EVENT: &str = "PreToolUse";
     let envelope = input.is_event(EVENT);
-    let git = detect_git_context(cwd);
-    let (enabled, has_db) = is_parley_enabled_without_creating(cwd, git.as_ref(), store_override)?;
+    let (cwd, git) = locate(cwd);
+    let (enabled, has_db) = is_parley_enabled_without_creating(&cwd, git.as_ref(), store_override)?;
     if !enabled || !has_db {
         return Ok(String::new());
     }
-    let engine = Engine::open_for_cli(cwd, store_override)?;
+    let engine = Engine::open_for_cli_located(cwd, git, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
     let _ = engine.store.clear_session_blocked(&agent_id);
     let silent = |outcome: &str| {
@@ -637,12 +637,12 @@ pub fn run_hook_stop(
 ) -> Result<String, AppError> {
     const EVENT: &str = "Stop";
     let envelope = input.is_event(EVENT);
-    let git = detect_git_context(cwd);
-    let (enabled, has_db) = is_parley_enabled_without_creating(cwd, git.as_ref(), store_override)?;
+    let (cwd, git) = locate(cwd);
+    let (enabled, has_db) = is_parley_enabled_without_creating(&cwd, git.as_ref(), store_override)?;
     if !enabled || !has_db {
         return Ok(String::new());
     }
-    let engine = Engine::open_for_cli(cwd, store_override)?;
+    let engine = Engine::open_for_cli_located(cwd, git, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
     // An agent that has left is done with this project: holding its turn open for new
     // messages would pull it back in after it said goodbye.
@@ -747,12 +747,12 @@ pub fn run_hook_session_end(
     agent: Option<&str>,
     harness: Option<&str>,
 ) -> Result<String, AppError> {
-    let git = detect_git_context(cwd);
-    let (enabled, has_db) = is_parley_enabled_without_creating(cwd, git.as_ref(), store_override)?;
+    let (cwd, git) = locate(cwd);
+    let (enabled, has_db) = is_parley_enabled_without_creating(&cwd, git.as_ref(), store_override)?;
     if !enabled || !has_db {
         return Ok(String::new());
     }
-    let engine = Engine::open_for_cli(cwd, store_override)?;
+    let engine = Engine::open_for_cli_located(cwd, git, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
     let is_live = engine
         .store

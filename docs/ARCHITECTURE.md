@@ -25,7 +25,7 @@ Naive file-based coordination (such as a shared `STATUS.md` or `handoff.md`) bre
 - **Lease-Based Self-Healing**: Every session and claim has a finite TTL (`active` -> `stale` -> `expired`).
 - **Atomic Transactional Mutations**: All live mutations execute via SQLite transactions (`state.db`); durable records use one immutable/atomic file per record.
 - **Scoped Reality Reconciliation**: `parley` inspects `git status` only for the caller's worktree and currently active/stale peer worktrees, avoiding dead historical worktree scans.
-- **Deterministic Core, Zero Embedded LLM**: Fast (`<5ms` hook latency), zero-daemon, zero-network, and zero API key dependencies.
+- **Deterministic Core, Zero Embedded LLM**: Zero-daemon, zero-network, and zero API key dependencies.
 
 ---
 

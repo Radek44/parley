@@ -378,10 +378,25 @@ pub struct UpgradeReport {
     pub hooks_warning: Option<String>,
 }
 
+/// The canonical folder of a call and what git says about it. Asking git starts at least one
+/// process, so a caller that needs the answer itself hands it on to the engine.
+pub(crate) fn locate(cwd: &Path) -> (PathBuf, Option<GitContext>) {
+    let cwd_abs = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let git = detect_git_context(&cwd_abs);
+    (cwd_abs, git)
+}
+
 impl Engine {
     pub fn open(cwd: &Path, store_override: Option<&Path>) -> Result<Self, AppError> {
-        let cwd_abs = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        let git = detect_git_context(&cwd_abs);
+        let (cwd_abs, git) = locate(cwd);
+        Self::open_located(cwd_abs, git, store_override)
+    }
+
+    fn open_located(
+        cwd_abs: PathBuf,
+        git: Option<GitContext>,
+        store_override: Option<&Path>,
+    ) -> Result<Self, AppError> {
         let root = git.as_ref().map_or(cwd_abs.as_path(), |g| &g.repo_root);
         let config = Config::load(root, git.as_ref())?;
         let project_id = derive_project_id(&config, git.as_ref(), root);
@@ -403,7 +418,18 @@ impl Engine {
     }
 
     pub fn open_for_cli(cwd: &Path, store_override: Option<&Path>) -> Result<Self, AppError> {
-        let mut engine = Self::open(cwd, store_override)?;
+        let (cwd_abs, git) = locate(cwd);
+        Self::open_for_cli_located(cwd_abs, git, store_override)
+    }
+
+    /// [`Engine::open_for_cli`] with the result of [`locate`]. `None` means that git was asked
+    /// and there is no repository, so it is not asked again.
+    pub(crate) fn open_for_cli_located(
+        cwd_abs: PathBuf,
+        git: Option<GitContext>,
+        store_override: Option<&Path>,
+    ) -> Result<Self, AppError> {
+        let mut engine = Self::open_located(cwd_abs, git, store_override)?;
         engine.infer_identity = true;
         engine.window = Window::from_env();
         Ok(engine)

@@ -19,7 +19,7 @@ When multiple agents or terminals work on the same codebase across harnesses, mo
 - **Flat handoff files bloat**: Shared `handoff.md` files grow monotonically while urgent warnings, blocked prompts, and active claims get buried.
 - **Disagreements and questions vanish**: Cross-lane requests, open questions, and architectural proposals lack structured tracking or escalation.
 
-`parley` solves this with sub-5ms SQLite + WAL coordination shared automatically across all local git worktrees, exposed identically via the **`parley` CLI**, **stdio MCP**, and an optional **HTTP JSON-RPC MCP** server (`parley mcp --http`).
+`parley` solves this with SQLite + WAL coordination shared automatically across all local git worktrees, exposed identically via the **`parley` CLI**, **stdio MCP**, and an optional **HTTP JSON-RPC MCP** server (`parley mcp --http`).
 
 ---
 
@@ -73,7 +73,7 @@ flowchart TB
 ```
 
 **Design invariants:**
-- **Zero daemon & zero LLM calls**: Every command opens WAL-mode SQLite directly (`<5ms` hook checks), except long-lived MCP processes and optional `parley mcp --http` / `parley ingest --watch`.
+- **Zero daemon & zero LLM calls**: Every command opens WAL-mode SQLite directly, except long-lived MCP processes and optional `parley mcp --http` / `parley ingest --watch`.
 - **Two complementary storage tiers**:
   - **Live store (`state.db`)**: Automatically shared across the main repo and all linked `git worktree`s via `$(git rev-parse --git-common-dir)/parley/state.db` (or, for sibling clones you list under `[shared_stores]` in `~/.parley/config.toml`, at `~/.local/share/parley/projects/<store-name>`).
   - **Durable tier (`.parley/`)**: Opt-in YAML-frontmatter Markdown files committed to git so long-lived invariants, tasks, proposals, and handoffs survive fresh checkouts and remote agents.
