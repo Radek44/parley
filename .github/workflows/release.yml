@@ -1,25 +1,43 @@
 name: Release
 
+# Pushing a tag such as v1.2.3 builds, tests and publishes that release.
+# Starting this workflow by hand does the same for any branch, except that it never
+# publishes: the finished files are attached to the run as "release-files".
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag to build and publish (e.g. v0.7.0)'
-        required: true
-        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  tag:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag must match Cargo.toml
+        id: tag
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tag="$(scripts/release-tag.sh "$GITHUB_REF_NAME")"
+          else
+            tag="$(scripts/release-tag.sh)"
+          fi
+          echo "tag=${tag}" | tee -a "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.target }})
+    needs: tag
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -27,60 +45,110 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
+          # Linked statically, so it does not depend on the C library of the distribution.
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package tarball
+            target: x86_64-unknown-linux-musl
+    env:
+      TAG: ${{ needs.tag.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
         shell: bash
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-          TARGET: ${{ matrix.target }}
+
+    # No build cache here: a release is built from the tagged sources only.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
         run: |
-          set -euo pipefail
-          BIN="target/${TARGET}/release/parley"
-          ARCHIVE="parley-${TAG}-${TARGET}.tar.gz"
-          mkdir -p dist
-          tar -C "target/${TARGET}/release" -czf "dist/${ARCHIVE}" parley
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
-          else
-            (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "$TARGET"
+          rustc --version --verbose
+      - name: Install the musl C compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Run tests
+        run: cargo test --locked --target "$TARGET"
+      - name: Build release binary
+        run: cargo build --release --locked --target "$TARGET"
+      - name: The Linux binary must not need any system library
+        if: runner.os == 'Linux'
+        run: |
+          headers="$(readelf --wide --program-headers --dynamic "target/${TARGET}/release/parley")"
+          echo "$headers"
+          if grep -E 'NEEDED|INTERP' <<<"$headers"; then
+            echo "error: the binary is not static" >&2
+            exit 1
           fi
-      - uses: actions/upload-artifact@v4
+      - name: Package
+        run: |
+          mkdir pack dist
+          cp "target/${TARGET}/release/parley" LICENSE pack/
+          notices=()
+          if [ "$RUNNER_OS" = Linux ]; then
+            notices+=("musl libc=/usr/share/doc/musl-dev/copyright")
+          fi
+          python3 scripts/third-party-licenses.py "$TARGET" ${notices[@]+"${notices[@]}"} > pack/THIRD_PARTY_LICENSES.txt
+          COPYFILE_DISABLE=1 tar -C pack -czf "dist/parley-${TAG}-${TARGET}.tar.gz" parley LICENSE THIRD_PARTY_LICENSES.txt
+          tar -tvzf dist/*.tar.gz
+      - name: Install and try it on this system
+        run: |
+          cp -R dist trial
+          (cd trial && shasum -a 256 *.tar.gz > SHA256SUMS.txt)
+          scripts/try-release.sh trial
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: parley-${{ matrix.target }}
           path: dist/*
+          if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release
+  check:
+    name: Try it on older and smaller distributions
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
       - name: Combine checksums
         run: |
-          set -euo pipefail
-          cat dist/*.sha256 | sort > dist/SHA256SUMS.txt
-          rm -f dist/*.sha256
-      - uses: softprops/action-gh-release@v2
+          cd dist
+          sha256sum parley-*.tar.gz | tee SHA256SUMS.txt
+          [ "$(wc -l < SHA256SUMS.txt)" -eq 2 ]
+      - name: Ubuntu 22.04
+        run: docker run --rm --network none -v "$PWD:/parley:ro" ubuntu:22.04 sh /parley/scripts/try-release.sh /parley/dist
+      - name: Debian 12
+        run: docker run --rm --network none -v "$PWD:/parley:ro" debian:12 sh /parley/scripts/try-release.sh /parley/dist
+      - name: Alpine
+        run: docker run --rm --network none -v "$PWD:/parley:ro" alpine:3 sh /parley/scripts/try-release.sh /parley/dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          files: |
-            dist/parley-*.tar.gz
-            dist/SHA256SUMS.txt
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push'
+    needs: [tag, check]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.tag }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes dist/*
