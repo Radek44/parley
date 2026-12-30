@@ -181,6 +181,15 @@ stateDiagram-v2
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Radek44/parley/main/scripts/install.sh | sh
+~/.local/bin/parley setup
+```
+
+The installer checks the download against the release's checksums, puts the program in `~/.local/bin`, and prints the line to add if that folder is not on your `PATH`. The Linux program is linked statically, so it does not depend on the distribution's C library. On Windows, use parley inside WSL.
+
+On other macOS and Linux systems, build it from source with git, a C compiler and a current [Rust toolchain](https://rustup.rs):
+
+```bash
+cargo install --git https://github.com/Radek44/parley --locked
 parley setup
 ```
 
