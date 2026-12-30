@@ -637,6 +637,169 @@ fn test_mcp_initialize_auto_joins_only_in_enabled_repo() {
     assert!(!store_dir.join("disabled").exists());
 }
 
+/// Puts a stand-in `git` first on PATH that writes down every call. It then runs the real
+/// git, or fails like git does when `works` is false.
+#[cfg(unix)]
+struct LoggedGit {
+    path: String,
+    log: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl LoggedGit {
+    fn new(dir: &Path, works: bool) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let find = Command::new("/bin/sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(find.stdout).unwrap();
+        let then = if works {
+            format!("exec '{}' \"$@\"", real.trim())
+        } else {
+            "echo 'fatal: stand-in failure' >&2; exit 128".to_string()
+        };
+        let bin_dir = dir.join(if works { "git-logged" } else { "git-failing" });
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let log = bin_dir.join("calls.log");
+        let program = bin_dir.join("git");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{then}\n",
+            log.display()
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rest = std::env::var("PATH").unwrap_or_default();
+        Self {
+            path: format!("{}:{rest}", bin_dir.display()),
+            log,
+        }
+    }
+
+    /// Runs one hook as `claude-me`; returns its result and the git calls it made, without
+    /// the leading `-C <folder>`.
+    fn hook(&self, dir: &Path, hook: &[&str]) -> ((i32, String, String), Vec<String>) {
+        let _ = std::fs::remove_file(&self.log);
+        let mut args = vec!["--agent", "claude-me", "--harness", "claude-code", "hook"];
+        args.extend(hook);
+        let result = run_parley_env(dir, &args, &[("PATH", &self.path)]);
+        let calls = std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .map(|call| call.splitn(3, ' ').nth(2).unwrap_or(call).to_string())
+            .collect();
+        (result, calls)
+    }
+}
+
+const EVERY_HOOK: [&[&str]; 6] = [
+    &["session-start"],
+    &["pre-tool"],
+    &["pre-edit", "--file", "src/a.rs"],
+    &["notification", "--reason", "waiting"],
+    &["stop"],
+    &["session-end"],
+];
+
+#[cfg(unix)]
+#[test]
+fn test_no_hook_asks_git_the_same_question_twice() {
+    let (tmp, no_origin, worktree) = setup_repo_with_worktree();
+    let with_origin = init_plain_repo(&tmp);
+    let url = "https://github.com/example/demo.git";
+    git(&with_origin, &["remote", "add", "origin", url]);
+    let no_git = tmp.path().join("plain-folder");
+    std::fs::create_dir_all(&no_git).unwrap();
+    let logged = LoggedGit::new(tmp.path(), true);
+
+    let mut repeated = Vec::new();
+    for (name, dir) in [
+        ("with origin", &with_origin),
+        ("no origin", &no_origin),
+        ("linked worktree", &worktree),
+        ("no git", &no_git),
+    ] {
+        // Without git, hooks need the committed config to count the folder as enabled.
+        let (code, _, err) = run_parley(dir, &["init", "--durable"]);
+        assert_eq!(code, 0, "{name}: {err}");
+        for hook in EVERY_HOOK {
+            let ((code, out, err), calls) = logged.hook(dir, hook);
+            assert_eq!(code, 0, "{name}, {hook:?}: {err}");
+            if hook == ["session-start"] {
+                assert!(out.contains("claude-me"), "{name}: hooks are off: {out}");
+            }
+            assert!(err.is_empty(), "{name}, {hook:?}: {err}");
+            assert!(!calls.is_empty(), "{name}, {hook:?}: git was not logged");
+            let mut distinct = calls.clone();
+            distinct.sort();
+            distinct.dedup();
+            if distinct.len() != calls.len() {
+                repeated.push(format!("{name}, {}: {calls:#?}", hook[0]));
+            }
+        }
+    }
+    assert!(repeated.is_empty(), "{}", repeated.join("\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_hooks_stay_silent_and_create_nothing_when_git_fails() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    assert_eq!(run_parley(&repo, &["init"]).0, 0);
+    let failing = LoggedGit::new(tmp.path(), false);
+    for hook in EVERY_HOOK {
+        let ((code, out, err), calls) = failing.hook(&repo, hook);
+        assert_eq!((code, out.as_str()), (0, ""), "{hook:?}: {err}");
+        assert!(!calls.is_empty(), "{hook:?}: the stand-in was not used");
+    }
+    assert!(!repo.join(".parley").exists(), "no second store");
+    assert!(active_session_ids(&status_json(&repo)).is_empty());
+}
+
+#[test]
+fn test_pre_edit_hook_runs_only_where_parley_is_enabled() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let db = repo.join(".git").join("parley").join("state.db");
+    let me = ["--agent", "claude-me", "--harness", "claude-code"];
+    let pre_edit = |extra: &[&str]| {
+        let mut args = me.to_vec();
+        args.extend(["hook", "pre-edit", "--file", "src/a.rs"]);
+        args.extend(extra);
+        run_parley(&repo, &args)
+    };
+    let silent = |state: &str| {
+        for extra in [&[][..], &["--block"][..]] {
+            let (code, out, err) = pre_edit(extra);
+            let got = (code, out.as_str(), err.as_str());
+            assert_eq!(got, (0, "", ""), "{state}, {extra:?}");
+        }
+    };
+
+    // Enabled, but nobody has used it yet: there are no claims, so there is nothing to open.
+    assert_eq!(run_parley(&repo, &["enable"]).0, 0);
+    assert!(!db.exists());
+    silent("enabled without a store");
+    assert!(!db.exists(), "the check should not create a store");
+
+    let peer = ["--agent", "codex-peer", "--harness", "codex"];
+    let claim = [&peer[..], &["claim", "src/a.rs"]].concat();
+    assert_eq!(run_parley(&repo, &claim).0, 0);
+    let (code, out, err) = pre_edit(&[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("codex-peer"), "{out}");
+    assert_eq!(pre_edit(&["--block"]).0, 3);
+
+    assert_eq!(run_parley(&repo, &["disable"]).0, 0);
+    assert!(db.is_file(), "disabling keeps the store");
+    silent("disabled");
+
+    // Any parley command creates a store, so a store alone does not mean "enabled".
+    std::fs::remove_file(repo.join(".git").join("parley").join("disabled")).unwrap();
+    silent("never enabled");
+}
+
 #[test]
 fn test_hook_silent_when_solo_and_active_when_enabled() {
     let tmp = TempDir::new().unwrap();
