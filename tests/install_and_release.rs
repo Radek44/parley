@@ -47,6 +47,9 @@ struct Download {
     tmp: TempDir,
     shell: &'static str,
     on_path: bool,
+    /// Added to PATH as it is, for other spellings of the install folder.
+    path_entry: Option<PathBuf>,
+    install_dir: Option<PathBuf>,
     version: Option<&'static str>,
 }
 
@@ -60,6 +63,8 @@ impl Download {
             tmp,
             shell: "/bin/zsh",
             on_path: false,
+            path_entry: None,
+            install_dir: None,
             version: None,
         };
         for tool in [
@@ -183,6 +188,10 @@ if [ -n "$out" ]; then cat "$file" > "$out"; else cat "$file"; fi"#,
             path.push(":");
             path.push(self.bin_dir());
         }
+        if let Some(entry) = &self.path_entry {
+            path.push(":");
+            path.push(entry);
+        }
         let mut cmd = Command::new("/bin/sh");
         cmd.env_clear()
             .env("PATH", path)
@@ -193,6 +202,9 @@ if [ -n "$out" ]; then cat "$file" > "$out"; else cat "$file"; fi"#,
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(dir) = &self.install_dir {
+            cmd.env("PARLEY_INSTALL_DIR", dir);
+        }
         if let Some(version) = self.version {
             cmd.env("PARLEY_VERSION", version);
         }
@@ -250,9 +262,14 @@ fn test_installer_installs_a_download_with_the_right_checksum() {
             download.remove_checksum_tools();
             download.add_tool(tool);
             download.put_old_program();
+            // A second name for the old program's file shows whether that file was written to.
+            // macOS kills a signed program whose file changes in place.
+            let old_file = download.path("old-parley");
+            std::fs::hard_link(download.bin_dir().join("parley"), &old_file).unwrap();
             let out = download.run();
             assert!(out.status.success(), "{os} {tool}: {}", stderr(&out));
             assert_eq!(download.installed().as_deref(), Some(NEW_PROGRAM));
+            assert_eq!(std::fs::read_to_string(&old_file).unwrap(), OLD_PROGRAM);
             assert!(stdout(&out).contains("parley 9.9.9 (new)"));
             assert!(download
                 .asked_for()
@@ -350,7 +367,35 @@ fn test_installer_prints_the_path_line_only_when_it_is_needed() {
     download.on_path = true;
     let text = stdout(&download.run());
     assert!(!text.contains("export PATH="), "{text}");
-    assert!(text.contains("parley setup"), "{text}");
+    assert_eq!(text.lines().last(), Some("  parley setup"), "{text}");
+
+    // The same folder, spelled differently.
+    for link in [false, true] {
+        let mut download = Download::mac();
+        download.path_entry = Some(if link {
+            let link = download.path("link");
+            std::os::unix::fs::symlink(download.bin_dir(), &link).unwrap();
+            link
+        } else {
+            download.bin_dir().join("")
+        });
+        let text = stdout(&download.run());
+        assert!(!text.contains("not on your PATH"), "{text}");
+        assert_eq!(text.lines().last(), Some("  parley setup"), "{text}");
+    }
+}
+
+#[test]
+fn test_installer_connects_agents_to_the_program_in_a_custom_folder() {
+    let mut download = Download::mac();
+    let dir = download.path("custom");
+    download.install_dir = Some(dir.clone());
+    let out = download.run();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(dir.join("parley").exists());
+    assert!(!download.bin_dir().exists());
+    let next = format!("{}/parley setup --no-install-bin", dir.display());
+    assert!(stdout(&out).contains(&next), "{}", stdout(&out));
 }
 
 #[test]
@@ -368,11 +413,7 @@ fn test_installer_says_when_another_parley_comes_first() {
 #[test]
 fn test_installer_explains_how_to_build_from_source() {
     let command = "cargo install --git https://github.com/Radek44/parley --locked";
-    for (os, arch) in [
-        ("Darwin", "x86_64"),
-        ("Linux", "aarch64"),
-        ("MINGW64_NT-10.0", "x86_64"),
-    ] {
+    for (os, arch) in [("Darwin", "x86_64"), ("Linux", "aarch64")] {
         let download = Download::new(os, arch);
         let out = download.run();
         assert_eq!(out.status.code(), Some(1));
@@ -381,6 +422,10 @@ fn test_installer_explains_how_to_build_from_source() {
         assert!(err.contains(command), "{err}");
         assert_eq!(download.asked_for(), "", "nothing to download");
     }
+
+    let windows = Download::new("MINGW64_NT-10.0", "x86_64").run();
+    assert_eq!(windows.status.code(), Some(1));
+    assert!(stderr(&windows).contains("WSL"), "{}", stderr(&windows));
 
     let download = Download::mac();
     std::fs::remove_file(download.path("files/latest")).unwrap();
@@ -519,6 +564,43 @@ fn test_workflows_pin_actions_and_only_read() {
     assert!(seen > 0);
 }
 
+/// The first step of `job` that runs `command`.
+fn step<'a>(flow: &'a serde_yaml::Value, job: &str, command: &str) -> &'a serde_yaml::Value {
+    flow["jobs"][job]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|step| {
+            step["run"]
+                .as_str()
+                .is_some_and(|run| run.contains(command))
+        })
+        .unwrap_or_else(|| panic!("{job}: no step runs {command}"))
+}
+
+#[test]
+fn test_a_version_with_a_suffix_becomes_a_pre_release() {
+    let flow = workflow("release.yml");
+    let script = step(&flow, "publish", "gh release create")["run"]
+        .as_str()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    write_program(&tmp.path().join("gh"), "#!/bin/sh\necho \"$*\"\n");
+    for (tag, pre_release) in [("v1.2.3", false), ("v1.2.3-rc.1", true)] {
+        let out = Command::new("bash")
+            .args(["-e", "-c", script])
+            .env("PATH", format!("{}:/usr/bin:/bin", tmp.path().display()))
+            .env("TAG", tag)
+            .env("GITHUB_REPOSITORY", "owner/name")
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        let text = stdout(&out);
+        assert!(text.contains(&format!("release create {tag} ")), "{text}");
+        assert_eq!(text.contains("--prerelease"), pre_release, "{text}");
+    }
+}
+
 #[test]
 fn test_only_a_pushed_tag_publishes_a_release() {
     let flow = workflow("release.yml");
@@ -533,6 +615,27 @@ fn test_only_a_pushed_tag_publishes_a_release() {
         assert_eq!(text.contains("gh release"), job == "publish", "{job}");
         if job == "publish" {
             assert_eq!(spec["if"].as_str(), Some("github.event_name == 'push'"));
+        }
+    }
+
+    // Nothing is published before the tag was compared, the tests passed and the files were tried.
+    let needs = |job: &str| serde_json::to_value(&flow["jobs"][job]["needs"]).unwrap();
+    assert_eq!(needs("build"), json!("tag"));
+    assert_eq!(needs("check"), json!("build"));
+    assert_eq!(needs("publish"), json!(["tag", "check"]));
+    for (job, commands) in [
+        ("tag", vec!["scripts/release-tag.sh \"$GITHUB_REF_NAME\""]),
+        (
+            "build",
+            vec!["cargo test --locked", "scripts/try-release.sh"],
+        ),
+        ("check", vec!["scripts/try-release.sh /parley/dist"]),
+    ] {
+        assert!(flow["jobs"][job]["if"].is_null(), "{job}");
+        for command in commands {
+            let step = step(&flow, job, command);
+            assert!(step["if"].is_null(), "{job}: {command}");
+            assert!(step["continue-on-error"].is_null(), "{job}: {command}");
         }
     }
 

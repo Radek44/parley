@@ -41,6 +41,12 @@ export HOME PATH
 sh "${scripts}/install.sh"
 parley="${HOME}/.local/bin/parley"
 
+if [ -z "$(find "$parley" -user "$(id -u)")" ]; then
+  echo "error: the installed program belongs to someone else" >&2
+  ls -l "$parley" >&2
+  exit 1
+fi
+
 version="$("$parley" --version)"
 case "$version" in
   "parley ${tag#v} ("*) ;;

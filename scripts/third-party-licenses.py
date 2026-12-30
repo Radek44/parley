@@ -15,6 +15,8 @@ import subprocess
 import sys
 
 LICENSE_FILE = re.compile(r"(licen[sc]e|unlicense|copying|copyright|notice)", re.IGNORECASE)
+# Shipped inside a crate, but not compiled into parley.
+NOT_COMPILED = {("libsqlite3-sys", "sqlcipher")}
 RULE = "=" * 80
 
 
@@ -52,9 +54,13 @@ def license_texts(package):
     paths = set()
     if package["license_file"]:
         paths.add(folder / package["license_file"])
-    for path in folder.iterdir():
-        if LICENSE_FILE.match(path.name):
-            paths.update(path.rglob("*") if path.is_dir() else [path])
+    # Some crates keep the notice for a part of their code next to that part.
+    for path in folder.rglob("*"):
+        inside = path.relative_to(folder)
+        if (package["name"], inside.parts[0]) in NOT_COMPILED or path.suffix == ".rs":
+            continue
+        if any(LICENSE_FILE.match(part) for part in inside.parts):
+            paths.add(path)
     return [read(path) for path in sorted(paths) if path.is_file()]
 
 

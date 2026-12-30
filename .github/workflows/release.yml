@@ -90,7 +90,13 @@ jobs:
           cp "target/${TARGET}/release/parley" LICENSE pack/
           notices=()
           if [ "$RUNNER_OS" = Linux ]; then
+            # Rust links its own copies of these two into a static Linux program.
             notices+=("musl libc=/usr/share/doc/musl-dev/copyright")
+            licenses="$(rustc --print sysroot)/share/doc/rust/licenses"
+            unwind="LLVM libunwind (Apache-2.0 WITH LLVM-exception AND NCSA), copyright 2003-2019 University of Illinois at Urbana-Champaign and the contributors listed in LLVM's CREDITS.TXT, 2010 Apple Inc"
+            for license in Apache-2.0 LLVM-exception NCSA; do
+              notices+=("${unwind}=${licenses}/${license}.txt")
+            done
           fi
           python3 scripts/third-party-licenses.py "$TARGET" ${notices[@]+"${notices[@]}"} > pack/THIRD_PARTY_LICENSES.txt
           COPYFILE_DISABLE=1 tar -C pack -czf "dist/parley-${TAG}-${TARGET}.tar.gz" parley LICENSE THIRD_PARTY_LICENSES.txt
@@ -151,4 +157,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.tag.outputs.tag }}
-        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes dist/*
+        run: |
+          # The installer takes the latest release, which a pre-release never becomes.
+          case "$TAG" in
+            *-*) set -- --prerelease ;;
+            *) set -- ;;
+          esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes "$@" dist/*

@@ -52,6 +52,11 @@ verify_checksum() {
     fail "checksum mismatch for ${ARCHIVE} (expected ${expected}, got ${actual}); nothing was installed"
 }
 
+# The real path of a folder, or nothing when there is no such folder.
+real_dir() {
+  (CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || :
+}
+
 print_next_step() {
   program="${INSTALL_DIR}/parley"
   # Inside double quotes the shell still reads these four characters.
@@ -60,21 +65,27 @@ print_next_step() {
     *[!A-Za-z0-9_./-]*) setup="\"${quoted_dir}/parley\" setup" ;;
     *) setup="${program} setup" ;;
   esac
-  case ":${PATH}:" in
-    *":${INSTALL_DIR}:"*) on_path=yes ;;
-    *) on_path=no ;;
-  esac
+  here="$(real_dir "$INSTALL_DIR")"
   found="$(command -v parley 2>/dev/null)" || found=""
 
-  if [ "$on_path" = no ]; then
-    echo
-    echo "${INSTALL_DIR} is not on your PATH yet."
-    print_path_line
-  elif [ "$found" = "$program" ]; then
+  # PATH may name the same folder differently: with a slash at the end or through a link.
+  if [ -n "$found" ] && [ "$(real_dir "${found%/*}/")" = "$here" ]; then
     setup="parley setup"
   else
     echo
-    echo "Note: another program called parley comes first on your PATH: ${found}"
+    case ":${PATH}:" in
+      *":${INSTALL_DIR}:"* | *":${INSTALL_DIR}/:"*)
+        echo "Note: another program called parley comes first on your PATH: ${found}"
+        ;;
+      *)
+        echo "${INSTALL_DIR} is not on your PATH yet."
+        print_path_line
+        ;;
+    esac
+  fi
+  # Without this, setup makes a second copy in ~/.local/bin and connects the agents to that.
+  if [ "$here" != "$(real_dir "${HOME:-}/.local/bin")" ]; then
+    setup="${setup} --no-install-bin"
   fi
   echo
   echo "Next, connect your coding agents:"
@@ -114,6 +125,9 @@ main() {
   os="$(uname -s)"
   arch="$(uname -m)"
   case "${os}/${arch}" in
+    MINGW* | MSYS* | CYGWIN*)
+      fail "parley runs on macOS and Linux. On Windows, use it inside WSL (Windows Subsystem for Linux)"
+      ;;
     Darwin/arm64)
       TARGET="aarch64-apple-darwin"
       ;;
@@ -147,7 +161,8 @@ main() {
   curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}" ||
     fail "could not download ${BASE_URL}/${ARCHIVE}"
   verify_checksum
-  tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR" parley
+  # With -o the program belongs to whoever installs it, also when that is root.
+  tar -xzof "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR" parley
 
   mkdir -p "$INSTALL_DIR"
   INSTALL_DIR="$(CDPATH='' cd -- "$INSTALL_DIR" && pwd)"
