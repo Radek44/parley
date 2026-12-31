@@ -17,7 +17,7 @@ path = "src/main.rs"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-crossterm = "0.28"
+crossterm = "0.29"
 globset = "0.4"
 hex = "0.4"
 ratatui = "0.29"
