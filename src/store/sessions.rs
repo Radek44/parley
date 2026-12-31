@@ -426,6 +426,8 @@ impl Store {
         target_status: &str,
         reason: &str,
     ) -> Result<Session, AppError> {
+        // The reason often comes from a hook, so nothing is refused here.
+        let reason = &crate::security::redact_text(reason, &self.config.security);
         let now = now_utc();
         let now_str = fmt_ts(now);
         if self.get_session(agent_id)?.is_none() {

@@ -85,6 +85,7 @@ pub fn run_hook_session_start(
         None,
         ack,
         None,
+        false,
     )?;
     let out = format_brief_markdown(&brief);
     engine.record_telemetry(TelemetryRecord::from_brief(

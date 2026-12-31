@@ -8,7 +8,7 @@ use crate::model::{
     ProposalVoteOutcome, ReplaceResult, ResourceQueueEntry, Session, StoppedPeerSummary, Task,
     TaskNote, VerifiedCommand,
 };
-use crate::security::{guard_opt_text, guard_text};
+use crate::security::{guard_list, guard_opt_text, guard_text};
 use crate::util::{
     atomic_write, canonical_str, fmt_ts, format_relative_age, glob_covers, globs_overlap,
     globs_overlap_with_exclusions, is_link, is_url, is_virtual_target, new_ulid,
@@ -255,10 +255,28 @@ pub fn resolve_existing_store_dir(
         .filter(|dir| dir.join("state.db").is_file())
 }
 
+/// Creates a folder for a store that only its owner can open. One that exists stays as it is.
+pub(crate) fn create_store_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(dir) {
+        // Another agent was faster.
+        Err(_) if dir.is_dir() => Ok(()),
+        done => done,
+    }
+}
+
 /// Creates the store folder if needed and makes sure that this process can write to it.
 pub fn require_writable(dir: &Path) -> Result<(), AppError> {
     let probe = dir.join(format!(".probe-{}", new_ulid()));
-    std::fs::create_dir_all(dir)
+    create_store_dir(dir)
         .and_then(|()| std::fs::write(&probe, b""))
         .map_err(|cause| AppError::StoreUnwritable {
             dir: dir.to_path_buf(),
@@ -540,7 +558,7 @@ pub struct WaitPollStep {
 
 impl Store {
     pub fn open(store_dir: &Path, config: Config) -> Result<Self, AppError> {
-        std::fs::create_dir_all(store_dir)?;
+        create_store_dir(store_dir)?;
         let db_path = store_dir.join("state.db");
         let conn = Connection::open(&db_path)?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
@@ -1338,6 +1356,22 @@ pub fn is_message_relevant_for(m: &Message, agent_id: &str) -> bool {
         return false;
     }
     recipient_covers_agent(&m.to, agent_id)
+}
+
+/// Commands that a handoff reports, checked like its other texts.
+fn guard_verified(
+    commands: Vec<VerifiedCommand>,
+    cfg: &crate::config::SecurityConfig,
+    allow_secret_like: bool,
+) -> Result<Vec<VerifiedCommand>, AppError> {
+    commands
+        .into_iter()
+        .map(|mut v| {
+            v.command = guard_text("verified", &v.command, cfg, allow_secret_like)?;
+            v.commit = guard_opt_text("verified", v.commit, cfg, allow_secret_like)?;
+            Ok(v)
+        })
+        .collect()
 }
 
 fn normalize_doc_refs(list: &[String], repo_root: Option<&Path>) -> Result<Vec<String>, AppError> {

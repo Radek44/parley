@@ -221,7 +221,7 @@ pub struct McpArgs {
     #[arg(long)]
     pub http: Option<String>,
     /// Optional Bearer auth token for `--http` (required for non-loopback binds)
-    #[arg(long, env = "PARLEY_MCP_TOKEN")]
+    #[arg(long, env = "PARLEY_MCP_TOKEN", hide_env_values = true)]
     pub auth_token: Option<String>,
 }
 
@@ -399,6 +399,9 @@ pub struct BriefArgs {
     /// Replace a prior stopped/expired agent id and take over its open tasks and pending handoffs
     #[arg(long)]
     pub replaces: Option<String>,
+    /// Skip the secret scan for this command
+    #[arg(long)]
+    pub allow_secret_like: bool,
 }
 
 #[derive(Debug, Args)]
@@ -419,6 +422,9 @@ pub struct JoinArgs {
     /// Replace a prior stopped/expired agent id and take over its open tasks and pending handoffs
     #[arg(long)]
     pub replaces: Option<String>,
+    /// Skip the secret scan for this command
+    #[arg(long)]
+    pub allow_secret_like: bool,
 }
 
 #[derive(Debug, Args)]
@@ -486,6 +492,9 @@ pub struct ClaimArgs {
     /// Acknowledge and clear recently expired external-writer advisories overlapping these globs
     #[arg(long = "ack-expired", alias = "ack-expired-writer")]
     pub ack_expired: bool,
+    /// Skip the secret scan for this command
+    #[arg(long)]
+    pub allow_secret_like: bool,
 }
 
 #[derive(Debug, Args)]
@@ -882,9 +891,12 @@ pub struct WithLockArgs {
     /// Claim target(s) to acquire exclusively (e.g. resource:node-test, resource:git-commit)
     #[arg(required = true)]
     pub targets: Vec<String>,
-    /// Text recorded on the lock and shown to the others (default: the command line itself)
+    /// Text recorded on the lock and shown to the others (default: the command line, without what looks like a key)
     #[arg(long)]
     pub intent: Option<String>,
+    /// Skip the secret scan for this command
+    #[arg(long)]
+    pub allow_secret_like: bool,
     /// Command and arguments to run after `--`
     #[arg(last = true, required = true)]
     pub command: Vec<String>,
@@ -945,6 +957,9 @@ pub struct LeaveArgs {
     /// Progress note to append to `--task` before leaving
     #[arg(long)]
     pub note: Option<String>,
+    /// Skip the secret scan for this command
+    #[arg(long)]
+    pub allow_secret_like: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1341,6 +1356,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.max_tokens,
                 ack,
                 args.replaces,
+                args.allow_secret_like,
             )?;
             let rendered = format_output(cli.format, &resp, || format_brief_markdown(&resp))?;
             engine.record_telemetry(crate::telemetry::TelemetryRecord::from_brief(
@@ -1365,6 +1381,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.parent_agent_id.as_deref(),
                 args.ttl,
                 args.observer,
+                args.allow_secret_like,
             )?;
             let replace_res = if let Some(ref old) = args.replaces {
                 let res = engine.replace_agent(agent, harness, old)?;
@@ -1578,6 +1595,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.held_by,
                 args.override_hold,
                 args.ack_expired,
+                args.allow_secret_like,
             ) {
                 Ok(r) => r,
                 Err(err @ AppError::StrictConflict { .. }) => {
@@ -1880,6 +1898,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 compact,
                 limit,
             } => {
+                engine.read_committed_records();
                 let res = engine
                     .store
                     .list_tasks_filtered(&crate::store::TaskListFilter {
@@ -2289,6 +2308,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 Ok(rendered)
             }
             ProposeSubcommand::List { all } => {
+                engine.read_committed_records();
                 let list = engine.store.list_proposals(!all)?;
                 format_output(cli.format, &list, || {
                     if list.is_empty() {
@@ -2499,6 +2519,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 Ok(rendered)
             }
             HandoffSubcommand::List { all } => {
+                engine.read_committed_records();
                 let list = engine.store.list_handoffs(!all)?;
                 format_output(cli.format, &list, || {
                     if list.is_empty() {
@@ -2717,6 +2738,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 args.task.as_deref(),
                 args.status.as_deref(),
                 args.note.as_deref(),
+                args.allow_secret_like,
             )?;
             let status_label = if is_final { "stopped" } else { "left" };
             let payload = serde_json::json!({
@@ -2794,19 +2816,26 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             }
         }
         Commands::WithLock(args) => {
-            let intent = args
-                .intent
-                .unwrap_or_else(|| format!("with-lock: {}", args.command.join(" ")));
-            let res = engine.claim(
+            let intent = args.intent.unwrap_or_else(|| {
+                let command = format!("with-lock: {}", args.command.join(" "));
+                crate::security::redact_text(&command, &engine.config.security)
+            });
+            let res = engine.claim_with_hold_override(
                 agent,
                 harness,
                 args.targets,
                 "exclusive".to_string(),
+                None,
                 Some(intent),
                 None,
                 false,
+                None,
                 true,
                 false,
+                None,
+                false,
+                false,
+                args.allow_secret_like,
             );
             if let Err(AppError::StrictConflict { message, conflicts }) = &res {
                 record_cli_simple(

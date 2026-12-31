@@ -22,6 +22,7 @@ pub fn render_ok(tool: &str, action: Option<&str>, val: &Value) -> String {
     let mut rest = obj.clone();
     let inbox = take_str(&mut rest, "inbox_hint");
     let upgrade = take_str(&mut rest, "upgrade_warning");
+    let notes = rest.remove(crate::mcp::NOTES);
 
     let mut out = String::new();
     match (tool, action.unwrap_or("")) {
@@ -42,6 +43,7 @@ pub fn render_ok(tool: &str, action: Option<&str>, val: &Value) -> String {
     if out.is_empty() {
         out.push_str("ok\n");
     }
+    push_notes(&mut out, notes.as_ref());
     if let Some(hint) = inbox {
         push_line(&mut out, &format!("inbox: {hint}"));
     }
@@ -54,6 +56,7 @@ pub fn render_ok(tool: &str, action: Option<&str>, val: &Value) -> String {
 /// Appends trailing notices (inbox hint, upgrade warning) to text rendered elsewhere, such
 /// as the Markdown brief or board.
 pub fn with_notices(mut text: String, val: &Value) -> String {
+    push_notes(&mut text, val.get(crate::mcp::NOTES));
     if let Some(hint) = val.get("inbox_hint").and_then(Value::as_str) {
         push_line(&mut text, &format!("inbox: {hint}"));
     }
@@ -76,7 +79,14 @@ pub fn render_err(payload: &Value) -> String {
             push_line(&mut out, &conflict_line(c));
         }
     }
+    push_notes(&mut out, payload.get(crate::mcp::NOTES));
     out
+}
+
+fn push_notes(out: &mut String, notes: Option<&Value>) {
+    for note in notes.and_then(Value::as_array).into_iter().flatten() {
+        push_line(out, &format!("note: {}", note.as_str().unwrap_or_default()));
+    }
 }
 
 fn claim(out: &mut String, rest: &mut Map<String, Value>) {

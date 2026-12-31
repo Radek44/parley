@@ -104,8 +104,8 @@ When the store in this list can't be written to, for example in a sandbox that k
 └── local/                      # Gitignored live store of a folder without git
 ```
 
-- **Read by `brief` and `status`**: These two commands compare each file in the four folders with the hash from the last time and read the ones that are new or changed. Other commands don't, so in a fresh clone `parley task list` and `parley board` are empty until one of the two has run. Deleting a file doesn't remove its record from the live store.
-- **File names**: The name is the key or id in lower case, with other characters turned into `-`. Two keys that differ only in punctuation, such as `api.dates` and `api-dates`, get the same file, and the later one replaces the earlier.
+- **Read by `brief`, `status`, `board` and the `list` commands** (also over MCP): They compare each file in the four folders with the hash from the last time and read the ones that are new or changed. Deleting a file doesn't remove its record from the live store.
+- **File names**: The name is the key or id in lower case, with other characters turned into `-`. When a file with that name belongs to another key (`api.dates` and `api-dates`), the new one gets a short ending, as in `api-dates-1f3a9c02.md`. A record always goes back into its own file.
 - **Explicit promote (`parley promote <id>`)**: Promotes any live `fact`, `task`, `handoff`, or `proposal` to `.parley/`.
 
 ### 3.4 How an agent finds out about parley
@@ -197,7 +197,7 @@ These numbers stay in the local `state.db`. parley doesn't send them anywhere.
 
 [SECURITY.md](../SECURITY.md) describes what parley protects and what it doesn't.
 
-- **Secret scan**: Looks for AWS access keys, GitHub tokens, keys that begin with `sk-`, PEM private keys, `Bearer` tokens and URLs with a password in the main text fields: facts, messages, proposals, notes, reasons, the summary, open points and risks of a handoff, and the title, acceptance text and repro command of a task. It doesn't look at the intent of a claim, the summary of a session, verified or evidence commands, file names, links, or files that are read from `.parley/`.
+- **Secret scan**: Looks for AWS access keys, GitHub tokens, keys that begin with `sk-`, PEM private keys, `Bearer` tokens and URLs with a password in every text that agents store, including reported commands and links. It doesn't look at names of files, tasks and claims, or at files that are read from `.parley/`. A record is checked once more as a whole before it is written to `.parley/`, without a way around it. In text that parley composes itself, such as the command line of `with-lock`, the match is replaced instead of refused.
 - Supports `reject` (exit code `4`, default), `redact` (`[REDACTED:<kind>]`), or `warn`. `warn` stores the text and prints a warning, which an agent that uses MCP doesn't see.
 - **Your settings come from your own file.** Shared stores, shared pools, and a looser secret scan are read only from `~/.parley/config.toml`. A repository's `.parley/config.toml` can make the secret scan stricter, never looser: the stricter of the two files applies.
 - **Repository files stay in the repository.** Durable record ids must be plain names, linked files and folders under `.parley/` are not followed, and `parley init` stops before writing anything when one of its target files is a link that leads out of the repository.

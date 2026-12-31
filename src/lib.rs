@@ -667,6 +667,7 @@ impl Engine {
             max_tokens,
             ack,
             None,
+            false,
         )
         .map(|(resp, _)| resp)
     }
@@ -686,7 +687,9 @@ impl Engine {
         max_tokens: Option<usize>,
         ack: bool,
         replaces: Option<String>,
+        allow_secret_like: bool,
     ) -> Result<(BriefResponse, BriefTelemetryMeta), AppError> {
+        let summary = self.guard("summary", summary, allow_secret_like)?;
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.assign_window(agent_override, &norm_h, parent_agent_id.as_deref())?;
         let res = build_brief_with_meta(
@@ -727,7 +730,9 @@ impl Engine {
         parent_agent_id: Option<&str>,
         ttl_seconds: Option<i64>,
         observer: bool,
+        allow_secret_like: bool,
     ) -> Result<Session, AppError> {
+        let summary = self.guard("summary", summary.map(str::to_string), allow_secret_like)?;
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.assign_window(agent_override, &norm_h, parent_agent_id)?;
         let sess = self.store.upsert_session(
@@ -737,7 +742,7 @@ impl Engine {
             &self.worktree_str(),
             self.branch().as_deref(),
             task_id,
-            summary,
+            summary.as_deref(),
             parent_agent_id,
             ttl_seconds,
             true,
@@ -822,6 +827,7 @@ impl Engine {
             held_by,
             false,
             false,
+            false,
         )
     }
 
@@ -842,7 +848,10 @@ impl Engine {
         held_by: Option<String>,
         override_hold: bool,
         ack_expired: bool,
+        allow_secret_like: bool,
     ) -> Result<ClaimAcquireResult, AppError> {
+        let intent = self.guard("intent", intent, allow_secret_like)?;
+        let reason = self.guard("reason", reason, allow_secret_like)?;
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         if !self.config.shared_resources.is_empty() {
             let mut norm_targets = Vec::with_capacity(globs.len());
@@ -1947,6 +1956,22 @@ impl Engine {
         Ok(note)
     }
 
+    /// Takes in records that came with a commit, so that lists show them in a fresh clone too.
+    /// A problem with a record file must not stop the command that wants to show something.
+    pub fn read_committed_records(&self) {
+        let _ = durable::ingest_durable(&self.store, self.durable_root());
+    }
+
+    /// The secret scan for texts that don't have a request type with their own check.
+    fn guard(
+        &self,
+        field: &str,
+        text: Option<String>,
+        allow_secret_like: bool,
+    ) -> Result<Option<String>, AppError> {
+        crate::security::guard_opt_text(field, text, &self.config.security, allow_secret_like)
+    }
+
     pub fn board(
         &self,
         owner: Option<&str>,
@@ -1964,6 +1989,7 @@ impl Engine {
         include_unattended_changes: bool,
         limit: Option<usize>,
     ) -> Result<BoardReport, AppError> {
+        self.read_committed_records();
         self.store.build_board_with_query(BoardQuery {
             project_id: &self.project_id,
             owner,
@@ -2101,6 +2127,7 @@ impl Engine {
             task_id,
             task_status,
             task_note,
+            false,
         )
     }
 
@@ -2116,7 +2143,10 @@ impl Engine {
         task_id: Option<&str>,
         task_status: Option<&str>,
         task_note: Option<&str>,
+        allow_secret_like: bool,
     ) -> Result<(String, usize), AppError> {
+        let summary = self.guard("summary", summary.map(str::to_string), allow_secret_like)?;
+        let reason = self.guard("reason", reason.map(str::to_string), allow_secret_like)?;
         let (agent_id, _) = self.identity(agent_override, harness)?;
         if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(st) = task_status.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2131,7 +2161,9 @@ impl Engine {
                 )?;
             }
             if let Some(note_body) = task_note.map(str::trim).filter(|s| !s.is_empty()) {
-                let _ = self.store.add_task_note(tid, &agent_id, note_body, false)?;
+                let _ = self
+                    .store
+                    .add_task_note(tid, &agent_id, note_body, allow_secret_like)?;
             }
         } else if task_status.is_some() || task_note.is_some() {
             return Err(AppError::InvalidInput(
@@ -2140,10 +2172,10 @@ impl Engine {
         }
         let mut released = self.store.leave_session_detailed(
             &agent_id,
-            summary,
+            summary.as_deref(),
             keep_claims,
             final_stop,
-            reason,
+            reason.as_deref(),
         )?;
         if !keep_claims && !self.config.shared_resources.is_empty() {
             for (res, cfg) in &self.config.shared_resources {
@@ -2273,7 +2305,7 @@ impl Engine {
     }
 
     pub fn status_for_target(&self, target: Option<&str>) -> Result<StatusReport, AppError> {
-        let _ = durable::ingest_durable(&self.store, self.durable_root());
+        self.read_committed_records();
         let latest_seq = self.store.latest_seq()?;
         let since = (latest_seq - 20).max(0);
         let sessions = self.store.list_sessions(true)?;
@@ -2335,7 +2367,7 @@ impl Engine {
         message_limit: usize,
         event_limit: usize,
     ) -> Result<WatchSnapshot, AppError> {
-        let _ = durable::ingest_durable(&self.store, self.durable_root());
+        self.read_committed_records();
         let latest_seq = self.store.latest_seq()?;
         let mut messages = self.store.list_messages_since(0)?;
         if messages.len() > message_limit {
@@ -2981,6 +3013,7 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
             )
             .unwrap();
         engine.store.clear_session_build_id_for_test("legacy-agent");
@@ -2993,6 +3026,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
                 false,
             )
             .unwrap();

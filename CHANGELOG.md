@@ -21,6 +21,8 @@ Changes since 0.7.0, which was a tag without a release.
 - **`parley release <file>` gives up only that file.** Before, it ended every claim of yours that overlapped it. Name the whole claim, its id, or use `--all` to end it.
 - **A claim that has to wait for a pool now ends with exit code 5** instead of 0, so `parley claim … && job` no longer starts the job too early. With `--strict` it isn't queued and ends with 3.
 - **Run `parley init --hooks` again** in repositories that use it, and `parley setup` once. Otherwise the older hooks and the older git check stay as they are. `parley doctor` tells you.
+- **Folders of existing stores keep their permissions.** New ones can be opened only by your account. To change an existing one, run `chmod 700 .git/parley` in the repository.
+- **`parley mcp --http` doesn't start with an empty token.** Set `PARLEY_MCP_TOKEN` to a value, or unset it.
 
 ### Added
 
@@ -43,6 +45,9 @@ Changes since 0.7.0, which was a tag without a release.
 - Settings that parley doesn't know, for example because of a typo, give a warning. `parley init --durable` no longer writes `schema_version` and `[sync]`, which had no effect.
 - The git check is a block in `.git/hooks/pre-commit`, and your own lines around it stay. When another tool manages the hooks, `parley init --hooks` prints the line to add.
 - When you commit files that the only active agent in the folder has claimed, the git check prints a note.
+- The secret scan also covers what an agent plans or reports: the intent of a claim, session summaries, reported commands and links. `--allow-secret-like` works there too, and over MCP it is `allow_secret_like`. Records that go into `.parley/` are always checked as a whole.
+- `parley with-lock` takes what looks like a key out of the command line it records.
+- Over MCP, the answer names parameters that the tool doesn't have, and texts that look like a key when the scan is set to `warn`.
 - Several Claude Code windows in the same folder count as separate agents.
 - A message that starts with names, such as `@ann please look`, goes to those agents. A reply goes to the author of the message it answers. An unknown name is refused.
 - Messages to everyone arrive oldest first. What doesn't fit in one brief comes with the next.
@@ -60,6 +65,9 @@ Changes since 0.7.0, which was a tag without a release.
 - parley writes durable records only inside the repository, and `parley init` stops when one of its files is a link that leads out of it.
 - Test results sent over MCP in a form parley can't read are refused instead of dropped.
 - `parley disable` also silences the hook that runs before an edit, and the git check.
+- Records whose names differ only in punctuation, such as `api.dates` and `api-dates`, get separate files in `.parley/`. Before, one replaced the other.
+- `parley board` and the `list` commands show committed records in a fresh clone right away.
+- `parley mcp --help` doesn't show the value of `PARLEY_MCP_TOKEN`.
 - The git check handles file names with spaces, accents and brackets, and files that were renamed.
 - The hook that runs before an edit also covers notebooks.
 - `parley enable` and `parley init` switch the hooks on in a folder without git too.

@@ -40,6 +40,9 @@ fn wants_json_result(args: &Value) -> bool {
     }
 }
 
+/// Where an answer says what the caller should know about the call itself.
+pub(crate) const NOTES: &str = "call_notes";
+
 fn default_stdio_transport() -> String {
     "stdio".to_string()
 }
@@ -593,10 +596,12 @@ pub fn run_mcp_http_server(
     default_harness: Option<&str>,
     auth_token: Option<&str>,
 ) -> Result<(), AppError> {
-    let clean_token = auth_token
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let clean_token = auth_token.map(|t| t.trim().to_string());
+    if clean_token.as_deref() == Some("") {
+        return Err(AppError::InvalidInput(
+            "the token for `parley mcp --http` is empty; set `PARLEY_MCP_TOKEN` (or `--auth-token`) to a value, or unset it to run without a token".into(),
+        ));
+    }
 
     let addrs: Vec<_> = bind_addr
         .to_socket_addrs()
@@ -756,7 +761,7 @@ fn auto_join_instructions(
         Err(_) => return None,
     };
     let me = engine
-        .join(agent, harness, None, None, None, None, None, false)
+        .join(agent, harness, None, None, None, None, None, false, false)
         .ok()?;
     let _ = engine
         .store
@@ -985,6 +990,12 @@ fn call_tool(
     mut args: Value,
 ) -> Value {
     normalize_args(name, &mut args);
+    let mut notes = unknown_parameters(name, &args);
+    let allow_secret_like = args
+        .get("allow_secret_like")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let _ = crate::security::take_warnings();
     let explicit_agent = opt_str(&args, "agent_id");
     let explicit_harness = opt_str(&args, "harness");
     let workspace_override = opt_str(&args, "workspace");
@@ -1044,6 +1055,7 @@ fn call_tool(
                     max_tokens,
                     ack,
                     replaces,
+                    allow_secret_like,
                 )?;
                 let norm_h = caller_identity
                     .as_ref()
@@ -1099,6 +1111,7 @@ fn call_tool(
                             held_by,
                             override_hold,
                             ack_expired,
+                            allow_secret_like,
                         )?;
                         if !r.conflicts.is_empty() {
                             op_signals.insert("conflicts_detected".into(), r.conflicts.len());
@@ -1238,7 +1251,7 @@ fn call_tool(
                                 writer: opt_str(&args, "writer"),
                                 observed_at: opt_str(&args, "observed_at"),
                                 owner_only: args.get("owner_only").and_then(|v| v.as_bool()),
-                                allow_secret_like: false,
+                                allow_secret_like,
                                 note: opt_str(&args, "note"),
                                 ..Default::default()
                             },
@@ -1276,6 +1289,7 @@ fn call_tool(
                             .and_then(|v| v.as_u64())
                             .map(|n| n as usize)
                             .unwrap_or(25);
+                        engine.read_committed_records();
                         let res =
                             engine
                                 .store
@@ -1309,13 +1323,14 @@ fn call_tool(
                         }))
                     }
                     "batch" => {
-                        let items = args
+                        let mut items = args
                             .get("items")
                             .and_then(|v| v.as_array())
                             .cloned()
                             .ok_or_else(|| {
                                 AppError::InvalidInput("`items` array is required for batch".into())
                             })?;
+                        allow_in_items(&mut items, allow_secret_like);
                         let report =
                             engine.batch_upsert_tasks(agent_override, harness_override, items)?;
                         Ok(json!(report))
@@ -1340,10 +1355,6 @@ fn call_tool(
                         let body = opt_str(&args, "note")
                             .or_else(|| opt_str(&args, "body"))
                             .ok_or_else(|| AppError::InvalidInput("`note` (or `body`) is required".into()))?;
-                        let allow_secret_like = args
-                            .get("allow_secret_like")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
                         let note = engine.add_task_note(
                             agent_override,
                             harness_override,
@@ -1362,13 +1373,14 @@ fn call_tool(
                 if opt_str(&args, "action").as_deref() == Some("batch")
                     || (args.get("items").is_some() && args.get("key").is_none())
                 {
-                    let items = args
+                    let mut items = args
                         .get("items")
                         .and_then(|v| v.as_array())
                         .cloned()
                         .ok_or_else(|| {
                             AppError::InvalidInput("`items` array is required for batch".into())
                         })?;
+                    allow_in_items(&mut items, allow_secret_like);
                     let report =
                         engine.batch_record_facts(agent_override, harness_override, items)?;
                     return Ok(json!(report));
@@ -1403,7 +1415,7 @@ fn call_tool(
                     doc_refs,
                     pinned,
                     durable,
-                    false,
+                    allow_secret_like,
                 )?;
                 Ok(json!({
                     "fact": fact,
@@ -1476,7 +1488,7 @@ fn call_tool(
                     reply_to,
                     corrects,
                     retracts,
-                    false,
+                    allow_secret_like,
                     allow_unknown_recipient,
                 )?;
                 let acked = if !ack_seqs.is_empty() {
@@ -1535,7 +1547,7 @@ fn call_tool(
                             str_array(&args, "doc_refs"),
                             max_rounds,
                             durable,
-                            false,
+                            allow_secret_like,
                         )?;
                         Ok(json!({ "proposal": p }))
                     }
@@ -1561,7 +1573,7 @@ fn call_tool(
                             opt_str(&args, "note"),
                             escalate,
                             ratify,
-                            false,
+                            allow_secret_like,
                         )?;
                         if outcome.ratified_fact.is_some() {
                             op_signals.insert("proposals_ratified".into(), 1);
@@ -1574,6 +1586,7 @@ fn call_tool(
                             .get("include_closed")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        engine.read_committed_records();
                         let proposals = engine.store.list_proposals(!include_closed)?;
                         Ok(json!({ "proposals": proposals }))
                     }
@@ -1643,7 +1656,7 @@ fn call_tool(
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false),
                             opt_str(&args, "supersedes"),
-                            false,
+                            allow_secret_like,
                             allow_unknown_recipient,
                         )?;
                         let warnings = h.warnings.clone();
@@ -1726,7 +1739,7 @@ fn call_tool(
                             remaining,
                             risks,
                             durable,
-                            false,
+                            allow_secret_like,
                             allow_unknown_recipient,
                         )?;
                         let warnings = h.warnings.clone();
@@ -1799,10 +1812,6 @@ fn call_tool(
                             .get("planned")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        let allow_secret_like = args
-                            .get("allow_secret_like")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
                         let override_hold = args
                             .get("override_hold")
                             .and_then(|v| v.as_bool())
@@ -1838,10 +1847,6 @@ fn call_tool(
                         let reason = opt_str(&args, "reason")
                             .ok_or_else(|| AppError::InvalidInput("`reason` is required".into()))?;
                         let until = opt_str(&args, "until");
-                        let allow_secret_like = args
-                            .get("allow_secret_like")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
                         let hold = engine.set_hold(
                             agent_override,
                             harness_override,
@@ -1901,6 +1906,7 @@ fn call_tool(
                     task_id.as_deref(),
                     task_status.as_deref(),
                     task_note.as_deref(),
+                    allow_secret_like,
                 )?;
                 let stop_reason = if is_final {
                     reason.or_else(|| summary.clone())
@@ -2002,8 +2008,12 @@ fn call_tool(
         }
     }
 
+    notes.extend(crate::security::take_warnings());
     let out = match res {
-        Ok(val) => {
+        Ok(mut val) => {
+            if let (false, Some(obj)) = (notes.is_empty(), val.as_object_mut()) {
+                obj.insert(NOTES.to_string(), json!(notes));
+            }
             let text = if want_json {
                 serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string())
             } else if let Some(rendered) = text_override.take() {
@@ -2064,7 +2074,7 @@ fn call_tool(
             })
         }
         Err(err) => {
-            let err_payload = match &err {
+            let mut err_payload = match &err {
                 AppError::StrictConflict { message, conflicts } => json!({
                     "error": message,
                     "exit_code": err.exit_code(),
@@ -2075,6 +2085,9 @@ fn call_tool(
                     "exit_code": err.exit_code()
                 }),
             };
+            if !notes.is_empty() {
+                err_payload[NOTES] = json!(notes);
+            }
             let text = if want_json {
                 serde_json::to_string(&err_payload).unwrap_or_else(|_| err.to_string())
             } else {
@@ -2381,6 +2394,47 @@ fn normalize_args(name: &str, args: &mut Value) {
     }
 }
 
+/// The override of a batch counts for every item that doesn't say otherwise.
+fn allow_in_items(items: &mut [Value], allow_secret_like: bool) {
+    if allow_secret_like {
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            item.entry("allow_secret_like").or_insert(json!(true));
+        }
+    }
+}
+
+/// Names the parameters of a call that its tool doesn't have. They would do nothing, and the
+/// caller would think they did.
+fn unknown_parameters(tool: &str, args: &Value) -> Vec<String> {
+    let definitions = tool_definitions();
+    let known = definitions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t["name"] == tool)
+        .map(|t| &t["inputSchema"]["properties"]);
+    let (Some(known), Some(sent)) = (known.and_then(Value::as_object), args.as_object()) else {
+        return Vec::new();
+    };
+    let unknown: Vec<String> = sent
+        .iter()
+        .filter(|(key, value)| {
+            !value.is_null()
+                && !known.contains_key(*key)
+                && *key != "format"
+                && !(tool == "parley_act" && *key == "claim")
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    if unknown.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "{tool} didn't use these parameters, because it doesn't have them or got them under another name too: {}",
+        crate::config::shown_names(&unknown)
+    )]
+}
+
 /// Test results of a handoff: a list of commands, one command, or the list serialized into a
 /// string. `None` when nothing was sent. The receiver relies on these, so anything that would
 /// be lost or guessed is refused instead.
@@ -2561,6 +2615,20 @@ fn task_tool_definition(ws_prop: Value) -> Value {
 }
 
 fn tool_definitions() -> Value {
+    let mut tools = tool_list();
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        let takes_text = !matches!(
+            tool["name"].as_str(),
+            Some("parley_wait" | "parley_board" | "parley_discover")
+        );
+        if takes_text {
+            tool["inputSchema"]["properties"]["allow_secret_like"] = json!({ "type": "boolean" });
+        }
+    }
+    tools
+}
+
+fn tool_list() -> Value {
     let ws_prop = json!({
         "type": "string",
         "description": "Optional path to the target project or git worktree (defaults to MCP session root or cwd)."
@@ -2790,7 +2858,6 @@ fn tool_definitions() -> Value {
                     "by_request": { "type": "string" },
                     "planned": { "type": "boolean" },
                     "limit": { "type": "integer" },
-                    "allow_secret_like": { "type": "boolean" },
                     "override_hold": { "type": "boolean", "description": "Override an active durable hold on target (holder is notified)" }
                 }
             }
@@ -2809,8 +2876,7 @@ fn tool_definitions() -> Value {
                     "hold_id": { "type": "string", "description": "Alias for target when action=release" },
                     "reason": { "type": "string", "description": "Why agents must not act while this hold is active (required for set)" },
                     "until": { "type": "string", "description": "Optional expiry timestamp (RFC3339) or relative duration (`30m`, `4h`, `2d`)" },
-                    "all": { "type": "boolean", "description": "Include cleared and expired holds when action=list" },
-                    "allow_secret_like": { "type": "boolean" }
+                    "all": { "type": "boolean", "description": "Include cleared and expired holds when action=list" }
                 }
             }
         }),

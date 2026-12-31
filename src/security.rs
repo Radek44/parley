@@ -1,7 +1,18 @@
 use crate::config::SecurityConfig;
 use crate::error::AppError;
 use regex::Regex;
+use std::cell::RefCell;
 use std::sync::OnceLock;
+
+thread_local! {
+    /// What `secret_action = "warn"` found since [`take_warnings`] was called last.
+    static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The warnings of this thread's current call, for an answer that can't use stderr (MCP).
+pub fn take_warnings() -> Vec<String> {
+    WARNINGS.with_borrow_mut(std::mem::take)
+}
 
 static SECRET_PATTERNS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
 
@@ -67,7 +78,13 @@ pub fn guard_text(
                         .into_owned();
                 }
                 "warn" => {
-                    eprintln!("parley warning: possible {kind} detected in `{field}`");
+                    let warning = format!("possible {kind} detected in `{field}`");
+                    eprintln!("parley warning: {warning}");
+                    WARNINGS.with_borrow_mut(|w| {
+                        if !w.contains(&warning) {
+                            w.push(warning);
+                        }
+                    });
                 }
                 _ => {
                     return Err(AppError::SecretRejected {
@@ -80,6 +97,48 @@ pub fn guard_text(
     }
 
     Ok(current)
+}
+
+/// Takes out what looks like a secret, whatever `cfg.secret_action` says. For text that parley
+/// composes itself, where refusing would stop something the user didn't write.
+pub fn redact_text(value: &str, cfg: &SecurityConfig) -> String {
+    let mut out = value.to_string();
+    if cfg.scan_secrets {
+        for (kind, re) in patterns() {
+            out = re
+                .replace_all(&out, format!("[REDACTED:{kind}]"))
+                .into_owned();
+        }
+    }
+    out
+}
+
+/// Refuses a whole record before it is written to a file that is committed. There is no
+/// override, and nothing is redacted, because the text has been stored already.
+pub fn check_record(content: &str, cfg: &SecurityConfig) -> Result<(), AppError> {
+    if !cfg.scan_secrets || cfg.secret_action.eq_ignore_ascii_case("warn") {
+        return Ok(());
+    }
+    match patterns().iter().find(|(_, re)| re.is_match(content)) {
+        Some((kind, _)) => Err(AppError::SecretRejected {
+            kind: (*kind).to_string(),
+            field: "record".to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Guards every text of a list.
+pub fn guard_list(
+    field: &str,
+    values: &[String],
+    cfg: &SecurityConfig,
+    allow_secret_like: bool,
+) -> Result<Vec<String>, AppError> {
+    values
+        .iter()
+        .map(|v| guard_text(field, v, cfg, allow_secret_like))
+        .collect()
 }
 
 /// Convenience helper for optional string fields.

@@ -553,10 +553,11 @@ impl Store {
             });
         }
 
-        let clean_reason =
-            guard_opt_text("reason", req.reason.clone(), &self.config.security, false)?
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+        let clean_reason = req
+            .reason
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let mut stolen_ids = Vec::new();
         let mut partially_stolen_ids = Vec::new();

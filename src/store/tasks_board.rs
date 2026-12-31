@@ -90,7 +90,15 @@ impl Store {
             req.allow_secret_like,
         )?;
         let doc_refs = match req.doc_refs {
-            Some(list) => normalize_doc_refs(&list, repo_root)?,
+            Some(list) => {
+                let list = guard_list(
+                    "doc_refs",
+                    &list,
+                    &self.config.security,
+                    req.allow_secret_like,
+                )?;
+                normalize_doc_refs(&list, repo_root)?
+            }
             None => existing
                 .as_ref()
                 .map(|t| t.doc_refs.clone())
@@ -100,8 +108,7 @@ impl Store {
         let durable = req
             .durable
             .unwrap_or_else(|| existing.as_ref().map(|t| t.durable).unwrap_or(false));
-        let url = req
-            .url
+        let url = guard_opt_text("url", req.url, &self.config.security, req.allow_secret_like)?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| existing.as_ref().and_then(|t| t.url.clone()));

@@ -30,11 +30,27 @@ impl Store {
             ));
         }
 
+        let evidence = match req.evidence {
+            Some(mut e) => {
+                let cfg = &self.config.security;
+                e.command = guard_opt_text("evidence", e.command, cfg, req.allow_secret_like)?;
+                e.commit = guard_opt_text("evidence", e.commit, cfg, req.allow_secret_like)?;
+                Some(e)
+            }
+            None => None,
+        };
+
         let mut norm_scope = Vec::with_capacity(req.scope.len());
         for s in &req.scope {
             norm_scope.push(normalize_scope_target(s, repo_root)?);
         }
-        let doc_refs = normalize_doc_refs(&req.doc_refs, repo_root)?;
+        let doc_refs = guard_list(
+            "doc_refs",
+            &req.doc_refs,
+            &self.config.security,
+            req.allow_secret_like,
+        )?;
+        let doc_refs = normalize_doc_refs(&doc_refs, repo_root)?;
 
         let id = req.id.unwrap_or_else(new_ulid);
         let existing_same_id: Option<String> = self
@@ -61,8 +77,7 @@ impl Store {
         let created_at = req.created_at.unwrap_or_else(|| fmt_ts(now_utc()));
         let scope_json = serde_json::to_string(&norm_scope)
             .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-        let evidence_json = req
-            .evidence
+        let evidence_json = evidence
             .as_ref()
             .map(serde_json::to_string)
             .transpose()
@@ -112,7 +127,7 @@ impl Store {
             key,
             statement,
             scope: norm_scope,
-            evidence: req.evidence,
+            evidence,
             doc_refs,
             pinned: req.pinned,
             author: req.author,
@@ -359,6 +374,12 @@ impl Store {
             &self.config.security,
             req.allow_secret_like,
         )?;
+        let refs = guard_list(
+            "refs",
+            &req.refs,
+            &self.config.security,
+            req.allow_secret_like,
+        )?;
         if body.is_empty() {
             return Err(AppError::InvalidInput(
                 "message `body` cannot be empty".into(),
@@ -473,7 +494,7 @@ impl Store {
         let to_json =
             serde_json::to_string(&to).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
         let refs_json =
-            serde_json::to_string(&req.refs).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+            serde_json::to_string(&refs).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
         let corrects_json = serde_json::to_string(&resolved_corrects)
             .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
         let retracts_json = serde_json::to_string(&resolved_retracts)
@@ -550,7 +571,7 @@ impl Store {
             to,
             kind,
             body,
-            refs: req.refs,
+            refs,
             thread_id,
             reply_to,
             corrects: resolved_corrects,
@@ -624,7 +645,13 @@ impl Store {
         for s in &req.scope {
             norm_scope.push(normalize_scope_target(s, repo_root)?);
         }
-        let doc_refs = normalize_doc_refs(&req.doc_refs, repo_root)?;
+        let doc_refs = guard_list(
+            "doc_refs",
+            &req.doc_refs,
+            &self.config.security,
+            req.allow_secret_like,
+        )?;
+        let doc_refs = normalize_doc_refs(&doc_refs, repo_root)?;
         let thread_id = req.thread_id.unwrap_or_else(|| {
             let short: String = id.chars().take(10).collect();
             format!("prop-{}", short.to_ascii_lowercase())
