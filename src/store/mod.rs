@@ -584,7 +584,10 @@ impl Store {
     /// Runs `f` as one locked step: no other process can write between its reads and its
     /// writes, and it is saved completely or, on an error, not at all. Inside a step that
     /// already runs, `f` joins it.
-    fn in_write_tx<T>(&self, f: impl FnOnce() -> Result<T, AppError>) -> Result<T, AppError> {
+    pub(crate) fn in_write_tx<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
         if !self.conn.is_autocommit() {
             return f();
         }

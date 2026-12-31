@@ -1155,12 +1155,16 @@ impl Engine {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
         req.updated_by = agent_id;
-        let mut task = self.store.upsert_task(req, self.repo_root())?;
-        if task.durable {
-            let root = self.durable_root();
-            let written = durable::write_durable_task(&self.store, root, &task, &self.config)?;
-            task.durable_path = Some(written.to_string_lossy().into_owned());
-        }
+        // A refused file must not leave the record behind.
+        let task = self.store.in_write_tx(|| {
+            let mut task = self.store.upsert_task(req, self.repo_root())?;
+            if task.durable {
+                let root = self.durable_root();
+                let written = durable::write_durable_task(&self.store, root, &task, &self.config)?;
+                task.durable_path = Some(written.to_string_lossy().into_owned());
+            }
+            Ok(task)
+        })?;
         self.touch_registry();
         Ok(task)
     }
@@ -1370,13 +1374,15 @@ impl Engine {
             .into_iter()
             .map(|v| parse_batch_task_item(&v, &agent_id))
             .collect();
-        let (written, report) = self.store.batch_upsert_tasks(reqs, self.repo_root())?;
         let root = self.durable_root();
-        for task in &written {
-            if task.durable {
-                let _ = durable::write_durable_task(&self.store, root, task, &self.config)?;
-            }
-        }
+        let (_, report) = self
+            .store
+            .batch_upsert_tasks(reqs, self.repo_root(), |task| {
+                if task.durable {
+                    durable::write_durable_task(&self.store, root, task, &self.config)?;
+                }
+                Ok(())
+            })?;
         self.touch_registry();
         Ok(report)
     }
@@ -1397,28 +1403,31 @@ impl Engine {
     ) -> Result<Fact, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let mut fact = self.store.record_fact(
-            FactRecordRequest {
-                id: None,
-                key,
-                statement,
-                scope,
-                evidence,
-                doc_refs,
-                pinned,
-                author: agent_id,
-                durable,
-                created_at: None,
-                allow_secret_like,
-            },
-            self.repo_root(),
-        )?;
-        if durable {
-            let root = self.durable_root();
-            let written = durable::write_durable_fact(&self.store, root, &fact, &self.config)?;
-            fact.durable_path = Some(written.to_string_lossy().into_owned());
-        }
-        Ok(fact)
+        // A refused file must not leave the record behind.
+        self.store.in_write_tx(|| {
+            let mut fact = self.store.record_fact(
+                FactRecordRequest {
+                    id: None,
+                    key,
+                    statement,
+                    scope,
+                    evidence,
+                    doc_refs,
+                    pinned,
+                    author: agent_id,
+                    durable,
+                    created_at: None,
+                    allow_secret_like,
+                },
+                self.repo_root(),
+            )?;
+            if durable {
+                let root = self.durable_root();
+                let written = durable::write_durable_fact(&self.store, root, &fact, &self.config)?;
+                fact.durable_path = Some(written.to_string_lossy().into_owned());
+            }
+            Ok(fact)
+        })
     }
 
     pub fn batch_record_facts(
@@ -1433,13 +1442,15 @@ impl Engine {
             .into_iter()
             .map(|v| parse_batch_fact_item(&v, &agent_id))
             .collect();
-        let (written, report) = self.store.batch_record_facts(reqs, self.repo_root())?;
         let root = self.durable_root();
-        for fact in &written {
-            if fact.durable {
-                let _ = durable::write_durable_fact(&self.store, root, fact, &self.config)?;
-            }
-        }
+        let (_, report) = self
+            .store
+            .batch_record_facts(reqs, self.repo_root(), |fact| {
+                if fact.durable {
+                    durable::write_durable_fact(&self.store, root, fact, &self.config)?;
+                }
+                Ok(())
+            })?;
         self.touch_registry();
         Ok(report)
     }
@@ -1563,29 +1574,33 @@ impl Engine {
     ) -> Result<Proposal, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let mut prop = self.store.create_proposal(
-            ProposalCreateRequest {
-                id: None,
-                key,
-                title,
-                body,
-                author: agent_id,
-                thread_id: None,
-                scope,
-                doc_refs,
-                max_rounds,
-                durable,
-                created_at: None,
-                allow_secret_like,
-            },
-            self.repo_root(),
-        )?;
-        if durable {
-            let root = self.durable_root();
-            let written = durable::write_durable_proposal(&self.store, root, &prop, &self.config)?;
-            prop.durable_path = Some(written.to_string_lossy().into_owned());
-        }
-        Ok(prop)
+        // A refused file must not leave the record behind.
+        self.store.in_write_tx(|| {
+            let mut prop = self.store.create_proposal(
+                ProposalCreateRequest {
+                    id: None,
+                    key,
+                    title,
+                    body,
+                    author: agent_id,
+                    thread_id: None,
+                    scope,
+                    doc_refs,
+                    max_rounds,
+                    durable,
+                    created_at: None,
+                    allow_secret_like,
+                },
+                self.repo_root(),
+            )?;
+            if durable {
+                let root = self.durable_root();
+                let written =
+                    durable::write_durable_proposal(&self.store, root, &prop, &self.config)?;
+                prop.durable_path = Some(written.to_string_lossy().into_owned());
+            }
+            Ok(prop)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1602,33 +1617,37 @@ impl Engine {
     ) -> Result<ProposalVoteOutcome, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let mut outcome = self.store.vote_proposal(
-            ProposalVoteRequest {
-                proposal_id,
-                agent_id,
-                stance,
-                note,
-                escalate,
-                ratify,
-                allow_secret_like,
-            },
-            self.repo_root(),
-        )?;
-        if outcome.proposal.durable {
-            let root = self.durable_root();
-            let prop_path = durable::write_durable_proposal(
-                &self.store,
-                root,
-                &outcome.proposal,
-                &self.config,
+        // A refused file must not leave the record behind.
+        self.store.in_write_tx(|| {
+            let mut outcome = self.store.vote_proposal(
+                ProposalVoteRequest {
+                    proposal_id,
+                    agent_id,
+                    stance,
+                    note,
+                    escalate,
+                    ratify,
+                    allow_secret_like,
+                },
+                self.repo_root(),
             )?;
-            outcome.proposal.durable_path = Some(prop_path.to_string_lossy().into_owned());
-            if let Some(ref mut f) = outcome.ratified_fact {
-                let fact_path = durable::write_durable_fact(&self.store, root, f, &self.config)?;
-                f.durable_path = Some(fact_path.to_string_lossy().into_owned());
+            if outcome.proposal.durable {
+                let root = self.durable_root();
+                let prop_path = durable::write_durable_proposal(
+                    &self.store,
+                    root,
+                    &outcome.proposal,
+                    &self.config,
+                )?;
+                outcome.proposal.durable_path = Some(prop_path.to_string_lossy().into_owned());
+                if let Some(ref mut f) = outcome.ratified_fact {
+                    let fact_path =
+                        durable::write_durable_fact(&self.store, root, f, &self.config)?;
+                    f.durable_path = Some(fact_path.to_string_lossy().into_owned());
+                }
             }
-        }
-        Ok(outcome)
+            Ok(outcome)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1794,33 +1813,36 @@ impl Engine {
     ) -> Result<Handoff, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let mut handoff = self.store.create_handoff(
-            HandoffCreateRequest {
-                id: None,
-                from: agent_id,
-                to,
-                task_id,
-                branch: self.branch(),
-                summary,
-                changed_files,
-                verified,
-                remaining,
-                risks,
-                durable,
-                supersedes,
-                created_at: None,
-                allow_secret_like,
-                allow_unknown_recipient,
-            },
-            self.repo_root(),
-        )?;
-        if durable {
-            let root = self.durable_root();
-            let written =
-                durable::write_durable_handoff(&self.store, root, &handoff, &self.config)?;
-            handoff.durable_path = Some(written.to_string_lossy().into_owned());
-        }
-        Ok(handoff)
+        // A refused file must not leave the record behind.
+        self.store.in_write_tx(|| {
+            let mut handoff = self.store.create_handoff(
+                HandoffCreateRequest {
+                    id: None,
+                    from: agent_id,
+                    to,
+                    task_id,
+                    branch: self.branch(),
+                    summary,
+                    changed_files,
+                    verified,
+                    remaining,
+                    risks,
+                    durable,
+                    supersedes,
+                    created_at: None,
+                    allow_secret_like,
+                    allow_unknown_recipient,
+                },
+                self.repo_root(),
+            )?;
+            if durable {
+                let root = self.durable_root();
+                let written =
+                    durable::write_durable_handoff(&self.store, root, &handoff, &self.config)?;
+                handoff.durable_path = Some(written.to_string_lossy().into_owned());
+            }
+            Ok(handoff)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1842,29 +1864,32 @@ impl Engine {
     ) -> Result<Handoff, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let mut h = self.store.amend_handoff(
-            store::HandoffAmendRequest {
-                handoff_id: handoff_id.to_string(),
-                agent_id,
-                to,
-                task_id,
-                summary,
-                changed_files,
-                verified,
-                remaining,
-                risks,
-                durable,
-                allow_secret_like,
-                allow_unknown_recipient,
-            },
-            self.repo_root(),
-        )?;
-        if h.durable {
-            let root = self.durable_root();
-            let written = durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
-            h.durable_path = Some(written.to_string_lossy().into_owned());
-        }
-        Ok(h)
+        // A refused file must not leave the record behind.
+        self.store.in_write_tx(|| {
+            let mut h = self.store.amend_handoff(
+                store::HandoffAmendRequest {
+                    handoff_id: handoff_id.to_string(),
+                    agent_id,
+                    to,
+                    task_id,
+                    summary,
+                    changed_files,
+                    verified,
+                    remaining,
+                    risks,
+                    durable,
+                    allow_secret_like,
+                    allow_unknown_recipient,
+                },
+                self.repo_root(),
+            )?;
+            if h.durable {
+                let root = self.durable_root();
+                let written = durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
+                h.durable_path = Some(written.to_string_lossy().into_owned());
+            }
+            Ok(h)
+        })
     }
 
     pub fn accept_handoff(
@@ -1877,15 +1902,18 @@ impl Engine {
     ) -> Result<Handoff, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let mut h = self
-            .store
-            .accept_handoff(handoff_id, &agent_id, force, reason)?;
-        if h.durable {
-            let root = self.durable_root();
-            let written = durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
-            h.durable_path = Some(written.to_string_lossy().into_owned());
-        }
-        Ok(h)
+        // A refused file must not leave the record behind.
+        self.store.in_write_tx(|| {
+            let mut h = self
+                .store
+                .accept_handoff(handoff_id, &agent_id, force, reason)?;
+            if h.durable {
+                let root = self.durable_root();
+                let written = durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
+                h.durable_path = Some(written.to_string_lossy().into_owned());
+            }
+            Ok(h)
+        })
     }
 
     pub fn dismiss_handoff(
@@ -1896,13 +1924,16 @@ impl Engine {
     ) -> Result<Handoff, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let mut h = self.store.dismiss_handoff(handoff_id, &agent_id)?;
-        if h.durable {
-            let root = self.durable_root();
-            let written = durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
-            h.durable_path = Some(written.to_string_lossy().into_owned());
-        }
-        Ok(h)
+        // A refused file must not leave the record behind.
+        self.store.in_write_tx(|| {
+            let mut h = self.store.dismiss_handoff(handoff_id, &agent_id)?;
+            if h.durable {
+                let root = self.durable_root();
+                let written = durable::write_durable_handoff(&self.store, root, &h, &self.config)?;
+                h.durable_path = Some(written.to_string_lossy().into_owned());
+            }
+            Ok(h)
+        })
     }
 
     pub fn inbox_hint(
@@ -1922,8 +1953,11 @@ impl Engine {
     ) -> Result<PathBuf, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let root = self.repo_root().unwrap_or(&self.cwd);
-        durable::promote_record(&self.store, root, id, &agent_id, &self.config)
+        // A refused file must not leave the record behind.
+        self.store.in_write_tx(|| {
+            let root = self.repo_root().unwrap_or(&self.cwd);
+            durable::promote_record(&self.store, root, id, &agent_id, &self.config)
+        })
     }
 
     pub fn ack_messages(

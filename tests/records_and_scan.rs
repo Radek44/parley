@@ -54,6 +54,32 @@ fn test_records_with_similar_names_get_their_own_files() {
     assert_eq!(names.len(), 2, "{names:?}");
     assert!(read(&repo.join(".parley/tasks/t-1.md")).contains("first"));
 
+    git(&repo, &["add", ".parley"]);
+    git(&repo, &["commit", "-qm", "records"]);
+    let clone = tmp.path().join("clone");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            &repo.to_string_lossy(),
+            &clone.to_string_lossy(),
+        ],
+    );
+    for _ in 0..2 {
+        let brief = ok(&clone, &["--agent", "cy", "brief"]);
+        assert!(
+            brief.contains("`api-dates`: again") && brief.contains("`API dates`: with a zone"),
+            "{brief}"
+        );
+    }
+    let log = ok(&clone, &["--format", "json", "log"]);
+    assert_eq!(
+        log.matches("durable.ingested").count(),
+        names.len() + 2,
+        "read once each: {log}"
+    );
+
     // A file somebody wrote by hand isn't replaced either.
     std::fs::write(dir.join("notes.md"), "my notes\n").unwrap();
     ok(&repo, &["fact", "notes", "a fact", "--durable"]);
@@ -196,10 +222,24 @@ fn test_with_lock_runs_a_command_with_a_key_and_records_it_without() {
 }
 
 #[test]
-fn test_a_committed_record_is_always_checked() {
+fn test_a_refused_durable_record_changes_nothing() {
     let tmp = TempDir::new().unwrap();
     let repo = init_plain_repo(&tmp);
-    let args = [
+    let ann = |args: &[&str]| run_parley(&repo, &[&["--agent", "ann"], args].concat());
+    ok(
+        &repo,
+        &["--agent", "ann", "handoff", "create", "--summary", "first"],
+    );
+    ok(
+        &repo,
+        &[
+            "--agent", "ann", "task", "add", "--id", "T-1", "--title", "t",
+        ],
+    );
+    let before = ok(&repo, &["--format", "json", "handoff", "list"]);
+
+    let text = format!("use {KEY}");
+    let handoff = [
         "handoff",
         "create",
         "--summary",
@@ -208,11 +248,135 @@ fn test_a_committed_record_is_always_checked() {
         KEY,
         "--allow-secret-like",
     ];
-    ok(&repo, &args);
-    let (code, _, err) = run_parley(&repo, &[&args[..], &["--durable"]].concat());
-    assert_eq!(code, 4, "{err}");
+    let commands: [&[&str]; 4] = [
+        &[&handoff[..], &["--durable"]].concat(),
+        &["fact", "k", &text, "--durable", "--allow-secret-like"],
+        &[
+            "task",
+            "add",
+            "--id",
+            "T-2",
+            "--title",
+            "t",
+            "--repro-cmd",
+            &text,
+            "--durable",
+            "--allow-secret-like",
+        ],
+        &[
+            "propose",
+            "create",
+            "--title",
+            "t",
+            "--body",
+            &text,
+            "--durable",
+            "--allow-secret-like",
+        ],
+    ];
+    for args in commands {
+        let (code, out, err) = ann(args);
+        assert_eq!(code, 4, "{args:?}: {out}{err}");
+    }
+    assert_eq!(ok(&repo, &["--format", "json", "handoff", "list"]), before);
+    let log = ok(&repo, &["--format", "json", "log"]);
+    for kind in ["fact.recorded", "proposal.", "T-2", "superseded"] {
+        assert!(!log.contains(kind), "{kind}: {log}");
+    }
+
+    // In a batch only the refused line fails.
+    let lines = format!(
+        "{}\n{}\n",
+        json!({ "key": "bad", "statement": text, "durable": true, "allow_secret_like": true }),
+        json!({ "key": "good", "statement": "fine", "durable": true })
+    );
+    let file = tmp.path().join("facts.jsonl");
+    std::fs::write(&file, lines).unwrap();
+    let (_, out, err) = ann(&[
+        "--format",
+        "json",
+        "fact",
+        "--file",
+        &file.to_string_lossy(),
+    ]);
+    let report: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}{err}"));
+    assert_eq!(
+        (&report["succeeded"], &report["failed"]),
+        (&json!(1), &json!(1)),
+        "{report}"
+    );
+    assert_eq!(files(&repo.join(".parley/decisions")), ["good.md"]);
+    assert!(!ok(&repo, &["--format", "json", "log"]).contains("bad"));
+}
+
+#[test]
+fn test_a_committed_handoff_with_key_like_text_can_still_be_accepted() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    ok(
+        &repo,
+        &[
+            "--agent",
+            "ann",
+            "handoff",
+            "create",
+            "--summary",
+            "s",
+            "--remaining",
+            "x",
+            "--durable",
+        ],
+    );
     let dir = repo.join(".parley/handoffs");
-    assert!(!dir.exists() || files(&dir).is_empty());
+    let path = dir.join(&files(&dir)[0]);
+    std::fs::write(&path, read(&path).replace("- x", &format!("- {KEY}"))).unwrap();
+    let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+    ok(&repo, &["handoff", "list"]);
+    ok(&repo, &["--agent", "ben", "handoff", "accept", &id]);
+    let text = read(&path);
+    assert!(text.contains("accepted") && text.contains(KEY), "{text}");
+}
+
+#[test]
+fn test_mcp_accepts_other_parameter_names_without_a_note() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    ok(
+        &repo,
+        &[
+            "--agent", "ben", "task", "add", "--id", "R-1", "--title", "q", "--kind", "request",
+        ],
+    );
+    let mut calls = Vec::new();
+    for name in [
+        "globs", "paths", "path", "files", "file", "glob", "patterns",
+    ] {
+        calls.push(("parley_claim", json!({ name: ["a.txt"] })));
+    }
+    for name in ["body", "message", "text", "content"] {
+        calls.push(("parley_message", json!({ "to": ["@ben"], name: "hi" })));
+    }
+    calls.push(("parley_message", json!({ "body": "x", "answers": "R-1" })));
+    calls.push(("parley_message", json!({ "body": "x", "reply_to": "R-1" })));
+    calls.push((
+        "parley_fact",
+        json!({ "key": "k", "statement": "s", "evidence": "seen" }),
+    ));
+    calls.push((
+        "parley_task",
+        json!({ "action": "add", "id": "T-1", "title": "t" }),
+    ));
+    let requests: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (tool, args))| mcp_call(i as u64, tool, args.clone()))
+        .collect();
+    let resp = mcp_session(&repo, &["--agent", "ann", "mcp"], &requests);
+    for (call, resp) in calls.iter().zip(&resp) {
+        let text = mcp_text(resp);
+        assert_eq!(resp["result"]["isError"], false, "{call:?}: {text}");
+        assert!(!text.contains("didn't use"), "{call:?}: {text}");
+    }
 }
 
 #[test]

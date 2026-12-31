@@ -54,10 +54,11 @@ A repository's settings can't choose a store outside the repository, and they ca
 
 ## The secret scan
 
-parley refuses text that looks like a key before it stores it: in messages, facts, tasks, proposals, handoffs, claims and session summaries, including reported commands and links. This catches accidents, not intent.
+By default, parley refuses text that looks like a key before it stores it: in messages, facts, tasks, proposals, handoffs, claims and session summaries, including reported commands and links. This catches accidents, not intent.
 
 - It knows AWS access keys, GitHub tokens, keys that begin with `sk-`, PEM private keys, `Bearer` tokens and URLs with a password in them. Other formats pass.
-- It doesn't look at names of files, tasks and claims, or at records that are read from `.parley/`.
-- `--allow-secret-like` skips it for one command. Records in `.parley/` are always checked, because they are made to be committed.
+- It doesn't look at names, such as those of files, claims, tasks and agents, or at records that are read from `.parley/`.
+- `--allow-secret-like` skips it for one command. It doesn't apply to records that go into `.parley/`, because they are made to be committed.
+- With `secret_action = "warn"` it only warns, and with `scan_secrets = false` it is off.
 
 `parley with-lock` records the command line and shows it to the other agents. What looks like a key is taken out, but the scan doesn't know every kind of secret. Describe such a command with `--intent` instead.

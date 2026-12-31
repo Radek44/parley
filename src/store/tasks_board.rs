@@ -320,6 +320,7 @@ impl Store {
         &self,
         items: Vec<Result<TaskUpsertRequest, AppError>>,
         repo_root: Option<&Path>,
+        write_file: impl Fn(&Task) -> Result<(), AppError>,
     ) -> Result<(Vec<Task>, crate::model::BatchWriteReport), AppError> {
         self.conn.execute_batch("BEGIN IMMEDIATE;")?;
         let mut written = Vec::new();
@@ -333,7 +334,9 @@ impl Store {
                 let _ = self.conn.execute_batch("ROLLBACK;");
                 return Err(e.into());
             }
-            match item.and_then(|req| self.upsert_task(req, repo_root)) {
+            // An item whose file is refused fails like one with an invalid value.
+            let saved = item.and_then(|req| self.upsert_task(req, repo_root));
+            match saved.and_then(|done| write_file(&done).map(|()| done)) {
                 Ok(task) => {
                     if let Err(e) = self.conn.execute_batch(&format!("RELEASE SAVEPOINT {sp};")) {
                         let _ = self.conn.execute_batch("ROLLBACK;");

@@ -181,7 +181,6 @@ fn write_record_file(
     content: &str,
     config: &Config,
 ) -> Result<(String, PathBuf), AppError> {
-    check_record(content, &config.security)?;
     if !is_plain_record_id(name) {
         return Err(AppError::InvalidInput(format!(
             "`{name}` can't be used as a record file name (letters, digits, `-`, `_` and `.` only)"
@@ -201,6 +200,8 @@ fn write_record_file(
         }
     }
     let abs_path = repo_root.join(&rel_path);
+    let before = std::fs::read_to_string(&abs_path).unwrap_or_default();
+    check_record(content, &before, &config.security)?;
     atomic_write(&abs_path, content.as_bytes())?;
     Ok((rel_path, abs_path))
 }

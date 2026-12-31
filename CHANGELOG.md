@@ -26,7 +26,7 @@ This file lists what changes for people who use parley. The format follows [Keep
 - Settings that parley doesn't know, for example because of a typo, give a warning. `parley init --durable` no longer writes `schema_version` and `[sync]`, which had no effect.
 - The git check is a block in `.git/hooks/pre-commit`, and your own lines around it stay. When another tool manages the hooks, `parley init --hooks` prints the line to add.
 - When you commit files that the only active agent in the folder has claimed, the git check prints a note.
-- The secret scan also covers what an agent plans or reports: the intent of a claim, session summaries, reported commands and links. `--allow-secret-like` works there too, and over MCP it is `allow_secret_like`. Records that go into `.parley/` are always checked as a whole.
+- The secret scan also covers what an agent plans or reports: the intent of a claim, session summaries, reported commands and links. `--allow-secret-like` works there too, and over MCP it is `allow_secret_like`. It doesn't apply to records that go into `.parley/`. Such a record is checked as a whole, and a refused one isn't stored at all.
 - `parley with-lock` takes what looks like a key out of the command line it records.
 - Over MCP, the answer names parameters that the tool doesn't have, and texts that look like a key when the scan is set to `warn`.
 

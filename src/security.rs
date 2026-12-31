@@ -114,18 +114,21 @@ pub fn redact_text(value: &str, cfg: &SecurityConfig) -> String {
 }
 
 /// Refuses a whole record before it is written to a file that is committed. There is no
-/// override, and nothing is redacted, because the text has been stored already.
-pub fn check_record(content: &str, cfg: &SecurityConfig) -> Result<(), AppError> {
+/// override, and nothing is redacted, because the text has been stored already. What the file
+/// contains `before` doesn't count, so that an old record can still change its status.
+pub fn check_record(content: &str, before: &str, cfg: &SecurityConfig) -> Result<(), AppError> {
     if !cfg.scan_secrets || cfg.secret_action.eq_ignore_ascii_case("warn") {
         return Ok(());
     }
-    match patterns().iter().find(|(_, re)| re.is_match(content)) {
-        Some((kind, _)) => Err(AppError::SecretRejected {
-            kind: (*kind).to_string(),
-            field: "record".to_string(),
-        }),
-        None => Ok(()),
+    for (kind, re) in patterns() {
+        if re.find_iter(content).any(|m| !before.contains(m.as_str())) {
+            return Err(AppError::SecretRejected {
+                kind: (*kind).to_string(),
+                field: "record".to_string(),
+            });
+        }
     }
+    Ok(())
 }
 
 /// Guards every text of a list.
