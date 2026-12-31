@@ -692,12 +692,13 @@ impl LoggedGit {
     }
 }
 
-const EVERY_HOOK: [&[&str]; 6] = [
+const EVERY_HOOK: [&[&str]; 7] = [
     &["session-start"],
     &["pre-tool"],
     &["pre-edit", "--file", "src/a.rs"],
     &["notification", "--reason", "waiting"],
     &["stop"],
+    &["pre-commit"],
     &["session-end"],
 ];
 
@@ -719,8 +720,7 @@ fn test_no_hook_asks_git_the_same_question_twice() {
         ("linked worktree", &worktree),
         ("no git", &no_git),
     ] {
-        // Without git, hooks need the committed config to count the folder as enabled.
-        let (code, _, err) = run_parley(dir, &["init", "--durable"]);
+        let (code, _, err) = run_parley(dir, &["init"]);
         assert_eq!(code, 0, "{name}: {err}");
         for hook in EVERY_HOOK {
             let ((code, out, err), calls) = logged.hook(dir, hook);
@@ -1337,8 +1337,8 @@ fn test_session_start_hook_no_ack_and_init_hooks() {
     );
     let claude_settings = std::fs::read_to_string(repo.join(".claude/settings.json")).unwrap();
     assert!(
-        claude_settings.contains("--no-ack"),
-        "expected --no-ack in .claude/settings.json: {claude_settings}"
+        claude_settings.contains("parley hook session-start --harness claude-code\""),
+        "a start of a session marks nothing as read: {claude_settings}"
     );
 
     // Send a direct message to claude-peer.
@@ -3322,7 +3322,7 @@ fn test_claude_hooks_partial_reporting_upgrade_and_hooks_only_setup() {
     let fake_home = tmp.path().join("home");
     std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
 
-    // Legacy ~/.claude/settings.json missing Notification hook.
+    // Legacy ~/.claude/settings.json without the Notification hook and the one for shell calls.
     let settings_path = fake_home.join(".claude").join("settings.json");
     let legacy_settings = serde_json::json!({
         "hooks": {
@@ -3367,7 +3367,10 @@ fn test_claude_hooks_partial_reporting_upgrade_and_hooks_only_setup() {
         .unwrap();
     assert_eq!(claude["global_hooks_configured"], false);
     assert_eq!(claude["hooks_status"], "partial");
-    assert_eq!(claude["missing_hooks"], serde_json::json!(["Notification"]));
+    assert_eq!(
+        claude["missing_hooks"],
+        serde_json::json!(["PreToolUse", "Notification"])
+    );
 
     let (c, doc_md, _) = run_parley_env(
         &repo,
@@ -3376,7 +3379,7 @@ fn test_claude_hooks_partial_reporting_upgrade_and_hooks_only_setup() {
     );
     assert_eq!(c, 0);
     assert!(
-        doc_md.contains("hooks: partial (missing: Notification)"),
+        doc_md.contains("hooks: partial (missing: PreToolUse, Notification)"),
         "expected partial hook line in doctor --global markdown: {doc_md}"
     );
 
@@ -3386,7 +3389,7 @@ fn test_claude_hooks_partial_reporting_upgrade_and_hooks_only_setup() {
     let upg: Value = serde_json::from_str(&upg_s).unwrap();
     assert_eq!(
         upg["missing_claude_hooks"],
-        serde_json::json!(["Notification"])
+        serde_json::json!(["PreToolUse", "Notification"])
     );
     assert!(
         upg["hooks_warning"]

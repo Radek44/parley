@@ -1,5 +1,6 @@
 use super::*;
 use crate::queue::{QueuePlan, Waiter, SLOT_HOLD_SECONDS};
+use crate::util::PathMatcher;
 
 /// Who holds and who waits for a `resource:<slug>` pool of this repository.
 struct PoolState {
@@ -130,6 +131,28 @@ impl Store {
         incoming_mode: &str,
     ) -> Result<Vec<Conflict>, AppError> {
         self.find_conflicts_for_globs_excluding(agent_id, incoming_globs, &[], incoming_mode)
+    }
+
+    /// Claims on any of these files, with the files each one covers. The names are taken as they
+    /// are: `[` or `*` in the name of a file has no special meaning.
+    pub fn claims_on_files(&self, files: &[String]) -> Result<Vec<(Claim, Vec<String>)>, AppError> {
+        // Claims whose lease ran out since the last sweep don't count any more.
+        self.last_swept_ms.set(None);
+        self.sweep_leases(now_utc())?;
+        let mut out = Vec::new();
+        for claim in self.list_claims(false)? {
+            let covers = PathMatcher::new(&claim.globs);
+            let except = PathMatcher::new(&claim.exclusions);
+            let hit: Vec<String> = files
+                .iter()
+                .filter(|f| covers.matches(f) && !except.matches(f))
+                .cloned()
+                .collect();
+            if !hit.is_empty() {
+                out.push((claim, hit));
+            }
+        }
+        Ok(out)
     }
 
     /// Like [`Self::find_conflicts_for_globs`], for a scope that has parts carved out of it

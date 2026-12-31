@@ -11,7 +11,6 @@ use std::path::Path;
 
 const MARKER_START: &str = "<!-- parley:start -->";
 const MARKER_END: &str = "<!-- parley:end -->";
-const HOOK_MARKER: &str = "# parley:managed";
 
 const MANAGED_SNIPPET: &str = r#"<!-- parley:start -->
 ## Multi-Agent Coordination (`parley`)
@@ -41,32 +40,6 @@ description: Coordinate work across independent agents (Claude Code, Codex, Anti
    - Use `parley_message` (`thread_id`) + `parley_wait` (returns after at most 50 seconds, so call it again to keep waiting; also takes `watch_globs` for claim releases, and `on_handoff: true`), or `parley_propose` when peers disagree. Poll using `parley_brief(mode: "delta")` + `parley wait --timeout 300` rather than repeated full briefs.
 4. **Wrap-Up / Handoff**: Emit a structured handoff (`parley_handoff`, using `durable: true` only when promoting long-lived cross-branch/cloud handoffs) and finish with `parley_leave`. Use `parley pause`, `parley leave --keep-claims`, or `parley claim --held-by <id>` when claims must outlive the turn or cover remote writers.
 5. **Read-Only Inspection**: Use `parley log --since <seq>` to tail events without creating/mutating store state, or `parley join --observer` for a read-only observer session (blocked from claiming files).
-"#;
-
-const PRE_COMMIT_SCRIPT: &str = r#"#!/usr/bin/env sh
-# parley:managed
-# Advisory/strict claim check against staged files.
-if ! command -v parley >/dev/null 2>&1; then
-  exit 0
-fi
-STAGED=$(git diff --cached --name-only)
-if [ -z "$STAGED" ]; then
-  exit 0
-fi
-if [ "${PARLEY_FORCE:-0}" = "1" ]; then
-  exit 0
-fi
-# shellcheck disable=SC2086
-parley claim --check-only $STAGED
-STATUS=$?
-# Only a claim conflict in strict mode (exit code 3) blocks the commit.
-if [ "$STATUS" -eq 3 ]; then
-  exit 3
-fi
-if [ "$STATUS" -ne 0 ]; then
-  echo "parley: claim check skipped (exit code $STATUS)" >&2
-fi
-exit 0
 "#;
 
 #[derive(Debug, Clone)]
@@ -111,7 +84,7 @@ pub fn resolve_enablement(
     git: Option<&GitContext>,
     store_override: Option<&Path>,
 ) -> Result<Enablement, AppError> {
-    let repo_root = git.map(|g| g.repo_root.as_path());
+    let root = git.map_or(cwd, |g| &g.repo_root);
     let cfg = load_config_or_default(cwd, git);
     let store_dir = store_location(store_override, cwd, git, &cfg, None)?;
     let marker_dir = local_store_location(store_override, cwd, git)?;
@@ -120,7 +93,7 @@ pub fn resolve_enablement(
         "disabled_marker"
     } else if marker_dir.join(ENABLED_MARKER).exists() {
         "enabled_marker"
-    } else if repo_root.is_some_and(|r| repo_config_path(r).is_some()) {
+    } else if repo_config_path(root).is_some() {
         "durable_config"
     } else {
         "none"
@@ -262,11 +235,10 @@ pub fn run_init(
 
     if opts.hooks {
         let claude_settings = root.join(".claude").join("settings.json");
-        upsert_claude_hooks(&claude_settings, opts.dry_run, &mut actions)?;
+        crate::claude_hooks::install(&claude_settings, None, opts.dry_run, &mut actions)?;
 
         if let Some(g) = git {
-            let hook_path = g.common_dir.join("hooks").join("pre-commit");
-            install_git_hook(&hook_path, opts.dry_run, &mut actions)?;
+            crate::git_hook::install(g, opts.dry_run, &mut actions)?;
         }
     }
 
@@ -346,7 +318,7 @@ fn uninstall_managed(
 
     let claude_settings = root.join(".claude").join("settings.json");
     if claude_settings.is_file() && may_change(root, &claude_settings, actions) {
-        remove_claude_hooks(&claude_settings, opts.dry_run, actions)?;
+        crate::claude_hooks::uninstall(&claude_settings, opts.dry_run, actions)?;
     }
 
     let skill_path = root
@@ -362,17 +334,7 @@ fn uninstall_managed(
     }
 
     if let Some(g) = git {
-        let hook_path = g.common_dir.join("hooks").join("pre-commit");
-        if hook_path.is_file() {
-            if let Ok(raw) = std::fs::read_to_string(&hook_path) {
-                if raw.contains(HOOK_MARKER) {
-                    if !opts.dry_run {
-                        let _ = std::fs::remove_file(&hook_path);
-                    }
-                    actions.push(format!("remove managed git hook {}", hook_path.display()));
-                }
-            }
-        }
+        crate::git_hook::uninstall(g, opts.dry_run, actions)?;
     }
 
     if opts.purge {
@@ -534,178 +496,6 @@ fn remove_mcp_entry(path: &Path, dry_run: bool, actions: &mut Vec<String>) -> Re
             actions.push(format!("remove `parley` from {}", path.display()));
         }
     }
-    Ok(())
-}
-
-fn upsert_claude_hooks(
-    path: &Path,
-    dry_run: bool,
-    actions: &mut Vec<String>,
-) -> Result<(), AppError> {
-    let mut root_val: Value = if path.is_file() {
-        let raw = std::fs::read_to_string(path)?;
-        serde_json::from_str(&raw).map_err(|e| {
-            AppError::InvalidInput(format!("failed to parse {}: {e}", path.display()))
-        })?
-    } else {
-        json!({})
-    };
-
-    let obj = root_val.as_object_mut().ok_or_else(|| {
-        AppError::InvalidInput(format!("{} must be a JSON object", path.display()))
-    })?;
-    let hooks = obj
-        .entry("hooks")
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(|| AppError::InvalidInput("`hooks` must be an object".into()))?;
-
-    let mut changed = false;
-    changed |= ensure_hook_entry(
-        hooks,
-        "SessionStart",
-        None,
-        "parley brief --harness claude-code --format md --no-ack",
-    );
-    changed |= ensure_hook_entry(
-        hooks,
-        "SessionEnd",
-        None,
-        "parley leave --harness claude-code",
-    );
-
-    if changed {
-        if !dry_run {
-            let out = serde_json::to_string_pretty(&root_val)
-                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-            atomic_write_through_links(path, format!("{out}\n").as_bytes())?;
-        }
-        actions.push(format!("configure Claude Code hooks in {}", path.display()));
-    }
-    Ok(())
-}
-
-pub(crate) fn ensure_hook_entry(
-    hooks: &mut Map<String, Value>,
-    event: &str,
-    matcher: Option<&str>,
-    command: &str,
-) -> bool {
-    let arr = hooks
-        .entry(event)
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let Some(list) = arr.as_array_mut() else {
-        return false;
-    };
-
-    let already = list.iter().any(|entry| {
-        entry
-            .get("hooks")
-            .and_then(|h| h.as_array())
-            .is_some_and(|hs| {
-                hs.iter()
-                    .any(|item| item.get("command").and_then(|c| c.as_str()) == Some(command))
-            })
-    });
-    if already {
-        return false;
-    }
-
-    let mut entry = Map::new();
-    if let Some(m) = matcher {
-        entry.insert("matcher".to_string(), Value::String(m.to_string()));
-    }
-    entry.insert(
-        "hooks".to_string(),
-        json!([{ "type": "command", "command": command }]),
-    );
-    list.push(Value::Object(entry));
-    true
-}
-
-pub(crate) fn remove_claude_hooks(
-    path: &Path,
-    dry_run: bool,
-    actions: &mut Vec<String>,
-) -> Result<(), AppError> {
-    let raw = std::fs::read_to_string(path)?;
-    let Ok(mut root_val) = serde_json::from_str::<Value>(&raw) else {
-        return Ok(());
-    };
-    let Some(hooks) = root_val.get_mut("hooks").and_then(|v| v.as_object_mut()) else {
-        return Ok(());
-    };
-    let mut changed = false;
-    for event in [
-        "SessionStart",
-        "SessionEnd",
-        "PreToolUse",
-        "Stop",
-        "Notification",
-    ] {
-        if let Some(arr) = hooks.get_mut(event).and_then(|v| v.as_array_mut()) {
-            let before = arr.len();
-            arr.retain(|entry| {
-                !entry
-                    .get("hooks")
-                    .and_then(|h| h.as_array())
-                    .is_some_and(|hs| {
-                        hs.iter().any(|item| {
-                            item.get("command")
-                                .and_then(|c| c.as_str())
-                                .is_some_and(|c| {
-                                    c.starts_with("parley ")
-                                        || c.contains("/parley hook ")
-                                        || c.contains("\\parley hook ")
-                                })
-                        })
-                    })
-            });
-            if arr.len() != before {
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        if !dry_run {
-            let out = serde_json::to_string_pretty(&root_val)
-                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-            atomic_write_through_links(path, format!("{out}\n").as_bytes())?;
-        }
-        actions.push(format!("remove Claude Code hooks from {}", path.display()));
-    }
-    Ok(())
-}
-
-fn install_git_hook(
-    hook_path: &Path,
-    dry_run: bool,
-    actions: &mut Vec<String>,
-) -> Result<(), AppError> {
-    if hook_path.is_file() {
-        let existing = std::fs::read_to_string(hook_path)?;
-        if !existing.contains(HOOK_MARKER) {
-            actions.push(format!(
-                "skipped existing unmanaged git hook {}",
-                hook_path.display()
-            ));
-            return Ok(());
-        }
-    }
-    if !dry_run {
-        atomic_write_through_links(hook_path, PRE_COMMIT_SCRIPT.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(hook_path)?.permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(hook_path, perms)?;
-        }
-    }
-    actions.push(format!(
-        "install git pre-commit hook {}",
-        hook_path.display()
-    ));
     Ok(())
 }
 

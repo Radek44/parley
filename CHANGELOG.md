@@ -20,11 +20,13 @@ Changes since 0.7.0, which was a tag without a release.
 - **Proposals and handoffs have stricter rules**, see "Changed". A script that ratifies its own proposal or accepts another agent's handoff now stops with exit code 2.
 - **`parley release <file>` gives up only that file.** Before, it ended every claim of yours that overlapped it. Name the whole claim, its id, or use `--all` to end it.
 - **A claim that has to wait for a pool now ends with exit code 5** instead of 0, so `parley claim … && job` no longer starts the job too early. With `--strict` it isn't queued and ends with 3.
+- **Run `parley init --hooks` again** in repositories that use it, and `parley setup` once. Otherwise the older hooks and the older git check stay as they are. `parley doctor` tells you.
 
 ### Added
 
 - Releases for macOS (Apple silicon) and Linux (x86_64), and an installer that checks each download. The Linux program doesn't depend on the distribution's C library.
 - A dashboard tab for holds and shared resource pools.
+- `parley doctor` shows whether parley is on, the claim mode, the hooks of the repository and of your home folder, and the git check.
 - `SECURITY.md`, this changelog, and forms for issues.
 
 ### Changed
@@ -37,6 +39,10 @@ Changes since 0.7.0, which was a tag without a release.
 - `parley release` also takes claim ids. Over MCP, `release` without a target is refused; `release_all` releases everything.
 - Claiming a lane that isn't in `[lanes]` gives a warning when the repository defines lanes.
 - While an agent waits with `parley wait`, its session and claims don't expire.
+- `parley init --hooks` installs the same Claude Code hooks as `parley setup`. Before, it installed only those for the start and the end of a session. With both, everything still appears once.
+- Settings that parley doesn't know, for example because of a typo, give a warning. `parley init --durable` no longer writes `schema_version` and `[sync]`, which had no effect.
+- The git check is a block in `.git/hooks/pre-commit`, and your own lines around it stay. When another tool manages the hooks, `parley init --hooks` prints the line to add.
+- When you commit files that the only active agent in the folder has claimed, the git check prints a note.
 - Several Claude Code windows in the same folder count as separate agents.
 - A message that starts with names, such as `@ann please look`, goes to those agents. A reply goes to the author of the message it answers. An unknown name is refused.
 - Messages to everyone arrive oldest first. What doesn't fit in one brief comes with the next.
@@ -53,4 +59,8 @@ Changes since 0.7.0, which was a tag without a release.
 - `parley with-lock` ends only the claim it took itself, not claims the agent had before.
 - parley writes durable records only inside the repository, and `parley init` stops when one of its files is a link that leads out of it.
 - Test results sent over MCP in a form parley can't read are refused instead of dropped.
-- `parley disable` also silences the hook that runs before an edit.
+- `parley disable` also silences the hook that runs before an edit, and the git check.
+- The git check handles file names with spaces, accents and brackets, and files that were renamed.
+- The hook that runs before an edit also covers notebooks.
+- `parley enable` and `parley init` switch the hooks on in a folder without git too.
+- Removing parley's Claude Code hooks leaves other commands in the same entry alone.

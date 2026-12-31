@@ -161,7 +161,7 @@ The database is parley's own and can change between versions; use the commands o
 
 ### 4.1 `.parley/config.toml` (the repository's settings)
 
-Every key is optional, and these are the defaults, except for the examples under `[lanes]`, `[protected]` and `[[docs]]`. parley doesn't report a mistyped key or value: `enforcement = "stirct"` means `advisory`.
+Every key is optional, and these are the defaults, except for the examples under `[lanes]`, `[protected]` and `[[docs]]`. A key or value that parley doesn't know has no effect. Commands and the first brief of a session name it in a warning: with `enforcement = "stirct"`, `advisory` applies.
 
 ```toml
 [leases]
@@ -214,7 +214,7 @@ scan_secrets = true
 secret_action = "reject"   # "reject", "redact" or "warn"
 ```
 
-`project_id = "name"` at the top of the file sets the project's name; without it parley derives one from the address of the git remote. `init --durable` also writes `schema_version`, `[storage]` and `[sync]`. `schema_version` and `[sync]` have no effect.
+`project_id = "name"` at the top of the file sets the project's name; without it parley derives one from the address of the git remote. `init --durable` also writes `[storage]`. Files from earlier versions may contain `schema_version` and `[sync]`; both have no effect and can be deleted.
 
 ### 4.2 `~/.parley/config.toml` (your own settings)
 
@@ -240,7 +240,7 @@ store = "~/.local/share/parley/pools/shared-gpu.sqlite"
 capacity = 1
 ```
 
-`[storage] mode = "shared"` and `[shared_resources]` in a repository's `.parley/config.toml` are ignored, and so is a `[security]` section looser than yours. parley prints a warning that says what to set here instead. A repository's `.parley/config.toml` that is a link is ignored too, with a warning.
+`[storage] mode = "shared"` and `[shared_resources]` in a repository's `.parley/config.toml` are ignored, and so is a `[security]` section looser than yours. parley prints a warning that says what to set here instead. A repository's `.parley/config.toml` that is a link is ignored too, with a warning. In the other direction, settings such as `[claims]` or `[lanes]` only work in a repository; in your own file they give a warning too.
 
 ### 4.3 Durable records
 
@@ -264,7 +264,7 @@ Durable records are written as one YAML-frontmatter Markdown file per record und
 | `PARLEY_MCP_TOKEN` | Token for `parley mcp --http` |
 | `PARLEY_MCP_WAIT_CAP_SECS` | Longest single wait of `parley_wait` over MCP (default 50) |
 | `PARLEY_GH_BIN` | Program that `parley task sync --github` starts instead of `gh` |
-| `PARLEY_FORCE=1` | Lets one commit through the git pre-commit check in strict mode |
+| `PARLEY_FORCE=1` | Skips the git pre-commit check for one commit |
 
 parley also reads `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID`, which Claude Code sets.
 
@@ -283,7 +283,7 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | `parley enable` / `disable` | Switch parley on or off for this clone and its worktrees (`<store_dir>/enabled\|disabled`). `disable` keeps all data; hooks are silent and MCP clients don't join by themselves. |
 | `parley whoami` | Print the name parley uses for you here (`--export` prints shell variables). |
 | `parley discover` | Discover Parley-coordinated repositories near a path and across `~/.parley/registry.json` (`--all`, `--home`) without initializing new stores. |
-| `parley hook` | Silent-when-solo harness lifecycle hooks (`session-start`, `pre-edit [--file <p>] [--block]`, `pre-tool`, `stop`, `notification`, `session-end`). Exits `0` silently on solo repos. Given a Claude Code payload on stdin, `pre-edit`, `pre-tool` and `stop` reply in Claude Code's JSON hook format so the text reaches the model (see [HARNESS_INTEGRATION.md §3.1](HARNESS_INTEGRATION.md)). |
+| `parley hook` | Silent-when-solo harness lifecycle hooks (`session-start`, `pre-edit [--file <p>] [--block]`, `pre-tool`, `stop`, `notification`, `session-end`), and the check for `git commit` (`pre-commit`, exit code `3` when strict mode stops the commit). Exits `0` silently on solo repos. Given a Claude Code payload on stdin, `pre-edit`, `pre-tool` and `stop` reply in Claude Code's JSON hook format so the text reaches the model (see [HARNESS_INTEGRATION.md §3.1](HARNESS_INTEGRATION.md)). |
 | `parley brief` | Join/renew session and print 6-tier bounded brief (`--mode full\|delta`, `--since-seq`, `--max-tokens`, `--scope`, `--model`, `--task`, `--summary`, `--ack`/`--no-ack`). |
 | `parley join` | Explicit session join/heartbeat (`--observer`, `--replaces`). |
 | `parley pause` | Say that you are away for a while. Claims stay. |
@@ -306,7 +306,7 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | `parley log` | List events, without their text and without joining (`--since`, `--limit`, `--type`). |
 | `parley watch` | Live dashboard (`--interval <ms>`, `--once`, `--all` for all projects) with seven tabs: `1` Overview, `2` Board, `3` Actions, `4` Chat, `5` Proposals, `6` Activity, `7` Holds/Pools. Keys: `/` filter, `m` message, `n` note on a task (tab 2), `a` ratify (tab 5), `A` accept and `d` dismiss a handoff (tab 6), `x` clear a hold (tab 7), `q` quit. `a`, `A`, `d` and `x` ask first; `y` confirms, any other key cancels. |
 | `parley stats` | Tokens parley used, and an estimate of avoided rework that is not measured (`--all` across repos, `--since <24h\|7d\|30m\|all\|RFC3339>`, `--home`). |
-| `parley doctor` | Inspect store health, `project_id`, WAL mode, git discovery, or global harness setup (`--global`). When the store can't be written to, it reports `ok: false` with the reason in `store_error` and exits `1`. `unused_store_dir` names a leftover `.parley/local` store in a git repository. |
+| `parley doctor` | Shows the state of the store, `project_id`, whether parley is on and why, the claim mode, the Claude Code hooks (yours and the repository's), and the git check. `--global` shows what `parley setup` installed. When the store can't be written to, it reports `ok: false` with the reason in `store_error` and exits `1`. `unused_store_dir` names a leftover `.parley/local` store in a git repository. |
 | `parley upgrade` | List sessions that run an older build (`--notify` sends them a message). It doesn't download anything. |
 | `parley ingest <dir>` | Turn text files that an agent without parley drops in a folder into messages (`--watch`, `--to`, `--sender`). |
 | `parley mcp` | Start the MCP server on stdin and stdout, or with `--http <addr>` over HTTP. Each tool call can name another `workspace`. |

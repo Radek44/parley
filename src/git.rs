@@ -38,6 +38,38 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
+/// The folder `core.hooksPath` names, if it is set.
+pub fn configured_hooks_dir(worktree_root: &Path) -> Option<PathBuf> {
+    let set = run_git(
+        worktree_root,
+        &["config", "--type=path", "--get", "core.hooksPath"],
+    )?;
+    Some(worktree_root.join(set))
+}
+
+/// The files the next commit adds, changes or deletes, relative to the root of the repository.
+/// A renamed file counts under both names.
+pub fn staged_files(worktree_root: &Path) -> std::io::Result<Vec<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(worktree_root)
+        .args(["-c", "diff.relative=false", "diff", "--cached"])
+        .args(["--name-only", "--no-renames", "--no-ext-diff", "-z"])
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "git diff --cached failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect())
+}
+
 /// Normalizes SSH, SCP-style, or HTTPS git remote URLs into lowercase `host/org/repo`
 /// so sibling clones using different protocols share the exact same canonical identity.
 pub fn normalize_origin_url(raw: &str) -> Option<String> {
