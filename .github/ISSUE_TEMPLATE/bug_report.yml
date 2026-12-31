@@ -1,0 +1,52 @@
+name: Something doesn't work
+description: Report a bug in parley
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Is it a security problem? Please don't describe it here. [SECURITY.md](https://github.com/Radek44/parley/blob/main/SECURITY.md) says how to report it privately.
+
+        **Everyone can read this issue.** `parley doctor`, `parley status` and `parley log` can print private paths, names and messages. Remove them before you paste.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to see it
+      description: The commands you or the agent ran, best in a new, empty repository.
+      placeholder: |
+        1. parley init
+        2. parley --agent ann claim "src/**"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `parley --version`
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system
+      placeholder: macOS 26 on Apple silicon, Ubuntu 24.04, Windows with WSL
+    validations:
+      required: true
+  - type: input
+    id: agents
+    attributes:
+      label: Agents
+      description: Which ones, and their versions if you know them
+      placeholder: Claude Code 2.1.341, Codex 0.163.0
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: Error messages, or `parley doctor`, without anything private
+      render: text

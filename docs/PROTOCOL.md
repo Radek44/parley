@@ -1,40 +1,51 @@
-# `parley` Protocol & Schema Specification
+# `parley` reference
 
-This document specifies the data formats, SQLite schema, durable Markdown formats, `parley` CLI contract, and stdio MCP tool schemas.
+Commands, settings, file formats, database tables and MCP tools. For an introduction, start with the [README](../README.md).
+
+1. [Ids, times and targets](#1-ids-times-and-targets)
+2. [JSON formats](#2-json-formats)
+3. [SQLite schema](#3-sqlite-schema-statedb)
+4. [Settings and durable files](#4-settings-and-durable-files)
+5. [Commands](#5-commands)
+6. [MCP server](#6-mcp-server-parley-mcp)
 
 ---
 
-## 1. Identifier, Timestamp & Target Conventions
+## 1. Ids, times and targets
 
 - **Record IDs**: Crockford Base32 **ULIDs** (`01JF9X3M8Q7V4K2P9Z8N6R1W0T`).
-- **Agent IDs**: Lowercase slug resolved from `--agent`, `PARLEY_AGENT_ID`, persisted identity, or `<harness>-<worktree_slug>-<short_hash>`. A further Claude Code window in the same checkout adds a suffix (see `docs/HARNESS_INTEGRATION.md` §1.1).
+- **Agent IDs**: What `--agent` or `PARLEY_AGENT_ID` says, otherwise a name that parley picks and remembers, such as `codex-my-repo-f90e`. [HARNESS_INTEGRATION.md §1](HARNESS_INTEGRATION.md#1-agent-identity--session-continuity) has the full rule.
 - **Timestamps**: RFC 3339 / ISO-8601 UTC (`2026-12-02T08:00:00Z`).
 - **Claim Targets**:
   - Repo-relative POSIX paths/globs (`src/auth/**`, `src/auth/jwt.ts`) — `..` traversal rejected.
   - Named lanes (`lane:<slug>`) — expanded using `[lanes]` in `.parley/config.toml`.
   - Virtual resources (`resource:<slug>`) — exact-match exclusive/shared locks (e.g., `resource:full-gate`).
+  - Actions (`action:<name>`), for something only one agent should do, such as `action:deploy`. The name has no further colon.
+- **Recipients**: `@agent` for one agent, `#topic` for a topic, `#all` for everyone. All agents can read all messages; a direct message is only listed first for its recipient.
 
 ---
 
-## 2. Canonical JSON Schemas
+## 2. JSON formats
+
+Examples of the main records. `--format json` prints the same fields.
 
 ### 2.1 `Task` (`kind`: `"task"` | `"request"`)
 
 ```json
 {
-  "id": "REQ-HORN-01",
+  "id": "REQ-RATE-01",
   "kind": "request",
-  "title": "Add low ship's horn SFX for sea Edge tow",
+  "title": "Return 429 when a client sends too many requests",
   "status": "open",
-  "owner": "src/audio",
-  "scope": ["src/audio/**"],
-  "repro_cmd": "tools/run.sh 120 -- --setup=skiff_edge --player",
+  "owner": "ben",
+  "scope": ["src/api/**"],
+  "repro_cmd": "cargo test rate_limit",
   "depends_on": [],
-  "acceptance": "Horn plays when lanterns tow the hero home",
-  "doc_refs": ["docs/AUDIO.md#SFX"],
+  "acceptance": "The 101st request in a minute gets status 429",
+  "doc_refs": ["docs/API.md#Limits"],
   "durable": true,
   "updated_at": "2026-12-02T08:00:00Z",
-  "updated_by": "codex-coast-a1b2"
+  "updated_by": "codex-shop-a1b2"
 }
 ```
 
@@ -43,13 +54,13 @@ This document specifies the data formats, SQLite schema, durable Markdown format
 ```json
 {
   "id": "01JF9X5A1B2C3D4E5F6G7H8J9K",
-  "key": "save.live",
-  "statement": "Never run plain `godot --path .`; always pass `--setup=` or `--smoke`.",
+  "key": "db.migrations",
+  "statement": "Never edit a migration that is already on main; add a new one.",
   "scope": [],
   "evidence": null,
-  "doc_refs": ["docs/DEV.md#Run"],
+  "doc_refs": ["docs/DEV.md#Database"],
   "pinned": true,
-  "author": "claude-orch",
+  "author": "ann",
   "supersedes_id": null,
   "superseded_by": null,
   "durable": true,
@@ -63,11 +74,11 @@ This document specifies the data formats, SQLite schema, durable Markdown format
 {
   "seq": 45,
   "id": "01JF9X60000000000000000001",
-  "from": "codex-wt1-f90e",
-  "to": ["@claude-rev", "#render"],
+  "from": "codex-shop-f90e",
+  "to": ["@ann", "#auth"],
   "kind": "question",
-  "body": "Split voxel_actor.gdshader or bump global buffer_size?",
-  "refs": ["src/render/shaders/voxel.gdshader"],
+  "body": "Keep refresh tokens in the database or in Redis?",
+  "refs": ["src/auth/tokens.rs"],
   "thread_id": "prop-01jf9x8a",
   "reply_to": null,
   "created_at": "2026-12-02T08:01:00Z"
@@ -79,15 +90,15 @@ This document specifies the data formats, SQLite schema, durable Markdown format
 ```json
 {
   "id": "01JF9X8A1B2C3D4E5F6G7H8J9K",
-  "key": "render.fx_status",
-  "title": "Split voxel_actor.gdshader for fx_status",
-  "body": "Keep static terrain on voxel.gdshader and move instance uniform vec4 fx_status to voxel_actor.gdshader.",
-  "author": "codex-wt1-f90e",
+  "key": "auth.refresh_store",
+  "title": "Keep refresh tokens in the database",
+  "body": "Store them in the table refresh_tokens, so that revoking works without a second service.",
+  "author": "codex-shop-f90e",
   "thread_id": "prop-01jf9x8a1b",
-  "scope": ["src/render/shaders/voxel.gdshader", "project.godot"],
-  "doc_refs": ["docs/RENDER.md#Shaders"],
+  "scope": ["src/auth/**", "migrations/**"],
+  "doc_refs": ["docs/AUTH.md#Tokens"],
   "votes": [
-    { "agent_id": "codex-wt1-f90e", "stance": "agree", "note": "author", "ts": "2026-12-02T08:01:00Z" }
+    { "agent_id": "codex-shop-f90e", "stance": "agree", "note": "author", "ts": "2026-12-02T08:01:00Z" }
   ],
   "round": 1,
   "max_rounds": 3,
@@ -104,11 +115,11 @@ This document specifies the data formats, SQLite schema, durable Markdown format
 
 ### 2.5 `BriefResponse`
 
-Includes `agent_id`, `mode`, `cursor`, `next_cursor`, `estimated_tokens`, `truncated`, `omitted`, `conflicts`, `pinned_facts`, `pinned_unchanged`, `open_proposals`, `peers`, `unread_messages`, `pending_handoffs`, `incoming_requests`, `tasks`, `facts`, `relevant_docs`, and `reality_warnings` (kinds: `unclaimed_dirty`, `foreign_dirty`, `stale_evidence`, `branch_changed`, `shared_worktree`).
+Includes `agent_id`, `mode`, `cursor`, `next_cursor`, `estimated_tokens`, `truncated`, `omitted`, `conflicts`, `pinned_facts`, `pinned_unchanged`, `open_proposals`, `peers`, `unread_messages`, `pending_handoffs`, `incoming_requests`, `tasks`, `facts`, `relevant_docs`, and `reality_warnings` (kinds: `unclaimed_dirty`, `foreign_dirty`, `stale_evidence`, `branch_changed`, `shared_worktree`, `claim_expired`, `peer_claim_expired`, `orphan_handoffs`, `stale_cursor`, `config_warning`, `parley_upgraded`).
 
 Live enablement uses marker files `<store_dir>/enabled` or `<store_dir>/disabled`, and branch transitions emit `session.branch_changed` events.
 
----
+#### Delta briefs
 
 Delta briefs (`mode: "delta"` after the first brief of a session) carry what changed:
 
@@ -125,9 +136,9 @@ In every brief an item appears once:
 - A release request is carried by its own section while it is pending; the message that announced it is not repeated and asks nothing once the request is accepted, declined or expired.
 - A path the caller carved out of its own claim (`--accept-release`, `--release-part`) is not reported as a conflict when a peer then claims it.
 
-## 3. SQLite Schema (`state.db`)
+## 3. SQLite schema (`state.db`)
 
-Core tables:
+The database is parley's own and can change between versions; use the commands or MCP to read it. This is a summary of the main tables and columns:
 - `meta(key, value)`
 - `events(seq, id, ts, actor, type, entity_id, payload)`
 - `sessions(agent_id, harness, model, worktree, branch, task_id, status, summary, joined_at, last_seen_at, lease_expires_at)`
@@ -141,38 +152,44 @@ Core tables:
 - `hook_marks(agent_id, surface, shown_seq, fingerprint, updated_at)` — what a harness hook already showed an agent; never advances `cursors`
 - `durable_ingest(rel_path, sha256, ingested_at)`
 - `telemetry(id, ts, agent_id, harness, surface, op, request_tokens, response_tokens, unbounded_tokens, saved_tokens_exact, outcome, signals_json)`
+- For tasks, claims and actions: `task_notes`, `claim_release_requests`, `resource_queues`, `actions`, `holds`
+- For reading and bookkeeping: `message_reads`, `message_acks`, `ingested_files`, `mcp_servers`
 
 ---
 
-## 4. Durable File Formats (`<repo-root>/.parley/`)
+## 4. Settings and durable files
 
-### 4.1 `.parley/config.toml`
+### 4.1 `.parley/config.toml` (the repository's settings)
+
+Every key is optional, and these are the defaults, except for the examples under `[lanes]`, `[protected]` and `[[docs]]`. parley doesn't report a mistyped key or value: `enforcement = "stirct"` means `advisory`.
 
 ```toml
-schema_version = 2
-
 [leases]
 session_ttl_seconds = 1200
 claim_ttl_seconds = 1200
 stale_grace_seconds = 600
+handoff_ttl_seconds = 86400          # A handoff nobody accepts expires after a day
+external_expiry_advisory_hours = 24  # How long to mention an expired `--held-by` claim (0 = never)
 
 [brief]
 default_max_tokens = 900
 delta_max_tokens = 300
 git_cache_ttl_seconds = 5
+initial_broadcast_limit = 3   # Older messages to everyone in an agent's first brief (0 = none)
+initial_broadcast_hours = 24  # How old they may be (0 = any age)
 
 [claims]
-enforcement = "advisory"
+enforcement = "advisory"   # or "strict": refuse overlapping claims
 
 [proposals]
 default_max_rounds = 3
 
 [lanes]
-quest-data = ["src/rpg/data/**"]
+billing = ["src/billing/**", "tests/billing/**"]
 
 [protected]
-globs = ["src/render/shaders/voxel.gdshader", "project.godot"]
-note = "Orchestrator hotspot — coordinate or open a proposal before editing"
+globs = ["Cargo.toml", "migrations/**"]
+note = "Ask the others before you edit"
 
 [[docs]]
 path = "docs/DEV.md"
@@ -196,6 +213,8 @@ tokens_per_proposal = 1200
 scan_secrets = true
 secret_action = "reject"   # "reject", "redact" or "warn"
 ```
+
+`project_id = "name"` at the top of the file sets the project's name; without it parley derives one from the address of the git remote. `init --durable` also writes `schema_version`, `[storage]` and `[sync]`. `schema_version` and `[sync]` have no effect.
 
 ### 4.2 `~/.parley/config.toml` (your own settings)
 
@@ -231,9 +250,29 @@ Durable records are written as one YAML-frontmatter Markdown file per record und
 - `.parley/proposals/<ulid>.md`
 - `.parley/handoffs/<ulid>.md`
 
+`<slug>` is the key or id in lower case with other characters turned into `-`.
+
+### 4.4 Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `PARLEY_AGENT_ID` | Name of the agent, like `--agent` |
+| `PARLEY_HARNESS` | Program the agent runs in, like `--harness` |
+| `PARLEY_DIR` | Folder of the live store, like `--store` |
+| `PARLEY_PROJECT` | Name of the project |
+| `PARLEY_HOME` | Home folder to use for `~/.parley` |
+| `PARLEY_MCP_TOKEN` | Token for `parley mcp --http` |
+| `PARLEY_MCP_WAIT_CAP_SECS` | Longest single wait of `parley_wait` over MCP (default 50) |
+| `PARLEY_GH_BIN` | Program that `parley task sync --github` starts instead of `gh` |
+| `PARLEY_FORCE=1` | Lets one commit through the git pre-commit check in strict mode |
+
+parley also reads `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID`, which Claude Code sets.
+
 ---
 
-## 5. CLI Specification (`parley`)
+## 5. Commands
+
+This table is a summary. `parley <command> --help` lists every option.
 
 Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <name>`.
 
@@ -241,40 +280,51 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 |---|---|
 | `parley setup` | Global one-command installer into Antigravity, Codex, Claude Code, and Cursor (`--claude`, `--codex`, `--antigravity`, `--cursor`, `--no-global-rules`, `--no-global-hooks`, `--dry-run`, `--uninstall`). |
 | `parley init` | Bootstrap per-repo store, `AGENTS.md`/`CLAUDE.md`, `.mcp.json`, `--durable`, `--hooks`, `--skill`, `--dry-run`, `--uninstall`, `--purge`. |
-| `parley enable` / `disable` | Mark repo enabled or opted out of MCP/hook auto-join across all worktrees (`<store_dir>/enabled\|disabled`). |
+| `parley enable` / `disable` | Switch parley on or off for this clone and its worktrees (`<store_dir>/enabled\|disabled`). `disable` keeps all data; hooks are silent and MCP clients don't join by themselves. |
+| `parley whoami` | Print the name parley uses for you here (`--export` prints shell variables). |
 | `parley discover` | Discover Parley-coordinated repositories near a path and across `~/.parley/registry.json` (`--all`, `--home`) without initializing new stores. |
 | `parley hook` | Silent-when-solo harness lifecycle hooks (`session-start`, `pre-edit [--file <p>] [--block]`, `pre-tool`, `stop`, `notification`, `session-end`). Exits `0` silently on solo repos. Given a Claude Code payload on stdin, `pre-edit`, `pre-tool` and `stop` reply in Claude Code's JSON hook format so the text reaches the model (see [HARNESS_INTEGRATION.md §3.1](HARNESS_INTEGRATION.md)). |
 | `parley brief` | Join/renew session and print 6-tier bounded brief (`--mode full\|delta`, `--since-seq`, `--max-tokens`, `--scope`, `--model`, `--task`, `--summary`, `--ack`/`--no-ack`). |
-| `parley join` | Explicit session join/heartbeat. |
-| `parley claim <target>...` | Acquire/check claims for globs, `lane:<slug>`, or `resource:<slug>` (`--mode`, `--intent`, `--ttl`, `--force`, `--strict`, `--check-only`). |
-| `parley release [<target>...\|--all]` | Release claims. |
-| `parley task <add\|update\|list>` | Manage tasks and cross-lane requests (`--kind task\|request`, `--scope`, `--repro-cmd`, `--doc-ref`, `--durable`). |
-| `parley fact <key> <statement>` | Record/supersede fact (`--scope`, `--pinned`, `--doc-ref`, `--evidence-cmd`, `--commit`, `--passed`, `--durable`). |
-| `parley msg <body...>` | Send targeted/threaded message (`--to`, `--kind`, `--ref`, `--thread`, `--reply-to`, `--answers`). Without `--to` it goes to the agents named at the start of the text (`@bob, @carol: …`), otherwise to the author of the message it answers, otherwise to everyone. An unknown name is refused; `--to "#all"` sends to everyone regardless of the text. |
-| `parley propose <create\|vote\|list>` | Open proposal (`--key`, `--title`, `--body`, `--max-rounds`, `--durable`) or vote (`--stance agree\|counter\|object`, `--note`, `--escalate`, `--ratify`). |
-| `parley wait` | Block up to `--timeout` seconds for thread/direct messages, proposal updates, `--watch-glob` claim releases, or `--on-handoff` arrivals. |
-| `parley handoff <create\|accept\|dismiss\|list>` | Structured baton handoffs (creating supersedes prior pending handoffs for the same sender/task; `--to`, `--task`, `--summary`, `--changed-file`, `--verified-cmd`, `--verified-exit`, `--remaining`, `--risk`, `--durable`). Without `--verified-exit` the exit code is stored as `null`, meaning not reported. |
-| `parley with-lock <target>... -- <cmd...>` | Acquire an exclusive strict lock over target(s), run the command, and always release the lock on exit. |
+| `parley join` | Explicit session join/heartbeat (`--observer`, `--replaces`). |
+| `parley pause` | Say that you are away for a while. Claims stay. |
+| `parley claim <target>...` | Claim files, `lane:<slug>`, `resource:<slug>` or `action:<name>` (`--mode`, `--intent`, `--ttl`, `--strict`, `--force --reason`, `--check-only`, `--list`, `--mine`). By default an overlapping claim is granted, with a warning and exit code `0`, also with `--check-only`; add `--strict` when a script has to stop. `--request-release`, `--accept-release`, `--decline-release` and `--release-part` hand over part of a claim. `--capacity <n>` makes a resource available `n` times. |
+| `parley release [<target>...\|--all]` | Release claims. A path releases every claim of yours that overlaps it, as a whole; to give up only part of a claim, use `claim --release-part`. |
+| `parley task <add\|update\|list\|note\|upsert\|sync>` | Manage tasks and cross-lane requests (`--kind task\|request`, `--scope`, `--repro-cmd`, `--doc-ref`, `--durable`). `upsert --file` reads JSON lines: a line with an invalid value is counted as failed, the others are saved. `sync --github` updates tasks that have a pull request URL through `gh`. |
+| `parley board` | Tasks by status (`--mine`, `--owner`, `--since`, `--all`, `--out <file>`). |
+| `parley fact <key> <statement>` | Record/supersede fact, or several with `--file` (`--scope`, `--pinned`, `--doc-ref`, `--evidence-cmd`, `--commit`, `--passed`, `--durable`). |
+| `parley msg <body...>` | Send targeted/threaded message (`--to`, `--kind`, `--ref`, `--thread`, `--reply-to`, `--answers`, `--corrects`, `--retracts`). Without `--to` it goes to the agents named at the start of the text (`@bob, @carol: …`), otherwise to the author of the message it answers, otherwise to everyone. An unknown name is refused; `--to "#all"` sends to everyone regardless of the text. |
+| `parley ack <seq>...` | Mark questions or requests as dealt with. |
+| `parley propose <create\|vote\|list>` | Open proposal (`--key`, `--title`, `--body`, `--max-rounds`, `--durable`) or vote (`--stance agree\|counter\|object`, `--note`, `--escalate`, `--ratify`). A proposal stays open until someone ratifies it. |
+| `parley wait` | Block up to `--timeout` seconds (default 30, exit code `0` also when nothing came) for thread/direct messages, proposal updates, `--watch-glob` claim releases, or `--on-handoff` arrivals. |
+| `parley handoff <create\|amend\|accept\|dismiss\|list>` | Structured baton handoffs (creating supersedes prior pending handoffs for the same sender/task; `--to`, `--task`, `--summary`, `--changed-file`, `--verified-cmd`, `--verified-exit`, `--remaining`, `--risk`, `--durable`). Without `--verified-exit` the exit code is stored as `null`, meaning not reported. With several `--verified-cmd`, one `--verified-exit` counts for all of them. |
+| `parley with-lock <target>... -- <cmd...>` | Acquire an exclusive strict lock over target(s), run the command, and release the lock when it ends. Refused at once with exit code `3` when someone else holds the target; otherwise it ends with the command's own exit code. The command line is recorded and shown to the others unless you give `--intent`. |
+| `parley act <kind> <target>` | Note something done outside the repository, such as `parley act pr-merge pr:42` (`--planned`, `--sha`, `--note`, `--list`). |
+| `parley hold <target>` | Ask everyone not to act on a lane, task or pull request (`--reason`, `--until`, `--release`, `--list`). `parley act` then refuses, unless `--override-hold` is given. |
 | `parley promote <id>` | Export a live fact, task, handoff, or proposal to `.parley/`. |
-| `parley leave` | Leave session cleanly and release active claims. |
-| `parley status` | Full diagnostic view for humans. |
-| `parley watch` | Live 5-tab terminal UI (`--interval <ms>`, `--once`, `--all` multi-repo discovery lobby) to monitor peers, conversations, proposals (with `a` human ratify shortcut), tasks/requests, handoffs, and events. |
-| `parley stats` | Token spend (negative overhead) and positive coordination impact summary (`--all` across repos, `--since <24h\|7d\|30m\|all\|RFC3339>`, `--home`). |
+| `parley leave` | Leave session cleanly and release active claims (`--keep-claims`, `--final`; `--task`, `--status` and `--note` update a task on the way). |
+| `parley status` | Everything in the store, for humans. The output can contain private paths and messages. |
+| `parley log` | List events, without their text and without joining (`--since`, `--limit`, `--type`). |
+| `parley watch` | Live dashboard (`--interval <ms>`, `--once`, `--all` for all projects) with seven tabs: `1` Overview, `2` Board, `3` Actions, `4` Chat, `5` Proposals, `6` Activity, `7` Holds/Pools. Keys: `/` filter, `m` message, `n` note on a task (tab 2), `a` ratify (tab 5), `A` accept and `d` dismiss a handoff (tab 6), `x` clear a hold (tab 7), `q` quit. Keys act at once, without a question. |
+| `parley stats` | Tokens parley used, and an estimate of avoided rework that is not measured (`--all` across repos, `--since <24h\|7d\|30m\|all\|RFC3339>`, `--home`). |
 | `parley doctor` | Inspect store health, `project_id`, WAL mode, git discovery, or global harness setup (`--global`). When the store can't be written to, it reports `ok: false` with the reason in `store_error` and exits `1`. `unused_store_dir` names a leftover `.parley/local` store in a git repository. |
-| `parley mcp` | Start synchronous JSON-RPC 2.0 stdio MCP server with dynamic per-call `workspace` routing. |
+| `parley upgrade` | List sessions that run an older build (`--notify` sends them a message). It doesn't download anything. |
+| `parley ingest <dir>` | Turn text files that an agent without parley drops in a folder into messages (`--watch`, `--to`, `--sender`). |
+| `parley mcp` | Start the MCP server on stdin and stdout, or with `--http <addr>` over HTTP. Each tool call can name another `workspace`. |
 
 ### Exit Codes
 
 `0` success · `1` operational/I/O error · `2` invalid input · `3` strict claim conflict · `4` secret rejected.
 
+With `--format json` errors are printed to stdout, otherwise to stderr. A `resource:` claim on a full pool answers `queued` with exit code `0` although it isn't held yet, so read the answer before you go on. `git commit` ends with `1` when the pre-commit check refuses, because git doesn't pass on the hook's code.
+
 ---
 
-## 6. Stdio MCP Server (`parley mcp`)
+## 6. MCP server (`parley mcp`)
 
 - **`initialize` Auto-Discovery**: Reads `params.clientInfo.name` to infer harness identity (`claude-code`, `codex`, `antigravity`, `cursor`) when `--harness` is omitted. On `parley enable`d repos, auto-joins the session and returns dynamic `result.instructions` listing the assigned `agent_id`, active peers, and any active child repos. Outside git repos (or when `cwd == /`), checks `~/.parley/registry.json` + depth-1 child repos and returns `result.instructions` naming active nearby repos without creating any `.parley` directory. On unenabled/solo repos with no active neighbors, returns no `instructions` and creates no session.
 
-Exposes **12 tools** and **4 read-only resources**:
-- **Tools**: `parley_brief`, `parley_claim`, `parley_task`, `parley_fact`, `parley_message`, `parley_propose`, `parley_wait`, `parley_handoff`, `parley_board`, `parley_act`, `parley_leave`, `parley_discover`.
+Exposes **13 tools** and **4 read-only resources**:
+- **Tools**: `parley_brief`, `parley_claim`, `parley_task`, `parley_fact`, `parley_message`, `parley_propose`, `parley_wait`, `parley_handoff`, `parley_board`, `parley_act`, `parley_hold`, `parley_leave`, `parley_discover`.
 - **Resources**: `parley://brief`, `parley://peers`, `parley://messages/unread`, `parley://proposals/open`.
 
 ### 6.1 Tool Result Format
@@ -300,10 +350,10 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - `parley_message` without `to` picks its recipients like `parley msg` does.
 - `parley_handoff` takes `verified` as a list of commands, each as text or as `{"command", "exit_code"?, "commit"?}`. A missing `exit_code` is stored as `null` (not reported). Anything it cannot read, unknown fields included, is refused instead of dropped.
 - Messages that do not fit into a brief stay unread: the read position stops before the first one, and the next brief continues there. Messages to everyone arrive oldest first.
-- `parley_claim` with `action: "release"` and `claim_id` releases that one claim of the caller; its other claims stay, including ones that overlap it.
+- `parley_claim` with `action: "release"` needs `globs` or `claim_id`; `release_all` releases everything. With `claim_id` it releases that one claim of the caller; its other claims stay, including ones that overlap it.
 - A proposal waiting for the caller's vote is never omitted from a brief for budget.
 - `parley_message` with `answers` or `reply_to` naming a task id records the id in `refs` instead of failing.
-- Looking at existing claims and saving the new one is one locked step. When several agents ask at the same moment, one gets the claim without a conflict and each of the others sees it (or is refused under `--strict`); claims with `--capacity` never get more seats than that, and wait in the order they asked.
+- Looking at existing claims and saving the new one is one locked step. When several agents ask at the same moment, one gets the claim without a conflict and each of the others sees it (or is refused under `--strict`); claims with `--capacity` never get more seats than that. The others are queued and get a message when a place is free; it goes to whoever claims next, not to the first in the queue.
 - A claim granted over a live exclusive claim answers `CONTESTED claim …` instead of `ok claim …`, and the first owner receives one direct `warning` message naming the overlap. Renewals do not repeat it.
 - A proposal the caller has not voted on carries its text (`body`, up to 600 characters) in the brief.
 - The inbox hint names open requests (`1 open request(s) for you: R-1`) and open proposals awaiting the caller's vote, and gives the matching next step.
@@ -313,12 +363,12 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - When the two owners of a contested claim work in different worktrees, the warning and the claim result add that the edits will meet in a git merge and advise taking turns.
 - The "your ended claim was claimed" warning is sent for a claim that expired or was taken, not for one its owner released (`release`, `leave`, the end of `with-lock`).
 - A vote accepts everyday words for the three stances: `yes`, `approve`, `accept`, `support`, `ok`, `+1` for `agree`; `disagree`, `reject`, `no`, `oppose`, `against`, `-1` for `object`; `amend`, `alternative`, `counterproposal` for `counter`. A proposal that escalates on its last round keeps `round` equal to `max_rounds`.
-- `initialize.instructions` ends with a one-line list of the parameters of the four most used tools.
+- `initialize.instructions` contains a one-line list of the parameters of the four most used tools.
 - Resources with `mimeType: application/json` return compact JSON.
 
 ### 6.2 HTTP Transport (`parley mcp --http <addr>`)
 
-The same tools and resources are served as JSON-RPC 2.0 over HTTP/1.1: `POST /mcp` (or `/`) for requests, `GET /health` for a liveness probe. Responses are JSON only (no SSE). The `Origin` and `Host` checks run on every request before routing, including `GET /health`; the bearer check runs after routing, on `POST /mcp` and `POST /`:
+The same tools and resources are served as JSON-RPC 2.0 over HTTP/1.1: `POST /mcp` (or `/`) for requests, `GET /health` for a liveness probe. `/health` answers without a token and shows parley's version and build. Responses are JSON only (no SSE). The `Origin` and `Host` checks run on every request before routing, including `GET /health`; the bearer check runs after routing, on `POST /mcp` and `POST /`:
 
 | Check | Applies | Failure |
 |---|---|---|
@@ -326,6 +376,8 @@ The same tools and resources are served as JSON-RPC 2.0 over HTTP/1.1: `POST /mc
 | Every `Host` header names a loopback host (port optional). A request with no `Host` passes. | Only when no `--auth-token` / `PARLEY_MCP_TOKEN` is set | `403 {"error":"host not allowed"}` |
 | `Authorization: Bearer <token>` matches (constant-time). | `POST` only, when a token is set | `401 {"error":"unauthorized"}` |
 
+- Set the token in `PARLEY_MCP_TOKEN` instead of using `--auth-token`, so that it doesn't show in the list of processes. An empty value counts as no token.
+- The connection isn't encrypted. Whoever has the token can act as any agent.
 - Binding to a non-loopback address without a token is refused at startup.
 - The `Host` check hardens a tokenless loopback server: it refuses DNS-rebinding requests and requests that a tunnel or reverse proxy forwards under its public hostname. It does not stop a proxy configured to rewrite `Host` to `localhost`, so it is not access control. Any client that is not on the same machine needs a token.
 - Without a token, non-loopback names that still reach the machine (`host.docker.internal`, an `/etc/hosts` alias) are refused too. Containers and VMs that call the host need a token.

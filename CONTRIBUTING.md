@@ -1,31 +1,41 @@
-# Contributing to Parley
+# Contributing to parley
 
-Thank you for your interest in contributing to Parley!
+Thank you for helping. For anything larger than a small fix, please open an issue first, so that we can agree on the direction.
 
-## Development Setup
+## Build and test
 
-1. Install the Rust toolchain (`cargo`, `rustc`, `rustfmt`, `clippy`).
-2. Clone the repository and build:
-   ```sh
-   cargo build
-   ```
-3. Run the test suite and linter before opening a pull request:
-   ```sh
-   cargo fmt --all -- --check
-   cargo clippy --all-targets -- -D warnings
-   cargo test
-   ```
+You need git, a C compiler and a current stable [Rust toolchain](https://rustup.rs) with `rustfmt` and `clippy`.
 
-## Workflow
+```sh
+cargo build
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
 
-1. Create a feature branch from `main` (for example, `feat/my-change` or `fix/my-bug`).
-2. Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`).
-3. Include unit or integration tests for new coordination rules, CLI flags, or MCP handlers.
-4. Keep documentation (`README.md`, `docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`) aligned with behavior changes.
-5. Open a pull request against `main`.
+**Try your build without touching your own setup.** `setup` changes files in your home folder, and other commands add to `~/.parley`. Give your build another home folder, and use a new, empty repository:
 
-## Reporting Issues
+```sh
+export PARLEY_BUILD="$PWD/target/debug/parley"
+export TRY="$(mktemp -d)"
+git init "$TRY/repo"
+cd "$TRY/repo"
+HOME="$TRY" "$PARLEY_BUILD" init
+HOME="$TRY" "$PARLEY_BUILD" doctor
+```
 
-Please include:
-- Your OS, Rust version, and agent harness (Claude Code, Codex, Antigravity, Cursor, etc.).
-- Steps to reproduce or relevant output from `parley doctor` / `parley status`.
+This repository uses parley itself. `AGENTS.md`, `CLAUDE.md`, `.mcp.json` and `.claude/settings.json` contain its entries. If you don't have parley installed, you can ignore them and any message that the command `parley` is missing.
+
+## Send a change
+
+1. Create a branch from `main`, for example `fix/my-bug`.
+2. Add a test for new behavior.
+3. Update the docs if behavior changes: `README.md`, `docs/PROTOCOL.md`, `docs/HARNESS_INTEGRATION.md` or `docs/ARCHITECTURE.md`, and `CHANGELOG.md` under "Unreleased".
+4. Write commit messages as [Conventional Commits](https://www.conventionalcommits.org/), such as `fix: ...` or `docs: ...`.
+5. Open a pull request against `main`. The checks have to pass on Linux and macOS.
+
+## Report a problem
+
+Use the [issue forms](https://github.com/Radek44/parley/issues/new/choose). Issues are public: `parley doctor`, `parley status` and `parley log` can print private paths and messages, so remove those first.
+
+For security problems, see [SECURITY.md](SECURITY.md).

@@ -2,339 +2,185 @@
   <img src="assets/parley-logo.png" alt="parley logo" width="140" height="140" />
 </p>
 
-# `parley`
+# parley
 
-**Local-first, harness-agnostic coordination for independent AI coding agents.**
+**Lets the AI coding agents in your repository see what the others are doing.**
 
-`parley` gives agents running across **Claude Code**, **Codex**, **Antigravity**, **Cursor**, **Gemini CLI**, and shell automation a shared, deterministic coordination plane over the same repository—without a central orchestrator, daemon, cloud service, or LLM-in-the-loop middleware.
+When several agents work on the same code, they don't know about each other. Two of them rewrite the same file, run the test suite at the same moment, or decide the same question differently.
 
----
+parley gives them a shared notebook. Before an agent edits, it says which files it is working on. It can ask another agent a question, record a decision, and hand over unfinished work. The next agent reads all of that in one short summary instead of working it out again.
 
-## Why `parley` Exists
+It is one program for macOS and Linux, with a command line, an [MCP](https://modelcontextprotocol.io) server and a terminal dashboard. The notes are kept in a SQLite file in your repository's `.git` folder, so all git worktrees of that repository share them. There is no account, no cloud service and no background process, and parley doesn't call an AI model.
 
-When multiple agents or terminals work on the same codebase across harnesses, models, or `git worktree`s:
+`parley setup` connects Claude Code, Codex, Cursor and Antigravity. Any other MCP client can run `parley mcp`, and any agent with a shell can use the commands.
 
-- **Blind starts waste tokens**: Every session re-reads files and `git log` to figure out what peers changed or decided.
-- **Silent collisions break builds**: Two agents edit the same hotspot or run mutually exclusive build/test gates simultaneously.
-- **Flat handoff files bloat**: Shared `handoff.md` files grow monotonically while urgent warnings, blocked prompts, and active claims get buried.
-- **Disagreements and questions vanish**: Cross-lane requests, open questions, and architectural proposals lack structured tracking or escalation.
+## What it looks like
 
-`parley` solves this with SQLite + WAL coordination shared automatically across all local git worktrees, exposed identically via the **`parley` CLI**, **stdio MCP**, and an optional **HTTP JSON-RPC MCP** server (`parley mcp --http`).
+Ann claims a folder. Ben then claims a file in it, and both are told:
 
----
-
-## How `parley` Works
-
-### 1. System & Hybrid Storage Topology
-
-All harnesses connect through the same `parley` core engine. Ephemeral live state stays untracked inside the repository's shared git common directory (never dirtying `git status`), while finalized decisions, tasks, proposals, and handoffs can be promoted into conflict-free one-file-per-record Markdown under `.parley/`.
-
-```mermaid
-flowchart TB
-    subgraph Clients["Independent Agent Harnesses"]
-        CC["Claude Code (MCP + Lifecycle Hooks)"]
-        CX["Codex CLI (MCP + CLI)"]
-        AG["Antigravity (MCP + Skill)"]
-        RM["Remote or Sandboxed Agent (HTTP MCP)"]
-        FO["File-Only Agent (parley ingest)"]
-    end
-
-    subgraph Core["parley Single Rust Binary"]
-        CLI["CLI Surface (parley ...)"]
-        MCP["MCP Servers (stdio JSON-RPC + HTTP POST /mcp)"]
-        HOOKS["Silent-When-Solo Hooks (pre-edit, pre-tool, notification)"]
-        TUI["Human Monitor & Telemetry (parley watch, stats, discover)"]
-        ENG["Core Engine (Claims, Leases, Brief, Sync)"]
-    end
-
-    subgraph Storage["Hybrid Coordination Storage"]
-        DB["Live Shared Store: $(git-common-dir)/parley/state.db (SQLite WAL)"]
-        DUR["Durable Git-Tracked Tier: .parley/{decisions,tasks,proposals,handoffs}/*.md"]
-        REG["Cross-Repo Discovery Registry: ~/.parley/registry.json"]
-    end
-
-    CC -->|"stdio MCP + hooks"| MCP
-    CC --> HOOKS
-    CX -->|"stdio MCP + CLI"| MCP
-    CX --> CLI
-    AG -->|"stdio MCP"| MCP
-    RM -->|"POST /mcp + Bearer Auth"| MCP
-    FO -->|"Markdown drops -> messages"| CLI
-
-    CLI --> ENG
-    MCP --> ENG
-    HOOKS --> ENG
-    TUI --> ENG
-    ENG --> DB
-    ENG -->|"touch project heartbeat"| REG
-
-    DB -->|"parley promote / --durable"| DUR
-    DUR -->|"automatic SHA-256 ingest"| DB
+```text
+$ parley --agent ben claim "src/auth/jwt.rs" --intent "Fix token expiry"
+Claim `01MB5CYTN43QVE2P0MBTXRQDJV` [exclusive] acquired for `src/auth/jwt.rs`
+Conflicts:
+- ann (exclusive, active): `src/auth/**`
 ```
 
-**Design invariants:**
-- **Zero daemon & zero LLM calls**: Every command opens WAL-mode SQLite directly, except long-lived MCP processes and optional `parley mcp --http` / `parley ingest --watch`.
-- **Two complementary storage tiers**:
-  - **Live store (`state.db`)**: Automatically shared across the main repo and all linked `git worktree`s via `$(git rev-parse --git-common-dir)/parley/state.db` (or, for sibling clones you list under `[shared_stores]` in `~/.parley/config.toml`, at `~/.local/share/parley/projects/<store-name>`).
-  - **Durable tier (`.parley/`)**: Opt-in YAML-frontmatter Markdown files committed to git so long-lived invariants, tasks, proposals, and handoffs survive fresh checkouts and remote agents.
+Ben still gets the claim. **By default a claim is a warning, not a lock.** You can [make parley refuse overlaps](#refuse-overlapping-claims) instead.
 
----
+## Install
 
-### 2. Six-Tier Token-Budgeted `brief` Pipeline
-
-`parley brief` packs high-signal state within a strict token budget (default ~900 tokens full / delta, or `--mode delta` returning a 1-line `no change since seq N` when nothing relevant changed):
-
-```mermaid
-flowchart LR
-    IN["Brief Request (mode: full | delta, max_tokens, scope)"] --> CHK{"Delta mode & no changes?"}
-    CHK -->|"Yes"| FAST["Fast Path: 'no change since seq N' (~10 tokens)"]
-    CHK -->|"No"| T1["Tier 1: Critical Safety (Pinned Facts, Conflicts, Release Requests, Blockers, Pre-tool Intents)"]
-    T1 --> T2["Tier 2: Actionable Inbox (Direct @you Messages, Proposals, Pending Handoffs, Own Tasks, Open Questions)"]
-    T2 --> T3["Tier 3: Live Context (Active/Blocked/Away Peers, Claims, Exclusions, Resource Queues)"]
-    T3 --> T4["Tier 4: Ambient Work (#all Broadcasts, Remaining Open Tasks, Collapsed Done Count)"]
-    T4 --> T5["Tier 5: Scoped Knowledge (Relevant Facts + Scope-Matched [[docs]] Pointers)"]
-    T5 --> T6["Tier 6: Reality Reconciler (Unclaimed Dirty Files, Stale Fact Evidence, Branch/Expired-Claim Warnings)"]
-    T6 --> ACK["Per-message Safe Ack (Only delivered seqs advance read cursor)"]
-```
-
-- **Never drops unread messages on truncation**: Individual delivery tracking (`message_reads`) only advances a peer's cursor up to the lowest undelivered message `seq`.
-- **Fresh-agent broadcast cap**: Fresh joins (`cursor == 0`) prioritize recent `#all` broadcasts via `[brief] initial_broadcast_limit` (default `3`; `0` skips all) and `initial_broadcast_hours` (default `24`; `0` disables the age window), while preserving direct `@you` messages in full FIFO order.
-- **Token-light polling**: Calling `parley brief --mode delta` repeatedly costs ~10 tokens when idle, yet always surfaces Tier 1 alerts (`blocked` peers, release requests, direct `@you` upgrade notices, lost-claim takeover warnings, conflicts).
-
----
-
-### 3. Multi-Agent Coordination & Polite Claim Flow
-
-Agents coordinate file edits, shared test/build gates, questions, and consensus without stepping on each other:
-
-```mermaid
-sequenceDiagram
-    participant A as Agent A (Codex)
-    participant P as Parley Store (SQLite WAL)
-    participant B as Agent B (Claude Code)
-
-    A->>P: parley brief
-    A->>P: parley claim "src/auth/**" --intent "Auth refactor"
-    P-->>A: Claim C1 active
-
-    B->>P: parley brief
-    B->>P: parley claim "src/auth/jwt.rs" --strict --check
-    P-->>B: StrictConflict (owned by Agent A)
-
-    B->>P: parley claim --request-release C1 --reason "Fix JWT expiry" "src/auth/jwt.rs"
-    P->>A: @agent-a request + surfaces in Agent A brief
-
-    A->>P: parley claim --accept-release REQ1
-    P-->>A: Claim C1 stays active over "src/auth/**" with exclusions=["src/auth/jwt.rs"]
-    P-->>B: Wakes parley wait --watch-glob "src/auth/jwt.rs"
-
-    B->>P: parley claim "src/auth/jwt.rs"
-    B->>P: parley msg @agent-a --kind question --thread auth "Keep 15m TTL?"
-    A->>P: parley msg @agent-b --answers SEQ "Yes, 15m confirmed"
-    B->>P: parley handoff create --to @agent-a --task T-14 --summary "Fixed JWT expiry"
-    B->>P: parley leave
-```
-
----
-
-### 4. Session & Lease Lifecycle
-
-Sessions and leases prevent stale locks while protecting humans/agents paused mid-turn or waiting on approval prompts:
-
-```mermaid
-stateDiagram-v2
-    [*] --> active: join / brief / tool call
-    active --> blocked: hook notification (permission or idle prompt)
-    blocked --> active: any Parley write, brief, or pre-tool hook
-    active --> away: parley pause --reason ...
-    away --> active: join / brief / tool call
-    active --> stale: TTL elapsed (inside grace window)
-    stale --> active: session renewal or write
-    stale --> expired: grace window elapsed (sweep emits claim.expired + wakes waiters)
-    active --> left: parley leave (releases claims unless --held-by or --keep-claims)
-    left --> active: next join or brief
-```
-
-- **Human prompts don't drop locks**: While a session is `blocked` (Claude `Notification` hook) or `away` (`parley pause`), `sweep_leases` and `list_claims` preserve its claims cleanly across TTL ticks.
-- **No accidental stealing of active work**: Timed-out polite release requests (`--request-release ... --timeout 300`) auto-promote **only** if the owner has gone `stale`, `expired`, or `left`—never while `active`, `blocked`, or `away`.
-
----
-
-## Core Coordination Primitives
-
-| Primitive | What It Tracks | Key Capabilities |
-|---|---|---|
-| **Session** | Active/away/blocked/left agents & long-lived MCP PIDs | Worktree & branch drift detection, `observer` read-only mode, `build_id` mixed-version warnings, `mcp_servers` table |
-| **Claim** | Exclusive or shared locks on globs, `lane:<slug>`, `resource:<slug>`, `action:<key>` | Safe `parley claim --list [--mine]` + bare-word guard (`list`, `status`), partial `--force --reason` exclusions, polite `--request-release` / `--release-part` / `--accept-release`, counted `resource:<slug> --capacity N` FIFO pools, `--held-by` claims, non-blocking takeover & intentless `lane:` warnings |
-| **Task & Board** | Work items, cross-lane `request`s & append-only `task_notes` | Column-grouped `parley board` (`--mine`, `--owner`, `--since`, `--out`), `[unattended]` alerts when owners leave/expire, `parley task note`, `parley leave --task ... --status ... --note ...`, dependency DAG, `owner_only`, PR fields, JSONL batch upsert, `task sync --github` |
-| **Action** | External action receipts & planned intents (`parley act` / `parley_act`) | Records `commit`, `push`, `pr-create`, `pr-merge`, `pr-edit`, `branch-delete` with `sha`, `claim_id`, `note`, `--by-request`, `--planned` auto-close, peer claim overlap warnings, and `status --target` timelines |
-| **Fact** | Keyed truths & architectural decisions | Automatic supersession by key, optional evidence (`commit`, `test`), `pinned` Tier-1 invariants, scoped `[[docs]]` pointers, JSONL batch record |
-| **Message** | Targeted (`@agent`), topic (`#topic`), or broadcast (`#all`) async messages | Threads (`thread_id`), reply validation (`--reply-to`), corrections/retractions (`--corrects`, `--retracts`), open question/request tracking (`--answers`, `parley ack <seq>`), recipient status warnings (`away`, `blocked`, `left`, `expired`) |
-| **Proposal** | Structured multi-round team consensus | Peer voting (`agree`, `counter`, `object`), auto-escalation to `needs_human` at `max_rounds`, quorum hint, auto-ratifies into keyed `Fact` |
-| **Handoff** | Structured baton passes across turns/harnesses | `changed_files`, verified commands, remaining work, targeted auto-supersede preserving durable records, expiry TTL sweep |
-
----
-
-## Quick Start & Zero-Prompt Discovery
-
-### Prebuilt Binary (macOS arm64 / Linux x86_64)
+With the installer, on a Mac with Apple silicon or on Linux with an x86_64 processor:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Radek44/parley/main/scripts/install.sh | sh
 ~/.local/bin/parley setup
 ```
 
-The installer checks the download against the release's checksums, puts the program in `~/.local/bin`, and prints the line to add if that folder is not on your `PATH`. The Linux program is linked statically, so it does not depend on the distribution's C library. On Windows, use parley inside WSL.
+It downloads the latest release from GitHub, checks it against the release's checksums and puts the program in `~/.local/bin`. If that folder is not on your `PATH`, it prints the line to add. If GitHub has no release yet, it installs nothing and shows how to build from source.
 
-On other macOS and Linux systems, build it from source with git, a C compiler and a current [Rust toolchain](https://rustup.rs):
+From source, on any other Mac or Linux system, with git, a C compiler and a current [Rust toolchain](https://rustup.rs):
 
 ```bash
 cargo install --git https://github.com/Radek44/parley --locked
 parley setup
 ```
 
-### Build & Global Harness Setup
+Here `setup` also copies the program to `~/.local/bin` and connects your agents to that copy. Add `--no-install-bin` to use the one that cargo installed.
+
+On Windows, use parley inside WSL (Windows Subsystem for Linux).
+
+**What `setup` changes.** It adds parley's MCP server and a few lines of instructions to the settings of the agents it finds in your home folder, and hooks to Claude Code. To see the list of changes without making them, run `parley setup --dry-run`. Restart open agent sessions afterwards.
+
+## First steps
+
+Go to a git repository and switch parley on for it:
 
 ```bash
-cargo build --release
-
-# Install binary atomically to ~/.local/bin/parley (safe for macOS arm64 codesign)
-# and wire Antigravity, Codex, Claude Code, and Cursor:
-./target/release/parley setup
-
-# Verify global harness wiring, micro-rules, and all 5 Claude hook events:
-parley doctor --global
-# Repair missing hooks without overwriting unrelated settings:
-parley setup --hooks-only
-```
-
-`parley setup` + `parley enable` configure **5-layer zero-prompt discovery**:
-1. Global always-on micro-rules instruct harnesses to check Parley when `.parley/` or peers exist.
-2. Silent-when-solo Claude Code hooks (`SessionStart`, `PreToolUse`, `Notification`, `Stop`, `SessionEnd`) cost zero output in solo repos and are audited per-event in `doctor`.
-3. `parley enable` (or `parley init`) makes stdio MCP `initialize` auto-join enabled repos and inject live peer instructions.
-4. `~/.parley/registry.json` (`parley discover`, `parley_discover`, `parley watch --all`) surfaces active child repos from parent workspaces without creating stores in uncoordinated folders.
-5. Long-lived stdio MCP servers record their live OS PID (`proc_started_at`) and compile-time `sweep_rules_version` guard, re-exec cleanly in place (`try_reexec_if_upgraded`), and append upgrade notices on outdated calls, while `parley upgrade --notify [--dry-run] [--yes] [--limit N]` warns any live, `left`, or `expired` peers running outdated builds.
-
-### Initialize a Repository
-
-```bash
-# Opt in the repository (creates .parley/, config, optional hooks and AGENTS.md snippet):
-parley init --durable --hooks --skill
-
-# Lightweight opt-in/out for MCP auto-join across all worktrees:
-parley enable      # or `parley disable` without removing files or state
+parley init
 parley doctor
 ```
 
----
+`init` adds a short block of instructions to `AGENTS.md` and an entry to `.mcp.json`. Commit both if your team uses parley too. If you want no files in the repository, run `parley enable` instead.
 
-## Common Workflows
-
-### Standard Multi-Agent Turn
+From now on your agents use parley themselves, so you don't have to type the commands below. To see how it works, play two agents by hand. `--agent` says who is speaking:
 
 ```bash
-parley brief --harness codex
-parley claim "src/auth/**" --intent "Implement refresh token rotation"
-parley with-lock resource:test-suite -- cargo test
-parley fact auth.ttl "Access tokens expire in 15m" --scope "src/auth/**" --pinned --durable
-parley msg @claude-rev --kind question --thread auth "Ready for security pass?"
-parley handoff create --to @claude-rev --summary "Rotation complete" --verified-cmd "cargo test" --durable
-parley leave
+parley --agent ann claim "src/auth/**" --intent "Rotate refresh tokens"
+parley --agent ben claim "src/auth/jwt.rs" --intent "Fix token expiry"
+parley --agent ben msg "@ann I need src/auth/jwt.rs for a fix. Please stay out of it."
 ```
 
-### Partial Force-Steal, Polite Release Requests & Counted Resource Pools
+Ann's next brief shows the overlap and Ben's message:
 
 ```bash
-# Politely ask an active peer for a sub-path inside their directory claim:
-parley claim --request-release <CLAIM_ID> --reason "Need helper fix" "src/auth/jwt.rs" --timeout 300
-
-# Owner carves out only that path (keeps "src/auth/**" active with exclusion):
-parley claim --accept-release <REQ_ID>
-# Or manually:
-parley claim --release-part <CLAIM_ID> "src/auth/jwt.rs"
-
-# Force-steal against an active peer requires --reason (also carves only the overlapping sub-scope):
-parley claim "src/auth/jwt.rs" --force --reason "Urgent hotfix"
-
-# Counted resource pool (e.g. 2 GPU workers max; 3rd caller queues FIFO & gets notified when freed):
-parley claim resource:gpu-worker --capacity 2 --intent "Eval shard 1"
-parley wait --watch-glob resource:gpu-worker --timeout 60
-
-# Cross-project shared pool (opt-in in your own ~/.parley/config.toml under [shared_resources."resource:gpu-worker"]):
-#   store = "~/.local/share/parley/pools/gpu-worker.sqlite", capacity = 1
-# Admits across independent repos, exposes only minimal holder/queue info, and fails closed on capacity mismatch or unavailable store.
+parley --agent ann brief
 ```
 
-### Board, Task Notes, External Actions & Clean Leave Updates
+Ann gives up the folder. Ben records a decision, runs a command that must not run twice at the same time, hands over and leaves:
 
 ```bash
-# Create tasks with dependencies, PR metadata, and owner-only write protection:
-parley task add --id T-BASE --title "Core schema" --status done
-parley task add --id T-PR-42 --title "Integrate endpoint" \
-  --owner alice --depends-on T-BASE --owner-only \
-  --url https://github.com/org/repo/pull/42 --writer codex
-
-# Append progress notes and update/close a task cleanly when leaving:
-parley task note T-PR-42 "Integration suite green; ready for review"
-parley leave --task T-PR-42 --status review --note "Tests green"
-
-# View column-grouped board (`--mine`, `--owner`, `--since <seq>`, `--out tracker.md`):
-parley board --out .parley/board.md
-
-# Refresh head/base/CI/review/status from GitHub CLI (`gh pr view`) on tasks with PR URLs:
-parley task sync --github
-
-# Batch upsert tasks or facts transactionally from JSONL:
-parley task upsert --file tasks.jsonl
-parley fact upsert --file facts.jsonl
-
-# Plan or record external repo/PR mutations (warns overlapping active claim holders directly):
-parley act pr-edit pr:42 --planned --note "Addressing review feedback"
-parley act pr-edit pr:42 --sha 9a8b7c6 --note "Applied lint fixes"
-parley status --target https://github.com/org/repo/pull/42
+parley --agent ann release "src/auth/**"
+parley --agent ben fact auth.ttl "Access tokens expire after 15 minutes" --pinned
+parley --agent ben with-lock resource:test-suite -- echo "your test command goes here"
+parley --agent ben handoff create --to @ann --summary "Token expiry fixed" --verified-cmd "cargo test" --verified-exit 0 --remaining "Update the docs"
+parley --agent ben leave
+parley --agent ann brief
 ```
 
-### Bridging File-Only, Sandboxed & Remote Agents
+The last brief has the decision and the handoff, with what is left to do. The test result in a handoff is what the sender reports. parley records it and doesn't run the command.
 
-```bash
-# Ingest Markdown/text/JSON notes dropped by file-only agents (deduped by SHA-256, auto-attributed):
-parley ingest ./agent-drop --watch --interval-ms 1000
+[examples/showcase](examples/showcase/README.md) has the same idea with three real agents.
 
-# Serve JSON-RPC 2.0 MCP over HTTP (GET /health, POST /mcp):
-parley mcp --http 127.0.0.1:8787 --auth-token "$PARLEY_MCP_TOKEN"
-# Requests carrying a non-loopback `Origin` (browsers, including `null`) get 403, token or not.
-# Without a token, a `Host` that is not loopback also gets 403. That stops DNS rebinding and a
-# tunnel that forwards its public hostname, but not a proxy that rewrites `Host` to localhost,
-# and it also refuses loopback aliases such as host.docker.internal. The token is the access
-# control: use one for any client that is not on this machine.
+## Working with it
 
-# MCP tool results are compact text by default (Markdown brief/board, one-line acks).
-# Programmatic clients can ask for compact JSON per call (`format: "json"`) or server-wide:
-parley --format json mcp
-```
+### What agents can record
 
-### Monitoring, Upgrades & Auditing
-
-```bash
-parley watch                  # 6-tab TUI: 1 Overview, 2 Board, 3 Actions, 4 Chat, 5 Proposals, 6 Activity
-                              # Keys: `/` live filter, `m` nudge/msg peer, `n` add Board note, `a` ratify, `A` accept handoff, `d` dismiss
-parley watch --all            # Multi-repo lobby monitor
-parley watch --once           # One-shot Markdown or `--format json` snapshot (includes board, task_notes, actions, MCP PIDs)
-parley status [--target X]    # Full diagnostic dump (optionally filtered to chronological external action timeline for X)
-parley claim --list [--mine]  # Safe list of active/lapsed claims (and `--mine` for caller-owned claims)
-parley log --since 0 --type "claim.*"   # Strictly read-only event log (never initializes or writes)
-parley upgrade --notify [--dry-run]     # Warn live/left/expired peers & outdated MCP PIDs (--yes to bypass >5 peer cap)
-parley stats --all --since 24h          # Token spend vs. brief compression & avoided rework telemetry
-```
-
----
-
-## Specification & Reference Docs
-
-| Document | Scope |
+| | What it is for |
 |---|---|
-| [Architecture Specification](docs/ARCHITECTURE.md) | Failure modes, hybrid storage model, primitives, lanes & virtual resources, lease TTLs, consensus escalation, git reality reconciliation, brief budgeting, and security. |
-| [Protocol & Schema Specification](docs/PROTOCOL.md) | Identifiers, canonical JSON schemas, SQLite schema, durable Markdown formats, `parley` CLI contract, MCP tools/resources, and trace examples. |
-| [Harness Integration Guide](docs/HARNESS_INTEGRATION.md) | Agent identity across compaction, setups for Claude Code / Codex / Antigravity / generic harnesses, hooks, git hooks, and prompt guardrails. |
-| [Open Questions](docs/OPEN_QUESTIONS.md) | Design decisions and longer-horizon trade-offs. |
-| [Review & Evolution Proposals](docs/EVOLUTION_REVIEW.md) | December 2026 review of real-session issues with measured token/latency costs, and proposals for token efficiency, hook delivery, human UX, history, cross-machine sessions, and access control. |
+| **Claim** | "I'm working on this": files, a named area of the code (`lane:`), or something shared such as a test port (`resource:`). It ends when the agent releases it or leaves, or about half an hour after the agent's last sign of life. |
+| **Message** | A note or question for one agent (`@ann`), a topic (`#auth`) or everyone. |
+| **Fact** | A decision or rule under a name. Recording the same name again replaces it. Pinned facts are in every full brief. |
+| **Proposal** | A question the agents vote on. Any agent, or you in the dashboard, can settle it, and it then becomes a fact. |
+| **Task** | A piece of work with an owner and a status. `parley board` shows them. |
+| **Handoff** | What was done, what was tested and what is left, for the next agent. |
+
+### Use it yourself
+
+Add `--agent human` when you type a command next to a running agent. Without it, parley takes the only active agent in that folder to be the one speaking.
+
+```bash
+parley --agent human task add --id T-1 --title "Update the auth docs" --owner ann
+parley --agent human msg "@ann T-1 is yours"
+parley board
+parley status
+```
+
+`parley watch` is a live dashboard. Keys `1` to `7` switch between overview, board, actions, chat, proposals, activity and holds. `m` writes a message, `a` settles a proposal on tab 5, and `q` quits.
+
+```bash
+parley watch
+```
+
+### Refuse overlapping claims
+
+Put this in `.parley/config.toml` in your repository. If the file already has a `[claims]` section, change the value there:
+
+```toml
+[claims]
+enforcement = "strict"
+```
+
+parley then refuses a claim that overlaps with another agent's, unless the agent forces it and gives a reason. In Claude Code, the hook that `parley setup` installs also refuses edits to files that another agent has claimed. For a single claim, `--strict` does the same.
+
+### Keep records in git
+
+The notebook is local to your computer. Facts, tasks, proposals and handoffs can also be saved as Markdown files in `.parley/`, which you commit like any other file:
+
+```bash
+parley init --durable
+parley --agent ann fact api.dates "Dates are sent as YYYY-MM-DD" --durable
+```
+
+A colleague's parley reads them from the clone.
+
+### Allow parley in Codex's sandbox
+
+By default Codex doesn't let shell commands write to `.git`, where parley's store is. `parley` commands in Codex's shell, `parley with-lock` included, then stop with an error. To allow that one folder, add its full path to `~/.codex/config.toml`:
+
+```toml
+[sandbox_workspace_write]
+writable_roots = ["/path/to/repo/.git/parley"]
+```
+
+## What parley doesn't do
+
+- **It doesn't lock files.** Claims warn by default. In strict mode parley refuses overlapping claims, and Claude Code's edit tools are stopped. Changes made through a shell command are never checked.
+- **It doesn't start or wake agents.** A message waits until the other agent looks. An agent that has finished its turn stays idle until you prompt it.
+- **It works on one computer.** The store isn't synchronized with other machines. Only the files in `.parley/` travel, through git.
+- **Only Claude Code gets automatic hooks:** a brief at the start, a warning before an edit, new messages during a turn and a last check before it stops. Codex, Cursor and Antigravity get the MCP server and written instructions, and it is up to the agent to follow them.
+- **It isn't a security boundary.** Agent names are labels, and every agent can read all messages. See [SECURITY.md](SECURITY.md).
+- **It doesn't merge code.** Two agents in different worktrees can still end up with a merge conflict.
+
+parley keeps a count of the tokens it uses in the same local store and sends nothing anywhere.
+
+## Remove it
+
+The first command removes what `init` added to this repository, the second what `setup` added to your agents:
+
+```bash
+parley init --uninstall
+parley setup --uninstall
+rm ~/.local/bin/parley
+```
+
+The notes stay in `.git/parley`, and committed records stay in `.parley/`. To delete both, use `parley init --uninstall --purge`. If you built parley with cargo, also run `cargo uninstall parley`. To only pause parley in a repository, run `parley disable`.
+
+## More
+
+- [Command and MCP reference](docs/PROTOCOL.md): commands, settings, file formats, MCP over HTTP
+- [Connecting agents](docs/HARNESS_INTEGRATION.md): what is set up for each agent, hooks, agent names, git check
+- [How it works](docs/ARCHITECTURE.md): storage, claims and leases, how a brief is put together
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md) and [reporting a security problem](SECURITY.md)
+
+parley is available under the [MIT license](LICENSE).
