@@ -29,7 +29,7 @@ parley lets agents that work for the same person tell each other what they are d
 ## Where your data is
 
 - The live store is a SQLite database in the repository's git folder, `.git/parley/state.db`. In a folder without git it is in `.parley/local`. Clones that you let share a store use `~/.local/share/parley`. `~/.parley/registry.json` lists your projects.
-- Nothing is encrypted. Only your account can open a store folder that parley creates. Folders from version 0.7 and folders you created yourself keep their permissions; `chmod 700 .git/parley` changes them.
+- Nothing is encrypted. Only your account can open a store folder that parley creates. Folders from earlier versions and folders you created yourself keep their permissions; `chmod 700 .git/parley` changes them.
 - Records in `.parley/` are made to be committed. Everyone who can read the repository can read them.
 - parley sends nothing to other computers. `parley task sync --github` starts GitHub's `gh` program, which does.
 
