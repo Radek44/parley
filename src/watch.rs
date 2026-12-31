@@ -571,7 +571,7 @@ pub fn render_snapshot_md(snap: &WatchSnapshot) -> String {
 
     if !snap.missing_claude_hooks.is_empty() {
         out.push_str(&format!(
-            "\n> WARNING: Claude hooks partial (missing: {}). Run `parley setup --hooks-only`.\n",
+            "\n> WARNING: Claude hooks partial (missing: {}). Run `parley setup --hooks-only` or `parley init --hooks`.\n",
             snap.missing_claude_hooks.join(", ")
         ));
     }

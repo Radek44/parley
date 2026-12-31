@@ -80,13 +80,13 @@ Global `parley mcp` instances inspect the caller's working directory on `initial
      }
    }
    ```
-2. **Hooks**. `parley setup` installs all of the following in `~/.claude/settings.json`. `parley init --hooks` writes only the first and the last to the repository's `.claude/settings.json`, so a team that uses it alone gets no warning before an edit and no messages during a turn. With both, the brief at the start appears twice.
-   - **`SessionStart`** (including post-compaction): Runs `parley hook session-start --harness claude-code` (`parley brief` when it comes from `init --hooks`). Silent, and creates nothing, in repositories where parley is off. Claude Code adds a `SessionStart` hook's plain stdout to the model's context.
-   - **`PreToolUse` (`Edit|Write|MultiEdit`)**: Runs `parley hook pre-edit --harness claude-code`. Checks the target path from the stdin payload against peers' exclusive claims. A conflict is added to the model's context once per conflict (repeated after 15 minutes if it still holds); with `--block`, or with `enforcement = "strict"` in `.parley/config.toml`, the edit is refused instead. Changes made with `NotebookEdit` or through a shell command are not checked.
+2. **Hooks**. `parley setup` installs all of the following in `~/.claude/settings.json`, for you in every repository. `parley init --hooks` writes the same ones to the repository's `.claude/settings.json`, for everybody who works there. They call `parley` by its plain name, so it has to be in the search path; without it Claude Code reports a failed hook and goes on. With both files, each brief and message still appears once. `parley doctor` shows which hooks are installed where.
+   - **`SessionStart`** (including post-compaction): Runs `parley hook session-start --harness claude-code`. Silent, and creates nothing, in repositories where parley is off. Claude Code adds a `SessionStart` hook's plain stdout to the model's context.
+   - **`PreToolUse` (`Edit|Write|MultiEdit|NotebookEdit`)**: Runs `parley hook pre-edit --harness claude-code`. Checks the target path from the stdin payload against peers' exclusive claims. A conflict is added to the model's context once per conflict (repeated after 15 minutes if it still holds); with `--block`, or with `enforcement = "strict"` in `.parley/config.toml`, the edit is refused instead. Changes made through a shell command are not checked.
    - **`PreToolUse` (`Bash|mcp__.*`)**: Runs `parley hook pre-tool --harness claude-code`. Adds unread direct messages, intents, requests, blockers and new peer claims to the model's context, each item once. Calls to parley itself (`mcp__…__parley_*` tools, the `parley` CLI) are skipped.
    - **`Stop`**: Runs `parley hook stop --harness claude-code`. If messages addressed to the agent, blockers, or new incoming requests are unread, the agent is handed their text and continues its turn once to deal with them. Other inbox items (open proposals, older unread mail) become a one-time note for the human.
    - **`Notification`** (`permission_prompt|idle_prompt`): Runs `parley hook notification --harness claude-code` to mark the session `blocked` so its claims survive while it waits on a human.
-   - **`SessionEnd`**: Runs `parley hook session-end --harness claude-code` (`parley leave` when it comes from `init --hooks`) to release claims and leave cleanly.
+   - **`SessionEnd`**: Runs `parley hook session-end --harness claude-code` to release claims and leave cleanly.
 
    **How hook output reaches the model.** Claude Code only adds plain hook stdout to the model's context for a few events (`SessionStart`, `UserPromptSubmit`). For `PreToolUse` and `Stop` it reads a JSON reply, so when the stdin payload carries `hook_event_name`, parley answers in that form:
 
@@ -162,29 +162,30 @@ parley leave
 | (all) | Existing files keep their permissions, and links inside the repository are kept. If a target is a link that leads out of the repository, `init` stops before writing anything and `--uninstall` skips that file. |
 | `--dry-run` | Print planned file changes without writing anything. |
 | `--durable` | Create `<repo-root>/.parley/config.toml` and `decisions/`, `tasks/`, `handoffs/`, `proposals/` dirs, plus `.gitignore` `.parley/local/`. |
-| `--hooks` | Install two Claude Code hooks (session start and end) in `.claude/settings.json` and the check in `.git/hooks/pre-commit`. `parley setup` installs the full set of hooks for you alone. |
+| `--hooks` | Install the Claude Code hooks ([§3.1](#31-claude-code-global--per-repo-hooks)) in `.claude/settings.json` and the git check ([§5](#5-optional-git-check)). Run it again to bring older hooks up to date; options you added to a command, such as `--block`, stay. |
 | `--skill` | Write `.agents/skills/parley/SKILL.md`. |
 | `--uninstall` | Remove `<!-- parley:start -->`...`<!-- parley:end -->` blocks, `.mcp.json` entry, hooks, and skill while preserving `.parley/` durable data unless `--purge` is passed, which also deletes the live store. Files that `init` created stay, even if nothing else is in them. |
 
 ---
 
-In a folder without git, a plain `parley init` doesn't switch the hooks on. Use `parley init --durable` there.
+In a folder without git, `parley enable` and `parley init` switch parley on for exactly that folder, not for the folders in it.
 
 ---
 
 ## 5. Optional git check
 
-`parley init --hooks` also installs `.git/hooks/pre-commit`. It compares the files of a commit (`git diff --cached --name-only`) with the claims of other agents.
+`parley init --hooks` also adds a check to `.git/hooks/pre-commit`. It runs `parley hook pre-commit`, which compares the files of the commit with the claims of other agents. A renamed file counts under its old and its new name.
 
-- By default it warns, and the commit goes ahead. With `enforcement = "strict"` it stops the commit. `PARLEY_FORCE=1 git commit` skips that once.
-- If the check itself can't run, for example because a config file can't be read, it prints a note and the commit goes ahead.
-- Hooks installed by an earlier version keep their old behavior until you run `parley init --hooks` again.
+- By default it warns, and the commit goes ahead. With `enforcement = "strict"` it stops the commit. `PARLEY_FORCE=1 git commit` skips the check once.
+- If the check itself can't run, for example because a config file can't be read, it prints a note and the commit goes ahead. Where parley is off, it does nothing.
+- The check stands between `# parley:start` and `# parley:end`. Your own lines around it stay when you run `parley init --hooks` or `--uninstall` again.
+- parley doesn't change a hook that something else wrote, or a hooks folder that git's `core.hooksPath` names, as tools like husky set it. `parley init --hooks` then prints the line to add there yourself:
+  ```sh
+  parley hook pre-commit || [ $? -ne 3 ] || exit 3
+  ```
+- `parley doctor` says whether the check is installed, and whether it is from an earlier version. `parley init --hooks` updates it.
 
-It is a reminder, not a guard. It doesn't notice a conflict when:
-
-- exactly one agent with a known harness, such as Claude Code or Codex, is active in the worktree, and you commit without `PARLEY_AGENT_ID=human`: parley then takes the commit to be that agent's own ([§1.1](#11-agent_id-resolution-order))
-- a file name contains spaces or letters outside ASCII
-- git's `core.hooksPath` points to another folder, as tools like husky set it
+**When you commit yourself.** If exactly one agent with a known harness, such as Claude Code or Codex, is active in the worktree, parley can't tell your commit from that agent's own ([§1.1](#11-agent_id-resolution-order)). It then doesn't stop the commit, also in strict mode. If the commit has files that the agent has claimed, it prints a note. With `PARLEY_AGENT_ID=human` your commit is checked against that agent's claims too.
 
 ---
 

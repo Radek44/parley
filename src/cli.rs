@@ -276,6 +276,8 @@ pub enum HookSubcommand {
         #[arg(long)]
         block: bool,
     },
+    /// Check for `git commit`: compares the staged files with the claims of other agents. Exits 3 on a conflict in strict mode
+    PreCommit,
     /// Silent-when-solo PreToolUse hook for shell/MCP calls surfacing unread intents and new peer claims
     PreTool,
     /// Silent-when-solo Stop hook checking unread peer messages or pending handoffs
@@ -351,7 +353,7 @@ pub struct InitArgs {
     /// Also create `.parley/` with its settings file and folders for records that are committed
     #[arg(long)]
     pub durable: bool,
-    /// Also add session start and end hooks for Claude Code to the repository, and a git pre-commit check. `parley setup` installs the full set of Claude Code hooks
+    /// Also add the Claude Code hooks to the repository's `.claude/settings.json`, and a git pre-commit check
     #[arg(long)]
     pub hooks: bool,
     /// Also write the parley skill to `.agents/skills/parley/SKILL.md`
@@ -1151,10 +1153,15 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             let agent = cli.agent.as_deref();
             let harness = cli.harness.as_deref();
             let starting = matches!(args.sub, HookSubcommand::SessionStart { .. });
+            let committing = matches!(args.sub, HookSubcommand::PreCommit);
             let result = match args.sub {
                 HookSubcommand::SessionStart { ack, no_ack } => {
                     let do_ack = ack && !no_ack;
-                    crate::hook::run_hook_session_start(cwd, store, agent, harness, do_ack)
+                    let input = crate::hook::HookInput::from_stdin_if_sent();
+                    crate::hook::run_hook_session_start(cwd, store, agent, harness, do_ack, &input)
+                }
+                HookSubcommand::PreCommit => {
+                    crate::hook::run_hook_pre_commit(cwd, store, agent, harness)
                 }
                 HookSubcommand::PreEdit { file, block } => {
                     // An explicit `--file` is a manual call: leave stdin alone.
@@ -1200,7 +1207,12 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             // that strict mode reports on purpose may block.
             return match result {
                 Err(err) if !matches!(err, AppError::StrictConflict { .. }) => {
-                    eprintln!("parley hook skipped: {err}");
+                    let what = if committing {
+                        "parley: claim check"
+                    } else {
+                        "parley hook"
+                    };
+                    eprintln!("{what} skipped: {err}");
                     Ok(if starting {
                         "_parley warning: hooks are skipped here because of an error. \
                          Run `parley status` to see it._\n"
@@ -3217,7 +3229,9 @@ fn format_doctor_md(d: &DoctorReport) -> String {
          - Durable `.parley/`: `{}`\n\
          - `.mcp.json`: `{}`\n\
          - Managed `AGENTS.md`: `{}`\n\
-         - Claude Hooks: `{}`\n",
+         - Parley Is: `{}` ({})\n\
+         - Claim Mode: `{}`\n\
+         - Claude Hooks: `{}` (yours: {}, this repository's: {})\n",
         d.ok,
         d.project_id,
         d.build_version,
@@ -3237,8 +3251,32 @@ fn format_doctor_md(d: &DoctorReport) -> String {
         d.durable_dir_exists,
         d.mcp_json_exists,
         d.agents_md_managed,
+        if d.enabled { "on" } else { "off" },
+        match d.enabled_reason.as_str() {
+            "disabled_marker" => "`parley disable`",
+            "enabled_marker" => "`parley enable` or `parley init`",
+            "durable_config" => "the repository has a `.parley/config.toml`",
+            _ => "nobody switched it on",
+        },
+        d.claim_mode,
         d.claude_hooks_configured,
+        d.home_claude_hooks,
+        d.repo_claude_hooks,
     );
+    if let Some(ref check) = d.git_check {
+        out.push_str(&format!("- Git Check: `{check}`\n"));
+        match check.as_str() {
+            "outdated" => out.push_str(
+                "- WARNING: the git pre-commit check is from an earlier version. Run `parley init --hooks`\n",
+            ),
+            "not used" => out.push_str(&format!(
+                "- WARNING: git runs other hooks (core.hooksPath), so the check in `.git/hooks` is \
+                 not used. Add this line to the `pre-commit` file there: `{}`\n",
+                crate::git_hook::CHECK_LINE
+            )),
+            _ => {}
+        }
+    }
     if let Some(ref problem) = d.store_error {
         out.push_str(&format!("- PROBLEM: {problem}\n"));
     }
@@ -3411,6 +3449,9 @@ fn format_global_doctor_md(d: &GlobalDoctorReport) -> String {
                     format!(", hooks: partial (missing: {})", h.missing_hooks.join(", "))
                 }
                 Some("configured") => ", hooks: `true`".to_string(),
+                Some("outdated") => {
+                    ", hooks: outdated (run `parley setup --hooks-only`)".to_string()
+                }
                 _ => ", hooks: `false`".to_string(),
             }
         } else {

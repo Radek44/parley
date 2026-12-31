@@ -11,32 +11,32 @@ use serde_json::{json, Map, Value};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 
+/// Whether parley is on here, and whether there is a store. Creates nothing, so that the hooks
+/// leave no trace in folders that don't use parley.
 pub(crate) fn is_parley_enabled_without_creating(
     cwd: &Path,
     git: Option<&GitContext>,
     store_override: Option<&Path>,
 ) -> Result<(bool, bool), AppError> {
-    // Fast read-only guard so uninitialized solo repos never have `.git/parley/` created.
     if store_override.is_none() && std::env::var_os("PARLEY_DIR").is_none() {
-        let maybe_store = git.map(|g| g.common_dir.join("parley"));
-        let has_store_dir = maybe_store.as_ref().is_some_and(|d| d.exists());
-        let has_local_cfg = repo_config_path(git.map_or(cwd, |g| &g.repo_root)).is_some();
-        if !has_store_dir && !has_local_cfg {
+        let root = git.map_or(cwd, |g| &g.repo_root);
+        // The marker is in the clone's own store folder, also when it uses a shared store. A
+        // folder store behind a link isn't used.
+        let Ok(marker_dir) = crate::store::local_store_location(None, cwd, git) else {
             return Ok((false, false));
+        };
+        let has_config = repo_config_path(root).is_some();
+        if marker_dir.join(DISABLED_MARKER).exists() {
+            return Ok((false, marker_dir.join("state.db").is_file()));
         }
-        if let Some(ref sd) = maybe_store {
-            if sd.join(DISABLED_MARKER).exists() {
-                return Ok((false, sd.join("state.db").is_file()));
-            }
-            let enabled = sd.join(ENABLED_MARKER).exists() || has_local_cfg;
-            let has_db = sd.join("state.db").is_file()
-                || (enabled && {
-                    let root = git.map_or(cwd, |g| &g.repo_root);
-                    let cfg = Config::load(root, git).unwrap_or_default();
-                    resolve_existing_store_dir(None, cwd, git, &cfg, None).is_some()
-                });
-            return Ok((enabled, has_db));
+        if !has_config && !marker_dir.join(ENABLED_MARKER).exists() {
+            return Ok((false, marker_dir.join("state.db").is_file()));
         }
+        let has_db = marker_dir.join("state.db").is_file() || {
+            let cfg = Config::load(root, git).unwrap_or_default();
+            resolve_existing_store_dir(None, cwd, git, &cfg, None).is_some()
+        };
+        return Ok((true, has_db));
     }
 
     let enablement = resolve_enablement(cwd, git, store_override)?;
@@ -46,12 +46,16 @@ pub(crate) fn is_parley_enabled_without_creating(
 
 /// Silent-when-solo SessionStart hook: emits Markdown brief only if the repo opted in.
 /// Defaults to `ack = false` so short headless runs do not consume unread peer messages.
+///
+/// When both the user's settings and the repository's have this hook, Claude Code runs both at
+/// the same time, and only one of them prints the brief.
 pub fn run_hook_session_start(
     cwd: &Path,
     store_override: Option<&Path>,
     agent: Option<&str>,
     harness: Option<&str>,
     ack: bool,
+    input: &HookInput,
 ) -> Result<String, AppError> {
     let (cwd, git) = locate(cwd);
     let (enabled, _) = is_parley_enabled_without_creating(&cwd, git.as_ref(), store_override)?;
@@ -60,6 +64,14 @@ pub fn run_hook_session_start(
     }
     let engine = Engine::open_for_cli_located(cwd, git, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    if let (true, Some(session)) = (input.is_event("SessionStart"), &input.session_id) {
+        // A session starts anew after compaction, so the same start is told by its time too.
+        let start = format!("{session}|{}", input.source.as_deref().unwrap_or(""));
+        let repeat = Some(SAME_EVENT_SECS);
+        if !first_sighting(&engine, &agent_id, MARK_SESSION_START, &start, repeat) {
+            return Ok(String::new());
+        }
+    }
     let (brief, meta) = engine.brief_with_meta(
         agent,
         harness,
@@ -94,6 +106,9 @@ pub fn run_hook_session_start(
 pub struct HookInput {
     /// `hook_event_name`, e.g. `PreToolUse` or `Stop`.
     pub event: Option<String>,
+    pub session_id: Option<String>,
+    /// Why a session starts: `startup`, `resume`, `clear` or `compact`.
+    pub source: Option<String>,
     pub tool_name: Option<String>,
     /// `tool_input.command` of a shell tool call.
     pub command: Option<String>,
@@ -116,6 +131,17 @@ impl HookInput {
         Self::parse(&buf)
     }
 
+    /// Like [`Self::from_stdin`], for a hook that can do its job without input: started by hand
+    /// from a script, stdin may stay open without ever sending anything.
+    pub fn from_stdin_if_sent() -> Self {
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(Self::from_stdin());
+        });
+        receive.recv_timeout(PATIENCE).unwrap_or_default()
+    }
+
     pub fn parse(raw: &str) -> Self {
         let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
             return Self::default();
@@ -123,10 +149,13 @@ impl HookInput {
         let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
         Self {
             event: text(val.get("hook_event_name")),
+            session_id: text(val.get("session_id")),
+            source: text(val.get("source")),
             tool_name: text(val.get("tool_name")),
             command: text(val.pointer("/tool_input/command")),
             file_path: text(
                 val.pointer("/tool_input/file_path")
+                    .or_else(|| val.pointer("/tool_input/notebook_path"))
                     .or_else(|| val.pointer("/tool_input/path"))
                     .or_else(|| val.get("file_path"))
                     .or_else(|| val.get("path")),
@@ -210,6 +239,7 @@ impl ClaudeReply {
     }
 }
 
+const MARK_SESSION_START: &str = "session_start";
 const MARK_PRE_TOOL: &str = "pre_tool";
 const MARK_PRE_EDIT: &str = "pre_edit";
 const MARK_STOP: &str = "stop";
@@ -217,9 +247,14 @@ const MARK_STOP_NOTE: &str = "stop_note";
 const MARK_UPGRADE: &str = "upgrade";
 /// An unchanged edit conflict is repeated after this long, so it cannot be silenced for good.
 const PRE_EDIT_REPEAT_SECS: i64 = 900;
+/// Two hooks for the same event, one from the user's settings and one from the repository's,
+/// run within this time.
+const SAME_EVENT_SECS: i64 = 20;
 
 /// True the first time `fingerprint` is seen for this agent and surface (or again once
-/// `repeat_after_secs` has passed). Records it either way.
+/// `repeat_after_secs` has passed). Records it either way. Of two hooks that ask at the same
+/// moment, one gets `true`; if the store can't tell, both do, because a repeated notice is
+/// better than none.
 fn first_sighting(
     engine: &Engine,
     agent_id: &str,
@@ -227,23 +262,10 @@ fn first_sighting(
     fingerprint: &str,
     repeat_after_secs: Option<i64>,
 ) -> bool {
-    let seen = engine
+    engine
         .store
-        .hook_mark(agent_id, surface)
-        .ok()
-        .flatten()
-        .is_some_and(|(_, prev, at)| {
-            prev.as_deref() == Some(fingerprint)
-                && repeat_after_secs.is_none_or(|secs| {
-                    parse_ts(&at).is_ok_and(|t| (now_utc() - t).num_seconds() < secs)
-                })
-        });
-    if !seen {
-        let _ = engine
-            .store
-            .set_hook_mark(agent_id, surface, 0, Some(fingerprint));
-    }
-    !seen
+        .mark_first_sighting(agent_id, surface, fingerprint, repeat_after_secs)
+        .unwrap_or(true)
 }
 
 /// The upgrade notice is for the human (an agent cannot restart itself): once per build.
@@ -576,9 +598,16 @@ pub fn run_hook_pre_tool(
     {
         Some(alert) => {
             let out = if envelope {
-                engine
-                    .store
-                    .set_hook_mark(&agent_id, MARK_PRE_TOOL, latest_seq, None)?;
+                // The other of two hooks that run at the same moment has it already.
+                if !engine.store.advance_hook_mark(
+                    &agent_id,
+                    MARK_PRE_TOOL,
+                    shown_seq,
+                    latest_seq,
+                )? {
+                    engine.record_telemetry(silent("silent"));
+                    return Ok(String::new());
+                }
                 ClaudeReply {
                     context: Some(format!(
                         "PARLEY PRE-TOOL: {alert} — shown once; parley_brief(mode='delta') has the full text"
@@ -677,21 +706,30 @@ pub fn run_hook_stop(
     if envelope {
         let mut reply = ClaudeReply::default();
         if engine.config.hooks.stop_continue && !input.stop_hook_active {
-            let shown_seq = engine
-                .store
-                .hook_mark(&agent_id, MARK_STOP)?
-                .map_or(0, |(seq, _, _)| seq);
+            let mark = engine.store.hook_mark(&agent_id, MARK_STOP)?;
+            let shown_seq = mark.as_ref().map_or(0, |(seq, _, _)| *seq);
             // Read before computing: an item that lands in between is raised twice, never skipped.
             let latest_seq = engine.store.latest_seq()?;
             if let Some(items) = engine.store.compute_stop_alert(&agent_id, shown_seq)? {
-                engine
+                // The other of two hooks that run at the same moment has them already.
+                if !engine
                     .store
-                    .set_hook_mark(&agent_id, MARK_STOP, latest_seq, None)?;
+                    .advance_hook_mark(&agent_id, MARK_STOP, shown_seq, latest_seq)?
+                {
+                    record(0, "silent", "silent_hook_checks");
+                    return Ok(String::new());
+                }
                 reply.keep_going = Some(format!(
                     "PARLEY INBOX: these arrived for you and are unread:\n{items}\n\
                      Reply with parley_message or act on them if they need you, then finish. \
                      Each item is raised once; parley_brief(mode='delta') marks them read."
                 ));
+            } else if mark.is_some_and(|(_, _, at)| {
+                parse_ts(&at).is_ok_and(|t| (now_utc() - t).num_seconds() < SAME_EVENT_SECS)
+            }) {
+                // The other hook has just kept the agent going, so there is nothing to tell.
+                record(0, "silent", "silent_hook_checks");
+                return Ok(String::new());
             }
         }
         if reply.keep_going.is_none() {
@@ -738,6 +776,101 @@ pub fn run_hook_stop(
                 .unwrap_or_default())
         }
     }
+}
+
+/// The check in git's `pre-commit` hook: names staged files that other agents have claimed.
+/// Only strict mode stops the commit, with exit code 3. Silent where parley is off.
+pub fn run_hook_pre_commit(
+    cwd: &Path,
+    store_override: Option<&Path>,
+    agent: Option<&str>,
+    harness: Option<&str>,
+) -> Result<String, AppError> {
+    if std::env::var("PARLEY_FORCE").is_ok_and(|v| v == "1") {
+        return Ok(String::new());
+    }
+    let (cwd, git) = locate(cwd);
+    let (enabled, has_db) = is_parley_enabled_without_creating(&cwd, git.as_ref(), store_override)?;
+    let (true, true, Some(g)) = (enabled, has_db, &git) else {
+        return Ok(String::new());
+    };
+    let staged = crate::git::staged_files(&g.worktree_root)?;
+    if staged.is_empty() {
+        return Ok(String::new());
+    }
+    let engine = Engine::open_for_cli_located(cwd, git, store_override)?;
+    let (agent_id, norm_h) = engine.identity(agent, harness)?;
+    let assumed = engine.identity_is_assumed(agent, harness);
+
+    let mut own = None;
+    let mut others = Vec::new();
+    for (claim, files) in engine.store.claims_on_files(&staged)? {
+        if claim.agent_id != agent_id {
+            others.push((claim, files));
+        } else if assumed {
+            own.get_or_insert_with(Vec::new).extend(files);
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut files) = own {
+        files.sort();
+        files.dedup();
+        out.push_str(&format!(
+            "parley: `{agent_id}`, the only agent active in this folder, has claimed files of this commit. \
+             If you are not `{agent_id}`, check with it first:\n  {}\n",
+            shown_files(&files)
+        ));
+    }
+    let stops =
+        engine.config.claims.is_strict() && others.iter().any(|(c, _)| c.status == "active");
+    let list: String = others
+        .iter()
+        .map(|(c, files)| format!("  {} ({}): {}\n", c.agent_id, c.status, shown_files(files)))
+        .collect();
+    engine.record_telemetry(
+        TelemetryRecord::simple(
+            "hook",
+            "hook.pre_commit",
+            Some(&agent_id),
+            Some(&norm_h),
+            0,
+            estimate_tokens(&list),
+            match (others.is_empty(), stops) {
+                (true, _) => "silent",
+                (_, true) => "blocked",
+                _ => "warning",
+            },
+        )
+        .with_signal("conflicts_detected", others.len()),
+    );
+    if stops {
+        return Err(AppError::StrictConflict {
+            message: format!(
+                "commit stopped, because other agents have claimed these files:\n{list}\
+                 Ask them for a release, or commit anyway once with `PARLEY_FORCE=1 git commit`"
+            ),
+            conflicts: Vec::new(),
+        });
+    }
+    if !others.is_empty() {
+        out.push_str(&format!(
+            "parley: other agents have claimed files of this commit:\n{list}"
+        ));
+    }
+    Ok(out)
+}
+
+fn shown_files(files: &[String]) -> String {
+    const MAX: usize = 10;
+    let mut out: Vec<String> = files
+        .iter()
+        .take(MAX)
+        .map(|f| f.replace(char::is_control, "?"))
+        .collect();
+    if files.len() > MAX {
+        out.push(format!("and {} more", files.len() - MAX));
+    }
+    out.join(", ")
 }
 
 /// Silent-when-solo SessionEnd hook: releases active session cleanly without touching unenabled repos.

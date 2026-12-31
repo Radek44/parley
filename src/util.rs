@@ -314,27 +314,46 @@ fn static_prefix_segments(pattern: &str) -> Vec<&str> {
     out
 }
 
+/// Tells for many files whether they match any of a set of normalized globs/paths.
+pub struct PathMatcher {
+    /// Each target, the folder it stands for if any, and its compiled pattern.
+    targets: Vec<(String, Option<String>, Option<globset::GlobMatcher>)>,
+}
+
+impl PathMatcher {
+    pub fn new(globs: &[String]) -> Self {
+        let targets = globs
+            .iter()
+            .filter(|g| !is_virtual_target(g))
+            .map(|g| {
+                let g = g.trim_end_matches('/');
+                // The name of a folder can contain `[` too, as in `app/[id]/**`.
+                let folder = match g.strip_suffix("/**") {
+                    Some(dir) => Some(format!("{dir}/")),
+                    None if has_glob_meta(g) => None,
+                    None => Some(format!("{g}/")),
+                };
+                let pattern = Glob::new(g).ok().map(|c| c.compile_matcher());
+                (g.to_string(), folder, pattern)
+            })
+            .collect();
+        Self { targets }
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        let path = path.trim_start_matches("./").trim_end_matches('/');
+        self.targets.iter().any(|(g, folder, pattern)| {
+            g == path
+                || g == "**"
+                || folder.as_deref().is_some_and(|f| path.starts_with(f))
+                || pattern.as_ref().is_some_and(|p| p.is_match(path))
+        })
+    }
+}
+
 /// Checks if a normalized file path matches any of the given normalized globs/paths.
 pub fn path_matches_any_glob(path: &str, globs: &[String]) -> bool {
-    let norm_path = path.trim_start_matches("./").trim_end_matches('/');
-    for g in globs {
-        if is_virtual_target(g) {
-            continue;
-        }
-        let g = g.trim_end_matches('/');
-        if g == norm_path || g == "**" {
-            return true;
-        }
-        if !has_glob_meta(g) && norm_path.starts_with(&format!("{g}/")) {
-            return true;
-        }
-        if let Ok(compiled) = Glob::new(g) {
-            if compiled.compile_matcher().is_match(norm_path) {
-                return true;
-            }
-        }
-    }
-    false
+    PathMatcher::new(globs).matches(path)
 }
 
 fn literal_seg_prefix(seg: &str) -> &str {

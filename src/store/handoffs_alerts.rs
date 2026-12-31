@@ -1686,6 +1686,61 @@ impl Store {
         Ok(())
     }
 
+    /// Records `fingerprint` for a hook surface, and says whether it is new: not the last one
+    /// recorded there, or recorded more than `repeat_after_secs` ago. One step, so two hooks
+    /// that run at the same moment don't both get `true`.
+    pub fn mark_first_sighting(
+        &self,
+        agent_id: &str,
+        surface: &str,
+        fingerprint: &str,
+        repeat_after_secs: Option<i64>,
+    ) -> Result<bool, AppError> {
+        let is_new = || -> Result<bool, AppError> {
+            let seen = self
+                .hook_mark(agent_id, surface)?
+                .is_some_and(|(_, prev, at)| {
+                    prev.as_deref() == Some(fingerprint)
+                        && repeat_after_secs.is_none_or(|secs| {
+                            parse_ts(&at).is_ok_and(|t| (now_utc() - t).num_seconds() < secs)
+                        })
+                });
+            Ok(!seen)
+        };
+        // Usually it has been seen, and then nothing has to wait for the lock.
+        if !is_new()? {
+            return Ok(false);
+        }
+        self.in_write_tx(|| {
+            let new = is_new()?;
+            if new {
+                self.set_hook_mark(agent_id, surface, 0, Some(fingerprint))?;
+            }
+            Ok(new)
+        })
+    }
+
+    /// Moves the mark of a hook surface from `from_seq` to `to_seq`. `false` when another hook
+    /// that ran at the same moment has moved it already.
+    pub fn advance_hook_mark(
+        &self,
+        agent_id: &str,
+        surface: &str,
+        from_seq: i64,
+        to_seq: i64,
+    ) -> Result<bool, AppError> {
+        self.in_write_tx(|| {
+            let current = self
+                .hook_mark(agent_id, surface)?
+                .map_or(0, |(seq, ..)| seq);
+            if current != from_seq {
+                return Ok(false);
+            }
+            self.set_hook_mark(agent_id, surface, to_seq, None)?;
+            Ok(true)
+        })
+    }
+
     pub fn ack_messages(&self, agent_id: &str, seqs: &[i64]) -> Result<Vec<i64>, AppError> {
         if seqs.is_empty() {
             return Err(AppError::InvalidInput(

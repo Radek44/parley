@@ -10,10 +10,9 @@ use std::path::{Path, PathBuf};
 ///
 /// The repository file arrives with a clone, so it can't choose where parley stores data outside
 /// the repository or relax the secret scan. Those settings come from the user's file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     pub storage: StorageConfig,
@@ -21,7 +20,6 @@ pub struct Config {
     pub brief: BriefConfig,
     pub claims: ClaimsConfig,
     pub security: SecurityConfig,
-    pub sync: SyncConfig,
     pub proposals: ProposalsConfig,
     pub lanes: BTreeMap<String, Vec<String>>,
     pub protected: ProtectedConfig,
@@ -35,12 +33,12 @@ pub struct Config {
     /// file). `None` keeps the store local to the clone.
     #[serde(skip)]
     pub shared_store: Option<String>,
-    /// Repository settings that were ignored, with where to put them instead.
+    /// Settings that have no effect, with what to do about them.
     #[serde(skip)]
     pub warnings: Vec<String>,
 }
 
-/// The user's own settings in `~/.parley/config.toml`. Keys it doesn't know are ignored.
+/// The user's own settings in `~/.parley/config.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct UserConfig {
@@ -48,6 +46,9 @@ pub struct UserConfig {
     pub shared_resources: BTreeMap<String, SharedResourceConfig>,
     /// Path of a clone -> name of the store it shares with other clones of the same name.
     pub shared_stores: BTreeMap<String, String>,
+    /// Settings that have no effect, with what to do about them.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 /// `[security]` keys as written in one file, so that "not set" differs from the default.
@@ -77,30 +78,6 @@ impl SecurityOverrides {
 pub struct SharedResourceConfig {
     pub store: String,
     pub capacity: u32,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            schema_version: 2,
-            project_id: None,
-            storage: StorageConfig::default(),
-            leases: LeaseConfig::default(),
-            brief: BriefConfig::default(),
-            claims: ClaimsConfig::default(),
-            security: SecurityConfig::default(),
-            sync: SyncConfig::default(),
-            proposals: ProposalsConfig::default(),
-            lanes: BTreeMap::new(),
-            protected: ProtectedConfig::default(),
-            docs: Vec::new(),
-            telemetry: TelemetryConfig::default(),
-            hooks: HooksConfig::default(),
-            shared_resources: BTreeMap::new(),
-            shared_store: None,
-            warnings: Vec::new(),
-        }
-    }
 }
 
 /// Behaviour of the harness hooks (`parley hook ...`).
@@ -245,23 +222,6 @@ impl Default for SecurityConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SyncConfig {
-    /// `"branch"` or `"orphan"`
-    pub cross_machine_mode: String,
-    pub orphan_branch: String,
-}
-
-impl Default for SyncConfig {
-    fn default() -> Self {
-        Self {
-            cross_machine_mode: "branch".to_string(),
-            orphan_branch: "parley-sync".to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
 pub struct ProposalsConfig {
     pub default_max_rounds: u32,
 }
@@ -321,6 +281,7 @@ impl UserConfig {
             return Ok(Self::default());
         };
         let mut user: Self = parse_config(&raw, &path)?;
+        user.warnings = ineffective_settings(&raw, ConfigFile::User);
         validate_shared_resources(&user.shared_resources)
             .map_err(|e| AppError::InvalidInput(format!("invalid {}: {e}", path.display())))?;
         if let Some(dir) = path.parent() {
@@ -414,6 +375,210 @@ fn parse_config<T: serde::de::DeserializeOwned>(raw: &str, path: &Path) -> Resul
         .map_err(|e| AppError::InvalidInput(format!("invalid {}: {e}", path.display())))
 }
 
+/// Which of the two config files is being looked at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigFile {
+    Repository,
+    User,
+}
+
+impl ConfigFile {
+    fn name(self) -> &'static str {
+        match self {
+            ConfigFile::Repository => "this repository's .parley/config.toml",
+            ConfigFile::User => "~/.parley/config.toml",
+        }
+    }
+}
+
+/// Settings of earlier versions that did nothing. `init --durable` wrote them.
+const RETIRED_SETTINGS: [&str; 2] = ["schema_version", "sync"];
+
+/// The settings that take one of a few words, with what applies instead of any other word.
+const WORD_SETTINGS: [(&str, &str, &[&str], &str); 3] = [
+    ("claims", "enforcement", &["advisory", "strict"], "advisory"),
+    (
+        "security",
+        "secret_action",
+        &["reject", "redact", "warn"],
+        "reject",
+    ),
+    ("storage", "mode", &["local", "shared"], "local"),
+];
+
+/// A repository file that sets everything. Its keys are the ones parley knows, so a new
+/// setting is known as soon as it is part of [`Config`].
+fn full_repository_file() -> toml::Table {
+    let full = Config {
+        project_id: Some(String::new()),
+        protected: ProtectedConfig {
+            note: Some(String::new()),
+            ..Default::default()
+        },
+        docs: vec![DocRef {
+            path: String::new(),
+            section: Some(String::new()),
+            summary: String::new(),
+            scope: Vec::new(),
+        }],
+        shared_resources: BTreeMap::from([(
+            String::new(),
+            SharedResourceConfig {
+                store: String::new(),
+                capacity: 1,
+            },
+        )]),
+        ..Default::default()
+    };
+    toml::Table::try_from(full).unwrap_or_default()
+}
+
+/// Says which settings of a config file do nothing: unknown keys, unknown words and, in the
+/// user's own file, settings that only work in a repository. An error would be worse, because
+/// it stops every command and every hook.
+fn ineffective_settings(raw: &str, file: ConfigFile) -> Vec<String> {
+    let Ok(table) = raw.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let known = full_repository_file();
+    let defaults = toml::Table::try_from(Config::default()).unwrap_or_default();
+    let mut unknown = Vec::new();
+    let mut misplaced = Vec::new();
+    for (section, value) in &table {
+        if RETIRED_SETTINGS.contains(&section.as_str()) {
+            continue;
+        }
+        if file == ConfigFile::User && section == "shared_stores" {
+            continue;
+        }
+        let Some(template) = known.get(section) else {
+            unknown.push(section.clone());
+            continue;
+        };
+        let before = unknown.len();
+        match section.as_str() {
+            "lanes" => {}
+            // Tables of entries that all have the same keys.
+            "shared_resources" | "docs" => {
+                let entry = match template {
+                    toml::Value::Array(list) => list.first(),
+                    toml::Value::Table(t) => t.values().next(),
+                    _ => None,
+                };
+                let entries: Vec<&toml::Value> = match value {
+                    toml::Value::Array(list) => list.iter().collect(),
+                    toml::Value::Table(t) => t.values().collect(),
+                    _ => Vec::new(),
+                };
+                for e in entries {
+                    collect_unknown_keys(section, e, entry, &mut unknown);
+                }
+            }
+            _ => collect_unknown_keys(section, value, Some(template), &mut unknown),
+        }
+        let works_here = file == ConfigFile::Repository
+            || matches!(section.as_str(), "security" | "shared_resources");
+        // Older versions wrote a file full of defaults here when they were set up in the
+        // home folder. Those lines ask for nothing.
+        if !works_here
+            && unknown.len() == before
+            && !asks_for_defaults(value, defaults.get(section))
+        {
+            misplaced.push(section.clone());
+        }
+    }
+    unknown.sort();
+    unknown.dedup();
+
+    let mut out = Vec::new();
+    if !unknown.is_empty() {
+        out.push(format!(
+            "{} has settings that this version of parley doesn't know, so they have no effect: {}; check the spelling",
+            file.name(),
+            shown_names(&unknown)
+        ));
+    }
+    if !misplaced.is_empty() {
+        out.push(format!(
+            "{} has settings that only work in a repository's .parley/config.toml, so they have no effect: {}",
+            file.name(),
+            shown_names(&misplaced)
+        ));
+    }
+    for (section, key, words, applies) in WORD_SETTINGS {
+        let value = table.get(section).and_then(|s| s.get(key));
+        let Some(word) = value.and_then(toml::Value::as_str) else {
+            continue;
+        };
+        if misplaced.iter().any(|m| m == section)
+            || words.iter().any(|w| w.eq_ignore_ascii_case(word))
+        {
+            continue;
+        }
+        out.push(format!(
+            "{} sets {section}.{key} to {}, which parley doesn't know, so \"{applies}\" applies; use one of: {}",
+            file.name(),
+            shown_names(&[word.to_string()]),
+            words.join(", ")
+        ));
+    }
+    out
+}
+
+fn collect_unknown_keys(
+    section: &str,
+    value: &toml::Value,
+    template: Option<&toml::Value>,
+    unknown: &mut Vec<String>,
+) {
+    if let (Some(value), Some(template)) =
+        (value.as_table(), template.and_then(toml::Value::as_table))
+    {
+        for key in value.keys().filter(|k| !template.contains_key(*k)) {
+            unknown.push(format!("{section}.{key}"));
+        }
+    }
+}
+
+/// Whether everything set in `value` is what applies anyway.
+fn asks_for_defaults(value: &toml::Value, default: Option<&toml::Value>) -> bool {
+    match (value, default) {
+        (toml::Value::Table(v), Some(toml::Value::Table(d))) => {
+            v.iter().all(|(key, set)| d.get(key) == Some(set))
+        }
+        (v, Some(d)) => v == d,
+        _ => false,
+    }
+}
+
+/// Names from a config file for a warning: a few, short and on one line, because the warning
+/// is shown to agents and the file comes with a clone.
+fn shown_names(names: &[String]) -> String {
+    const MAX_NAMES: usize = 5;
+    const MAX_CHARS: usize = 48;
+    let mut out: Vec<String> = names
+        .iter()
+        .take(MAX_NAMES)
+        .map(|name| {
+            let clean: String = name
+                .chars()
+                .map(|c| if c.is_control() || c == '`' { ' ' } else { c })
+                .take(MAX_CHARS)
+                .collect();
+            let cut = if name.chars().count() > MAX_CHARS {
+                "…"
+            } else {
+                ""
+            };
+            format!("`{clean}{cut}`")
+        })
+        .collect();
+    if names.len() > MAX_NAMES {
+        out.push(format!("and {} more", names.len() - MAX_NAMES));
+    }
+    out.join(", ")
+}
+
 fn validate_shared_resources(
     resources: &BTreeMap<String, SharedResourceConfig>,
 ) -> Result<(), AppError> {
@@ -452,13 +617,13 @@ impl Config {
         let (mut cfg, repo_security) = match repo_config_path(root) {
             Some(path) => {
                 let raw = read_config_file(&path)?.unwrap_or_default();
-                (
-                    parse_config::<Config>(&raw, &path)?,
-                    parse_config::<RepoSecurity>(&raw, &path)?.security,
-                )
+                let mut cfg = parse_config::<Config>(&raw, &path)?;
+                cfg.warnings = ineffective_settings(&raw, ConfigFile::Repository);
+                (cfg, parse_config::<RepoSecurity>(&raw, &path)?.security)
             }
             None => (Self::default(), SecurityOverrides::default()),
         };
+        cfg.warnings.extend(user.warnings.iter().cloned());
         if repo_config_is_link(root) && !is_users_home(root) {
             cfg.warnings.push(
                 "this repository's .parley/config.toml is ignored because it is a link; \
@@ -510,5 +675,80 @@ impl Config {
     pub fn to_toml_pretty(&self) -> Result<String, AppError> {
         toml::to_string_pretty(self)
             .map_err(|e| AppError::Internal(anyhow::anyhow!("failed to serialize config: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn warnings(raw: &str, file: ConfigFile) -> String {
+        ineffective_settings(raw, file).join("\n")
+    }
+
+    #[test]
+    fn test_a_file_with_every_setting_gives_no_warning() {
+        let raw = toml::to_string(&full_repository_file()).unwrap();
+        assert!(raw.contains("note") && raw.contains("project_id") && raw.contains("[[docs]]"));
+        assert_eq!(warnings(&raw, ConfigFile::Repository), "");
+        // What `init --durable` wrote before, also into a home folder.
+        let old = format!(
+            "schema_version = 2\n{}[sync]\norphan_branch = \"x\"\n",
+            Config::default().to_toml_pretty().unwrap()
+        );
+        assert_eq!(warnings(&old, ConfigFile::Repository), "");
+        assert_eq!(warnings(&old, ConfigFile::User), "");
+    }
+
+    #[test]
+    fn test_settings_without_effect_are_named() {
+        let raw = "leeses = 1\n[claims]\nenforcment = \"strict\"\n[lanes]\nany = [\"a\"]\n\
+                   [[docs]]\npath = \"a\"\nsummary = \"b\"\ntitel = \"c\"\n";
+        let w = warnings(raw, ConfigFile::Repository);
+        for name in ["`leeses`", "`claims.enforcment`", "`docs.titel`"] {
+            assert!(w.contains(name), "{w}");
+        }
+        assert!(!w.contains("lanes"), "{w}");
+
+        let w = warnings(
+            "[claims]\nenforcement = \"stirct\"\n",
+            ConfigFile::Repository,
+        );
+        assert!(
+            w.contains("`stirct`") && w.contains("\"advisory\" applies"),
+            "{w}"
+        );
+        assert_eq!(
+            warnings(
+                "[claims]\nenforcement = \"Strict\"\n",
+                ConfigFile::Repository
+            ),
+            ""
+        );
+
+        let w = warnings("[claims]\nenforcement = \"strict\"\n", ConfigFile::User);
+        assert!(
+            w.contains("only work in a repository") && w.contains("`claims`"),
+            "{w}"
+        );
+        assert_eq!(
+            warnings(
+                "[shared_stores]\n\"~/a\" = \"b\"\n[security]\nscan_secrets = true\n",
+                ConfigFile::User
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn test_a_warning_stays_short_and_on_one_line() {
+        let long = "x".repeat(500);
+        let mut raw = format!("\"a\\nb`c\" = 1\n{long} = 1\n");
+        for i in 0..20 {
+            raw.push_str(&format!("k{i} = 1\n"));
+        }
+        let w = warnings(&raw, ConfigFile::Repository);
+        assert!(w.contains("`a b c`") && w.contains("and 17 more"), "{w}");
+        assert!(!w.contains('\n') && w.len() < 500, "{w}");
     }
 }

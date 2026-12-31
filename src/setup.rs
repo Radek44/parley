@@ -228,16 +228,12 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
                 let settings_path = home.join(".claude").join("settings.json");
                 if opts.uninstall {
                     if settings_path.is_file() {
-                        crate::init::remove_claude_hooks(
-                            &settings_path,
-                            opts.dry_run,
-                            &mut actions,
-                        )?;
+                        crate::claude_hooks::uninstall(&settings_path, opts.dry_run, &mut actions)?;
                     }
                 } else {
-                    upsert_global_claude_hooks(
+                    crate::claude_hooks::install(
                         &settings_path,
-                        &bin_path,
+                        Some(&bin_path),
                         opts.dry_run,
                         &mut actions,
                     )?;
@@ -324,11 +320,7 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
                         crate::init::remove_marker_block(&rule_path, opts.dry_run, &mut actions)?;
                     }
                     if settings_path.is_file() {
-                        crate::init::remove_claude_hooks(
-                            &settings_path,
-                            opts.dry_run,
-                            &mut actions,
-                        )?;
+                        crate::claude_hooks::uninstall(&settings_path, opts.dry_run, &mut actions)?;
                     }
                 } else {
                     upsert_json_mcp_server(
@@ -349,9 +341,9 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
                         )?;
                     }
                     if !opts.no_global_hooks {
-                        upsert_global_claude_hooks(
+                        crate::claude_hooks::install(
                             &settings_path,
-                            &bin_path,
+                            Some(&bin_path),
                             opts.dry_run,
                             &mut actions,
                         )?;
@@ -426,8 +418,7 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
     let cursor_json = home.join(".cursor").join("mcp.json");
     let cursor_rule = home.join(".cursor").join("rules").join("parley.mdc");
 
-    let (claude_hooks_status, claude_missing_hooks) = inspect_claude_parley_hooks(&claude_settings);
-    let claude_hooks_ok = claude_hooks_status == "configured";
+    let claude_hooks = crate::claude_hooks::inspect(&[&claude_settings]);
 
     let harnesses = vec![
         HarnessStatus {
@@ -460,9 +451,9 @@ pub fn run_global_doctor(home_override: Option<&Path>) -> Result<GlobalDoctorRep
             mcp_configured: json_has_mcp_server(&claude_json, "parley"),
             skill_installed: claude_skill.is_file(),
             global_rule_installed: file_contains_marker(&claude_rule),
-            global_hooks_configured: claude_hooks_ok,
-            hooks_status: Some(claude_hooks_status),
-            missing_hooks: claude_missing_hooks,
+            global_hooks_configured: claude_hooks.missing.is_empty(),
+            hooks_status: Some(claude_hooks.status.to_string()),
+            missing_hooks: claude_hooks.missing,
             config_path: claude_json.to_string_lossy().into_owned(),
             skill_path: Some(claude_skill.to_string_lossy().into_owned()),
         },
@@ -700,95 +691,6 @@ fn file_contains_marker(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub const EXPECTED_CLAUDE_HOOK_EVENTS: [&str; 5] = [
-    "SessionStart",
-    "PreToolUse",
-    "Notification",
-    "Stop",
-    "SessionEnd",
-];
-
-fn event_has_parley_hook(hooks: &Map<String, Value>, event: &str) -> bool {
-    hooks
-        .get(event)
-        .and_then(|v| v.as_array())
-        .is_some_and(|arr| {
-            arr.iter().any(|entry| {
-                entry
-                    .get("hooks")
-                    .and_then(|h| h.as_array())
-                    .is_some_and(|hs| {
-                        hs.iter().any(|item| {
-                            item.get("command")
-                                .and_then(|c| c.as_str())
-                                .is_some_and(|c| {
-                                    c.starts_with("parley ")
-                                        || c.contains("/parley hook ")
-                                        || c.contains("\\parley hook ")
-                                })
-                        })
-                    })
-            })
-        })
-}
-
-pub fn inspect_claude_parley_hooks(path: &Path) -> (String, Vec<String>) {
-    let all_missing = || {
-        EXPECTED_CLAUDE_HOOK_EVENTS
-            .iter()
-            .map(|e| (*e).to_string())
-            .collect::<Vec<_>>()
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return ("missing".to_string(), all_missing());
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return ("missing".to_string(), all_missing());
-    };
-    let Some(hooks) = val.get("hooks").and_then(|v| v.as_object()) else {
-        return ("missing".to_string(), all_missing());
-    };
-    let mut present = 0usize;
-    let mut missing = Vec::new();
-    for event in EXPECTED_CLAUDE_HOOK_EVENTS {
-        if event_has_parley_hook(hooks, event) {
-            present += 1;
-        } else {
-            missing.push(event.to_string());
-        }
-    }
-    let status = if missing.is_empty() {
-        "configured"
-    } else if present > 0 {
-        "partial"
-    } else {
-        "missing"
-    };
-    (status.to_string(), missing)
-}
-
-/// True when the user-level Claude Code settings carry every parley hook.
-pub fn global_claude_hooks_configured(home_override: Option<&Path>) -> bool {
-    resolve_home_dir(home_override).is_some_and(|home| {
-        inspect_claude_parley_hooks(&home.join(".claude").join("settings.json")).0 == "configured"
-    })
-}
-
-pub fn global_claude_missing_hooks(home_override: Option<&Path>) -> Option<(String, Vec<String>)> {
-    let home = resolve_home_dir(home_override)?;
-    let claude_detected = home.join(".claude").is_dir() || home.join(".claude.json").is_file();
-    if !claude_detected {
-        return None;
-    }
-    let settings = home.join(".claude").join("settings.json");
-    let (status, missing) = inspect_claude_parley_hooks(&settings);
-    if status == "configured" {
-        None
-    } else {
-        Some((status, missing))
-    }
-}
-
 fn upsert_cursor_rule(
     path: &Path,
     dry_run: bool,
@@ -800,82 +702,6 @@ fn upsert_cursor_rule(
             atomic_write_through_links(path, CURSOR_RULE_CONTENT.as_bytes())?;
         }
         actions.push(format!("install global rule {}", path.display()));
-    }
-    Ok(())
-}
-
-fn upsert_global_claude_hooks(
-    path: &Path,
-    bin_path: &str,
-    dry_run: bool,
-    actions: &mut Vec<String>,
-) -> Result<(), AppError> {
-    let mut root_val: Value = if path.is_file() {
-        let raw = std::fs::read_to_string(path)?;
-        serde_json::from_str(&raw).map_err(|e| {
-            AppError::InvalidInput(format!("failed to parse {}: {e}", path.display()))
-        })?
-    } else {
-        json!({})
-    };
-
-    let obj = root_val.as_object_mut().ok_or_else(|| {
-        AppError::InvalidInput(format!("{} must be a JSON object", path.display()))
-    })?;
-    let hooks = obj
-        .entry("hooks")
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(|| AppError::InvalidInput("`hooks` must be an object".into()))?;
-
-    let mut changed = false;
-    changed |= crate::init::ensure_hook_entry(
-        hooks,
-        "SessionStart",
-        None,
-        &format!("{bin_path} hook session-start --harness claude-code"),
-    );
-    changed |= crate::init::ensure_hook_entry(
-        hooks,
-        "PreToolUse",
-        Some("Edit|Write|MultiEdit"),
-        &format!("{bin_path} hook pre-edit --harness claude-code"),
-    );
-    changed |= crate::init::ensure_hook_entry(
-        hooks,
-        "PreToolUse",
-        Some("Bash|mcp__.*"),
-        &format!("{bin_path} hook pre-tool --harness claude-code"),
-    );
-    changed |= crate::init::ensure_hook_entry(
-        hooks,
-        "Stop",
-        None,
-        &format!("{bin_path} hook stop --harness claude-code"),
-    );
-    changed |= crate::init::ensure_hook_entry(
-        hooks,
-        "SessionEnd",
-        None,
-        &format!("{bin_path} hook session-end --harness claude-code"),
-    );
-    changed |= crate::init::ensure_hook_entry(
-        hooks,
-        "Notification",
-        Some("permission_prompt|idle_prompt"),
-        &format!("{bin_path} hook notification --harness claude-code"),
-    );
-
-    if changed {
-        if !dry_run {
-            let out = serde_json::to_string_pretty(&root_val)
-                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-            atomic_write_through_links(path, format!("{out}\n").as_bytes())?;
-        }
-        actions.push(format!(
-            "configure global Claude hooks in {}",
-            path.display()
-        ));
     }
     Ok(())
 }

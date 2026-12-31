@@ -1,9 +1,11 @@
 pub mod brief;
+pub mod claude_hooks;
 pub mod cli;
 pub mod config;
 pub mod durable;
 pub mod error;
 pub mod git;
+pub mod git_hook;
 pub mod hook;
 pub mod identity;
 pub mod ingest;
@@ -243,7 +245,22 @@ pub struct DoctorReport {
     pub durable_dir_exists: bool,
     pub mcp_json_exists: bool,
     pub agents_md_managed: bool,
+    /// Whether parley is switched on here, and by what (`init::Enablement::reason`).
+    pub enabled: bool,
+    pub enabled_reason: String,
+    /// `"advisory"` or `"strict"`
+    pub claim_mode: String,
+    /// The user's and the repository's hooks together.
     pub claude_hooks_configured: bool,
+    /// Hooks in `~/.claude/settings.json` (`claude_hooks::HookStatus::status`).
+    pub home_claude_hooks: String,
+    /// Hooks in the repository's `.claude/`.
+    pub repo_claude_hooks: String,
+    /// The git pre-commit check (`git_hook::status`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_check: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_claude_hooks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,7 +285,7 @@ impl DoctorReport {
         let project_id = derive_project_id(&config, git.as_ref(), root);
         Self {
             store_error: Some(err.to_string()),
-            ..Self::without_store(&cwd, git.as_ref(), store_dir, project_id)
+            ..Self::without_store(&cwd, git.as_ref(), store_dir, project_id, &config)
         }
     }
 
@@ -278,14 +295,13 @@ impl DoctorReport {
         git: Option<&GitContext>,
         store_dir: &Path,
         project_id: String,
+        config: &Config,
     ) -> Self {
         let root = git.map_or(cwd, |g| &g.repo_root);
-        // Hooks count wherever Claude Code reads them: this repository's settings
-        // (`parley init --hooks`) or the user-level settings (`parley setup`).
-        let repo_hooks = std::fs::read_to_string(root.join(".claude").join("settings.json"))
-            .map(|s| s.contains("parley hook") || s.contains("parley brief"))
-            .unwrap_or(false);
-        let (missing_claude_hooks, hooks_warning) = claude_hooks_audit();
+        let hooks = ClaudeHooksAudit::of(root);
+        // A store picked with `--store` has its own on/off marker.
+        let picked = config.shared_store.is_none().then_some(store_dir);
+        let enablement = crate::init::resolve_enablement(cwd, git, picked).ok();
         let folder_store = root.join(".parley").join("local");
         let same_dir = |a: &Path, b: &Path| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
         let has_unused_store = git.is_some()
@@ -313,10 +329,21 @@ impl DoctorReport {
             agents_md_managed: std::fs::read_to_string(root.join("AGENTS.md"))
                 .map(|s| s.contains("<!-- parley:start -->"))
                 .unwrap_or(false),
-            claude_hooks_configured: repo_hooks
-                || crate::setup::global_claude_hooks_configured(None),
-            missing_claude_hooks,
-            hooks_warning,
+            enabled: enablement.as_ref().is_some_and(|e| e.enabled),
+            enabled_reason: enablement.map_or_else(|| "none".to_string(), |e| e.reason),
+            claim_mode: if config.claims.is_strict() {
+                "strict"
+            } else {
+                "advisory"
+            }
+            .to_string(),
+            claude_hooks_configured: hooks.together.missing.is_empty(),
+            home_claude_hooks: hooks.home.to_string(),
+            repo_claude_hooks: hooks.repo.to_string(),
+            git_check: git.map(|g| crate::git_hook::status(g).to_string()),
+            config_warnings: config.warnings.clone(),
+            hooks_warning: hooks.warning(),
+            missing_claude_hooks: hooks.missing(),
             orphan_pending_handoffs: Vec::new(),
             store_error: None,
             unused_store_dir: has_unused_store.then(|| folder_store.to_string_lossy().into_owned()),
@@ -567,6 +594,22 @@ impl Engine {
         } else {
             Ok(None)
         }
+    }
+
+    /// Whether [`Self::identity`] can only assume who is calling: nothing names the caller, so
+    /// it takes the one agent that is active in this folder. A person at the same keyboard
+    /// looks just like that agent.
+    pub(crate) fn identity_is_assumed(
+        &self,
+        explicit: Option<&str>,
+        harness: Option<&str>,
+    ) -> bool {
+        self.infer_identity
+            && harness.is_none()
+            && explicit.is_none_or(|s| s.trim().is_empty())
+            && !std::env::var("PARLEY_AGENT_ID").is_ok_and(|s| !s.trim().is_empty())
+            && detect_harness_from_env().is_none()
+            && matches!(self.sole_worktree_session(None), Ok(Some(_)))
     }
 
     /// Registers (or quietly renews) the caller's session on any write, so an agent
@@ -2312,10 +2355,12 @@ impl Engine {
         let since_24h = crate::telemetry::parse_since_window(Some("24h"))
             .ok()
             .flatten();
-        let missing_claude_hooks = crate::setup::global_claude_missing_hooks(None)
-            .filter(|(status, _)| status == "partial")
-            .map(|(_, missing)| missing)
-            .unwrap_or_default();
+        let hooks = ClaudeHooksAudit::of(self.durable_root());
+        let missing_claude_hooks = if hooks.together.status == "partial" {
+            hooks.missing()
+        } else {
+            Vec::new()
+        };
         let mut claims = self.store.list_claims(true)?;
         let mut resource_queues = self.store.list_resource_queues(true)?;
         let mut shared_resources = Vec::new();
@@ -2391,6 +2436,7 @@ impl Engine {
                 self.git.as_ref(),
                 &self.store_dir,
                 self.project_id.clone(),
+                &self.config,
             )
         }
     }
@@ -2581,7 +2627,7 @@ impl Engine {
             })?;
             notified = true;
         }
-        let (missing_claude_hooks, hooks_warning) = claude_hooks_audit();
+        let hooks = ClaudeHooksAudit::of(self.durable_root());
         Ok(UpgradeReport {
             ok: true,
             current_build,
@@ -2598,22 +2644,64 @@ impl Engine {
             planned_notifications,
             notified,
             notified_agents,
-            missing_claude_hooks,
-            hooks_warning,
+            missing_claude_hooks: hooks.missing(),
+            hooks_warning: hooks.warning(),
         })
     }
 }
 
-fn claude_hooks_audit() -> (Vec<String>, Option<String>) {
-    match crate::setup::global_claude_missing_hooks(None) {
-        Some((status, missing)) => {
-            let warn = format!(
-                "Claude Code hooks are {status} (missing: {}). Run `parley setup --hooks-only` to add missing hooks.",
-                missing.join(", ")
-            );
-            (missing, Some(warn))
+/// Claude Code reads the user's hooks and the repository's, so they count together.
+struct ClaudeHooksAudit {
+    home: &'static str,
+    repo: &'static str,
+    together: crate::claude_hooks::HookStatus,
+    /// Claude Code is used here, so missing hooks matter.
+    in_use: bool,
+}
+
+impl ClaudeHooksAudit {
+    fn of(root: &Path) -> Self {
+        let home = crate::store::resolve_home_dir(None);
+        let own = home
+            .as_ref()
+            .map(|h| h.join(".claude").join("settings.json"))
+            .unwrap_or_default();
+        let shared = root.join(".claude").join("settings.json");
+        let local = root.join(".claude").join("settings.local.json");
+        let repo = crate::claude_hooks::inspect(&[&shared, &local]).status;
+        Self {
+            home: crate::claude_hooks::inspect(&[&own]).status,
+            repo,
+            together: crate::claude_hooks::inspect(&[&own, &shared, &local]),
+            in_use: repo != "missing"
+                || home.is_some_and(|h| {
+                    h.join(".claude").is_dir() || h.join(".claude.json").is_file()
+                }),
         }
-        None => (Vec::new(), None),
+    }
+
+    fn missing(&self) -> Vec<String> {
+        if self.in_use {
+            self.together.missing.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn warning(&self) -> Option<String> {
+        const FIX: &str =
+            "Run `parley setup --hooks-only`, or `parley init --hooks` for the hooks of this repository";
+        match self.together.status {
+            _ if !self.in_use => None,
+            "configured" => None,
+            "outdated" => Some(format!(
+                "Claude Code hooks are from an earlier version and don't check edits to notebooks. {FIX}."
+            )),
+            status => Some(format!(
+                "Claude Code hooks are {status} (missing: {}). {FIX}.",
+                self.together.missing.join(", ")
+            )),
+        }
     }
 }
 
