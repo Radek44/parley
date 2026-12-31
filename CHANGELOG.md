@@ -4,6 +4,8 @@ This file lists what changes for people who use parley. The format follows [Keep
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-31
+
 Changes since 0.7.0, which was a tag without a release.
 
 ### Before you upgrade
