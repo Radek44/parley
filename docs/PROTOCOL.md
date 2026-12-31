@@ -297,7 +297,7 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | `parley propose <create\|vote\|list>` | Open proposal (`--key`, `--title`, `--body`, `--max-rounds`, `--durable`) or vote (`--stance agree\|counter\|object`, `--note`, `--escalate`, `--ratify`). A proposal stays open until someone ratifies it. For an agent, `--ratify` needs the agreement of an agent other than the author and no open `counter` or `object` vote, and it is refused with exit code `2` after an escalation. A refused vote saves nothing. `--agent human` can always ratify. |
 | `parley wait` | Block up to `--timeout` seconds (default 30, exit code `0` also when nothing came) for thread/direct messages, proposal updates, `--watch-glob` claim releases, or `--on-handoff` arrivals. |
 | `parley handoff <create\|amend\|accept\|dismiss\|list>` | Structured baton handoffs (creating supersedes prior pending handoffs for the same sender/task; `--to`, `--task`, `--summary`, `--changed-file`, `--verified-cmd`, `--verified-exit`, `--remaining`, `--risk`, `--durable`). Without `--verified-exit` the exit code is stored as `null`, meaning not reported. With several `--verified-cmd`, one `--verified-exit` counts for all of them. `accept` prints the content. A handoff addressed to another agent needs `--force --reason "<why>"` (MCP: `force`, `reason`); the sender and the addressee get a message. |
-| `parley with-lock <target>... -- <cmd...>` | Acquire an exclusive strict lock over target(s), run the command, and release the lock when it ends. Claims you held before stay. Refused at once with exit code `3` when someone else holds the target; otherwise it ends with the command's own exit code. The command line is recorded and shown to the others unless you give `--intent`. |
+| `parley with-lock <target>... -- <cmd...>` | Acquire an exclusive strict lock over target(s), run the command, and release the lock when it ends. Claims you held before stay. Refused at once with exit code `3` when someone else holds the target; otherwise it ends with the command's own exit code. The command line is recorded and shown to the others, without what looks like a key, unless you give `--intent`. |
 | `parley act <kind> <target>` | Note something done outside the repository, such as `parley act pr-merge pr:42` (`--planned`, `--sha`, `--note`, `--list`). |
 | `parley hold <target>` | Ask everyone not to act on a lane, task or pull request (`--reason`, `--until`, `--release`, `--list`). `parley act` then refuses, unless `--override-hold` is given. |
 | `parley promote <id>` | Export a live fact, task, handoff, or proposal to `.parley/`. |
@@ -344,6 +344,8 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - Result keys without a dedicated text rendering are printed as `key: value` lines, so no field is dropped silently.
 - Errors set `isError: true`. Text mode returns `error: <message>` plus one `conflict:` line per strict conflict; JSON mode returns `{"error", "exit_code", "conflicts"?}`.
 - `format` is accepted on every tool and is deliberately left out of the tool schemas to keep `tools/list` small.
+- Parameters that a tool doesn't have are named in a `note:` line, in JSON mode in `call_notes`. The call goes on without them.
+- Every tool that stores text takes `allow_secret_like`. With `secret_action = "warn"`, a `note:` line says which text looks like a key.
 - `parley_task` accepts `add` and `update` as aliases of `upsert`.
 - Guessed parameter names are accepted, because harnesses that load schemas on demand let a model call a tool before it has seen the schema: `parley_claim` takes `paths`, `path`, `files`, `file`, `glob` or `patterns` for `globs`; `parley_message` takes `message`, `text` or `content` for `body` and maps the kinds `answer`, `reply`, `response`, `note`, `status` and `update` to `info`; `parley_fact` takes `evidence` as a plain string (a commit hash becomes `kind: "commit"`, anything else `kind: "inspection"` plus a `doc_refs` entry).
 - Every list parameter also accepts a single string or a JSON array serialized into a string.
@@ -376,7 +378,7 @@ The same tools and resources are served as JSON-RPC 2.0 over HTTP/1.1: `POST /mc
 | Every `Host` header names a loopback host (port optional). A request with no `Host` passes. | Only when no `--auth-token` / `PARLEY_MCP_TOKEN` is set | `403 {"error":"host not allowed"}` |
 | `Authorization: Bearer <token>` matches (constant-time). | `POST` only, when a token is set | `401 {"error":"unauthorized"}` |
 
-- Set the token in `PARLEY_MCP_TOKEN` instead of using `--auth-token`, so that it doesn't show in the list of processes. An empty value counts as no token.
+- Set the token in `PARLEY_MCP_TOKEN` instead of using `--auth-token`, so that it doesn't show in the list of processes. With an empty value the server doesn't start.
 - The connection isn't encrypted. Whoever has the token can act as any agent.
 - Binding to a non-loopback address without a token is refused at startup.
 - The `Host` check hardens a tokenless loopback server: it refuses DNS-rebinding requests and requests that a tunnel or reverse proxy forwards under its public hostname. It does not stop a proxy configured to rewrite `Host` to `localhost`, so it is not access control. Any client that is not on the same machine needs a token.

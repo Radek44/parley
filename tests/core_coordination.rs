@@ -788,7 +788,9 @@ scope = ["src/other/**"]
     );
     assert_eq!(code, 0, "stderr={err}");
     let stats: Value = serde_json::from_str(&stats_out).unwrap();
-    assert_eq!(stats["source"], "live_telemetry");
+    // "mixed" when the clock ticked between the first event and the first record.
+    let source = stats["source"].as_str().unwrap();
+    assert!(["live_telemetry", "mixed"].contains(&source), "{stats}");
     assert!(
         stats["spend"]["mcp_schema_tokens"].as_u64().unwrap() > 0,
         "{stats}"

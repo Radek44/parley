@@ -72,7 +72,7 @@ pub fn resolve_pool_db_path(store_spec: &str, base_dir: &Path) -> Result<PathBuf
     if looks_like_db_file {
         if let Some(parent) = expanded.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
+                crate::store::create_store_dir(parent).map_err(|e| {
                     AppError::Io(std::io::Error::new(
                         e.kind(),
                         format!(
@@ -86,7 +86,7 @@ pub fn resolve_pool_db_path(store_spec: &str, base_dir: &Path) -> Result<PathBuf
         return Ok(expanded);
     }
 
-    std::fs::create_dir_all(&expanded).map_err(|e| {
+    crate::store::create_store_dir(&expanded).map_err(|e| {
         AppError::Io(std::io::Error::new(
             e.kind(),
             format!(

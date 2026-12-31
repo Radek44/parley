@@ -6,7 +6,12 @@ impl Store {
         if kind.is_empty() {
             return Err(AppError::InvalidInput("action kind cannot be empty".into()));
         }
-        let target = req.target.trim().to_string();
+        let target = guard_text(
+            "target",
+            req.target.trim(),
+            &self.config.security,
+            req.allow_secret_like,
+        )?;
         if target.is_empty() {
             return Err(AppError::InvalidInput(
                 "action target cannot be empty".into(),

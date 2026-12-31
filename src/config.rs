@@ -551,9 +551,9 @@ fn asks_for_defaults(value: &toml::Value, default: Option<&toml::Value>) -> bool
     }
 }
 
-/// Names from a config file for a warning: a few, short and on one line, because the warning
-/// is shown to agents and the file comes with a clone.
-fn shown_names(names: &[String]) -> String {
+/// Names from a config file or a call for a warning: a few, short and on one line, because the
+/// warning is shown to agents and the file comes with a clone.
+pub(crate) fn shown_names(names: &[String]) -> String {
     const MAX_NAMES: usize = 5;
     const MAX_CHARS: usize = 48;
     let mut out: Vec<String> = names

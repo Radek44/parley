@@ -29,7 +29,7 @@ parley lets agents that work for the same person tell each other what they are d
 ## Where your data is
 
 - The live store is a SQLite database in the repository's git folder, `.git/parley/state.db`. In a folder without git it is in `.parley/local`. Clones that you let share a store use `~/.local/share/parley`. `~/.parley/registry.json` lists your projects.
-- Nothing is encrypted. The files get your system's usual permissions. On most systems other users of the same computer can read them if they can open the folder.
+- Nothing is encrypted. Only your account can open a store folder that parley creates. Folders from earlier versions and folders you created yourself keep their permissions; `chmod 700 .git/parley` changes them.
 - Records in `.parley/` are made to be committed. Everyone who can read the repository can read them.
 - parley sends nothing to other computers. `parley task sync --github` starts GitHub's `gh` program, which does.
 
@@ -48,16 +48,17 @@ A repository's settings can't choose a store outside the repository, and they ca
 - The connection isn't encrypted.
 - Without a token the server listens only on your own computer, and every program there can use it.
 - With a token, whoever has it can act as any agent, read all messages, and use the stores of other folders that your account can open.
-- Set the token in `PARLEY_MCP_TOKEN`. On the command line it would show in the list of processes. An empty value counts as no token. Don't paste the output of `parley mcp --help` anywhere while the variable is set, because it shows the value.
+- Set the token in `PARLEY_MCP_TOKEN`. On the command line it would show in the list of processes. With an empty value the server doesn't start.
 - `GET /health` answers without a token and shows parley's version.
 - Don't open the port to a network you don't trust.
 
 ## The secret scan
 
-parley refuses text that looks like a key in the main text fields: facts, messages, proposals, notes, tasks and the texts of a handoff. This catches accidents, not intent.
+By default, parley refuses text that looks like a key before it stores it: in messages, facts, tasks, proposals, handoffs, claims and session summaries, including reported commands and links. This catches accidents, not intent.
 
 - It knows AWS access keys, GitHub tokens, keys that begin with `sk-`, PEM private keys, `Bearer` tokens and URLs with a password in them. Other formats pass.
-- It doesn't look at the intent of a claim, the summary of a session, command lines, file names or links, or at records that are read from `.parley/`.
-- `--allow-secret-like` skips it for one command.
+- It doesn't look at names, such as those of files, claims, tasks and agents, or at records that are read from `.parley/`.
+- `--allow-secret-like` skips it for one command. It doesn't apply to records that go into `.parley/`, because they are made to be committed.
+- With `secret_action = "warn"` it only warns, and with `scan_secrets = false` it is off.
 
-`parley with-lock` records the command line and shows it to the other agents. Don't put a secret in it, or describe the command with `--intent` instead.
+`parley with-lock` records the command line and shows it to the other agents. What looks like a key is taken out, but the scan doesn't know every kind of secret. Describe such a command with `--intent` instead.

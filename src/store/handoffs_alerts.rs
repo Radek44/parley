@@ -680,6 +680,8 @@ impl Store {
             )?);
         }
 
+        let verified = guard_verified(req.verified, &self.config.security, req.allow_secret_like)?;
+
         let is_fresh = req.id.is_none();
         let task_id = match req.task_id {
             Some(tid) if is_fresh => Some(self.validate_handoff_task_id(&tid)?),
@@ -739,7 +741,7 @@ impl Store {
             branch: req.branch.clone(),
             summary: summary.clone(),
             changed_files: norm_changed,
-            verified: req.verified,
+            verified,
             remaining,
             risks,
             status: "pending".to_string(),
@@ -856,7 +858,7 @@ impl Store {
             h.changed_files = norm;
         }
         if let Some(verified) = req.verified {
-            h.verified = verified;
+            h.verified = guard_verified(verified, &self.config.security, req.allow_secret_like)?;
         }
         if let Some(rem) = req.remaining {
             let mut guarded = Vec::with_capacity(rem.len());

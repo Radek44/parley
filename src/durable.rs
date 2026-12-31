@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::error::AppError;
 use crate::model::{Fact, FactEvidence, Handoff, Proposal, ProposalVote, Task, VerifiedCommand};
-use crate::security::guard_text;
+use crate::security::{check_record, guard_text};
 use crate::store::{FactRecordRequest, HandoffCreateRequest, Store, TaskUpsertRequest};
 use crate::util::{atomic_write, is_link};
 use serde::{Deserialize, Serialize};
@@ -137,6 +137,31 @@ fn slug_for_filename(input: &str) -> String {
     }
 }
 
+/// The file name for the record that calls itself `own` in its `field`. Different keys can have
+/// the same plain name (`api.dates`, `api-dates`): the first keeps it, and the others get a
+/// short ending, so that no record replaces another one.
+fn record_name(repo_root: &Path, subdir: &str, field: &str, own: &str) -> String {
+    let dir = repo_root.join(".parley").join(subdir);
+    let key_in = |path: &Path| -> Option<String> {
+        let raw = String::from_utf8(std::fs::read(path).ok()?).ok()?;
+        let fields: serde_yaml::Value = serde_yaml::from_str(split_frontmatter(&raw)?.0).ok()?;
+        Some(fields.get(field)?.as_str()?.to_string())
+    };
+    // `None` when there is no such file. One that can't be read as a record isn't ours.
+    let is_own = |name: &str| -> Option<bool> {
+        let path = dir.join(format!("{name}.md"));
+        let is_file = std::fs::symlink_metadata(&path).ok()?.is_file();
+        is_file.then(|| key_in(&path).as_deref() == Some(own))
+    };
+    let plain = slug_for_filename(own);
+    let with_ending = format!("{plain}-{}", &sha256_hex(own.as_bytes())[..8]);
+    if is_own(&with_ending) == Some(true) || is_own(&plain) == Some(false) {
+        with_ending
+    } else {
+        plain
+    }
+}
+
 /// Record ids become file names, so only plain names are accepted.
 fn is_plain_record_id(id: &str) -> bool {
     !id.is_empty()
@@ -154,6 +179,7 @@ fn write_record_file(
     subdir: &str,
     name: &str,
     content: &str,
+    config: &Config,
 ) -> Result<(String, PathBuf), AppError> {
     if !is_plain_record_id(name) {
         return Err(AppError::InvalidInput(format!(
@@ -174,6 +200,8 @@ fn write_record_file(
         }
     }
     let abs_path = repo_root.join(&rel_path);
+    let before = std::fs::read_to_string(&abs_path).unwrap_or_default();
+    check_record(content, &before, &config.security)?;
     atomic_write(&abs_path, content.as_bytes())?;
     Ok((rel_path, abs_path))
 }
@@ -469,8 +497,8 @@ pub fn write_durable_fact(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("yaml serialize: {e}")))?;
     let content = format!("---\n{yaml}---\n{}\n", fact.statement);
 
-    let slug = slug_for_filename(&fact.key);
-    let (rel_path, abs_path) = write_record_file(repo_root, "decisions", &slug, &content)?;
+    let slug = record_name(repo_root, "decisions", "key", &fact.key);
+    let (rel_path, abs_path) = write_record_file(repo_root, "decisions", &slug, &content, config)?;
     store.set_durable_ingest_hash(&rel_path, &sha256_hex(content.as_bytes()))?;
     store.mark_durable("facts", &fact.id)?;
     Ok(abs_path)
@@ -516,8 +544,8 @@ pub fn write_durable_task(
     };
     let content = format!("---\n{yaml}---\n{body}");
 
-    let slug = slug_for_filename(&task.id);
-    let (rel_path, abs_path) = write_record_file(repo_root, "tasks", &slug, &content)?;
+    let slug = record_name(repo_root, "tasks", "id", &task.id);
+    let (rel_path, abs_path) = write_record_file(repo_root, "tasks", &slug, &content, config)?;
     store.set_durable_ingest_hash(&rel_path, &sha256_hex(content.as_bytes()))?;
     store.mark_durable("tasks", &task.id)?;
     Ok(abs_path)
@@ -559,7 +587,8 @@ pub fn write_durable_handoff(
     }
     let content = format!("---\n{yaml}---\n{body}");
 
-    let (rel_path, abs_path) = write_record_file(repo_root, "handoffs", &handoff.id, &content)?;
+    let (rel_path, abs_path) =
+        write_record_file(repo_root, "handoffs", &handoff.id, &content, config)?;
     store.set_durable_ingest_hash(&rel_path, &sha256_hex(content.as_bytes()))?;
     store.mark_durable("handoffs", &handoff.id)?;
     Ok(abs_path)
@@ -592,7 +621,8 @@ pub fn write_durable_proposal(
         .map_err(|e| AppError::Internal(anyhow::anyhow!("yaml serialize: {e}")))?;
     let content = format!("---\n{yaml}---\n{}\n", proposal.body);
 
-    let (rel_path, abs_path) = write_record_file(repo_root, "proposals", &proposal.id, &content)?;
+    let (rel_path, abs_path) =
+        write_record_file(repo_root, "proposals", &proposal.id, &content, config)?;
     store.set_durable_ingest_hash(&rel_path, &sha256_hex(content.as_bytes()))?;
     store.mark_durable("proposals", &proposal.id)?;
     Ok(abs_path)

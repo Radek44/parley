@@ -90,7 +90,15 @@ impl Store {
             req.allow_secret_like,
         )?;
         let doc_refs = match req.doc_refs {
-            Some(list) => normalize_doc_refs(&list, repo_root)?,
+            Some(list) => {
+                let list = guard_list(
+                    "doc_refs",
+                    &list,
+                    &self.config.security,
+                    req.allow_secret_like,
+                )?;
+                normalize_doc_refs(&list, repo_root)?
+            }
             None => existing
                 .as_ref()
                 .map(|t| t.doc_refs.clone())
@@ -100,8 +108,7 @@ impl Store {
         let durable = req
             .durable
             .unwrap_or_else(|| existing.as_ref().map(|t| t.durable).unwrap_or(false));
-        let url = req
-            .url
+        let url = guard_opt_text("url", req.url, &self.config.security, req.allow_secret_like)?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| existing.as_ref().and_then(|t| t.url.clone()));
@@ -313,6 +320,7 @@ impl Store {
         &self,
         items: Vec<Result<TaskUpsertRequest, AppError>>,
         repo_root: Option<&Path>,
+        write_file: impl Fn(&Task) -> Result<(), AppError>,
     ) -> Result<(Vec<Task>, crate::model::BatchWriteReport), AppError> {
         self.conn.execute_batch("BEGIN IMMEDIATE;")?;
         let mut written = Vec::new();
@@ -326,7 +334,9 @@ impl Store {
                 let _ = self.conn.execute_batch("ROLLBACK;");
                 return Err(e.into());
             }
-            match item.and_then(|req| self.upsert_task(req, repo_root)) {
+            // An item whose file is refused fails like one with an invalid value.
+            let saved = item.and_then(|req| self.upsert_task(req, repo_root));
+            match saved.and_then(|done| write_file(&done).map(|()| done)) {
                 Ok(task) => {
                     if let Err(e) = self.conn.execute_batch(&format!("RELEASE SAVEPOINT {sp};")) {
                         let _ = self.conn.execute_batch("ROLLBACK;");
