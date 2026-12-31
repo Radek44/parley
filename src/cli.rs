@@ -666,7 +666,7 @@ pub struct FactArgs {
     pub passed: Option<bool>,
     #[arg(long = "doc-ref")]
     pub doc_refs: Vec<String>,
-    /// Show the fact at the top of every full brief
+    /// Show the fact in every full brief
     #[arg(long)]
     pub pinned: bool,
     /// Also write it to `.parley/decisions/`, to be committed

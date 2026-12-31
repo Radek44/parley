@@ -49,7 +49,7 @@ Here `setup` also copies the program to `~/.local/bin` and connects your agents 
 
 On Windows, use parley inside WSL (Windows Subsystem for Linux).
 
-**What `setup` changes.** It adds parley's MCP server and a few lines of instructions to the settings of the agents it finds in your home folder, and hooks to Claude Code. To see the list of changes without making them, run `parley setup --dry-run`. Restart open agent sessions afterwards.
+**What `setup` changes.** It adds parley's MCP server and a few lines of instructions to the settings of the agents it finds in your home folder, and hooks to Claude Code. If it finds none, it prepares Antigravity, Codex and Claude Code. To see the list of changes without making them, run `parley setup --dry-run`. Restart open agent sessions afterwards.
 
 ## First steps
 
@@ -106,7 +106,7 @@ The last brief has the decision and the handoff, with what is left to do. The te
 
 ### Use it yourself
 
-Add `--agent human` when you type a command next to a running agent. Without it, parley takes the only active agent in that folder to be the one speaking.
+Add `--agent human` when you type a command next to a running agent. Without it, when Claude Code, Codex or another known agent is the only one active in that folder, parley takes your command for one of that agent's.
 
 ```bash
 parley --agent human task add --id T-1 --title "Update the auth docs" --owner ann
@@ -161,7 +161,7 @@ writable_roots = ["/path/to/repo/.git/parley"]
 - **It isn't a security boundary.** Agent names are labels, and every agent can read all messages. See [SECURITY.md](SECURITY.md).
 - **It doesn't merge code.** Two agents in different worktrees can still end up with a merge conflict.
 
-parley keeps a count of the tokens it uses in the same local store and sends nothing anywhere.
+parley keeps a count of the tokens it uses in the same local store. It uses the network only when you start one of two commands: `parley task sync --github` runs GitHub's `gh` program, and `parley mcp --http` lets MCP clients connect over HTTP.
 
 ## Remove it
 

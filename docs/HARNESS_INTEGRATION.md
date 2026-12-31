@@ -12,10 +12,10 @@ Every agent has a name, its `agent_id`. parley picks one and remembers it, so th
 
 1. `--agent <id>`, or the `agent_id` parameter of an MCP tool.
 2. The environment variable `PARLEY_AGENT_ID` (recommended for scripts and CI).
-3. In a shell command without `--agent` and `--harness`: the Claude Code window that started it, otherwise the only active agent in this worktree. This way `parley with-lock` in an agent's shell acts as that agent.
+3. In a shell command without `--agent` and `--harness`: the Claude Code window that started it, otherwise the only active agent in this worktree. Agents that parley doesn't know the harness of (`other`) don't count here. This way `parley with-lock` in an agent's shell acts as that agent.
 4. The name remembered for this worktree and harness (`<store>/identities/<worktree_hash>-<harness>.json`). At first use it is `<harness>-<worktree_slug>-<short_hash>`, for example `codex-wt-auth-f90e`. The harness comes from `--harness`, `PARLEY_HARNESS`, Claude Code's own variables, or the name an MCP client gives.
 
-**When you type commands yourself,** rule 3 applies to you too. With exactly one agent active, a plain `parley msg` is sent in its name, `parley release` gives up its claims and `parley leave` ends its session. Add `--agent human`, or set `PARLEY_AGENT_ID=human` in your terminal.
+**When you type commands yourself,** rule 3 applies to you too. With exactly one such agent active, a plain `parley msg` is sent in its name, `parley release` gives up its claims and `parley leave` ends its session. Add `--agent human`, or set `PARLEY_AGENT_ID=human` in your terminal.
 
 **Several Claude Code windows in one checkout** are several agents. The first live window has the checkout's id from step 4; each further one gets that id with a suffix (`claude-code-repo-90b0-3fc4`). Its hooks, shell commands and stdio MCP server all resolve to the same id, also after `/clear`, `/compact` and when the session is resumed later. When the first window has closed, the next new one continues under the checkout's id, with its messages, tasks and handoffs.
 
@@ -182,7 +182,7 @@ In a folder without git, a plain `parley init` doesn't switch the hooks on. Use 
 
 It is a reminder, not a guard. It doesn't notice a conflict when:
 
-- exactly one agent is active in the worktree, and you commit without `PARLEY_AGENT_ID=human`: parley then takes the commit to be that agent's own ([§1.1](#11-agent_id-resolution-order))
+- exactly one agent with a known harness, such as Claude Code or Codex, is active in the worktree, and you commit without `PARLEY_AGENT_ID=human`: parley then takes the commit to be that agent's own ([§1.1](#11-agent_id-resolution-order))
 - a file name contains spaces or letters outside ASCII
 - git's `core.hooksPath` points to another folder, as tools like husky set it
 
