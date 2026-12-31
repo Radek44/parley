@@ -1,22 +1,23 @@
-# `parley` Harness Integration Guide
+# Connecting agents to `parley`
 
-This document defines how independent agent harnesses (**Claude Code**, **Codex**, **Antigravity**, **Cursor**, **Gemini CLI**, **OpenCode**, and plain shell agents) adopt `parley` reliably with minimal token overhead.
+`parley setup` connects **Claude Code**, **Codex**, **Antigravity** and **Cursor**. Any other program that can start an MCP server can use `parley mcp`, and any agent with a shell can use the commands. (A *harness* is the program an agent runs in.)
 
 ---
 
 ## 1. Agent Identity & Session Continuity
 
-Because different harnesses invoke MCP servers or CLI commands in different ways—and frequently undergo context compaction mid-task—`agent_id` resolution is deterministic and persistent.
+Every agent has a name, its `agent_id`. parley picks one and remembers it, so that an agent keeps its claims, messages and handoffs after a restart or when its conversation is compacted. The name is a label, not a login: any program that can write to the store can use any name.
 
 ### 1.1 `agent_id` Resolution Order
 
-1. Explicit `--agent <id>` flag or `agent_id` MCP parameter.
-2. `PARLEY_AGENT_ID` environment variable (recommended for CI, parallel worktree scripts, or multi-instance sessions).
-3. Harness inference (`--harness`, `PARLEY_HARNESS`, MCP `initialize.params.clientInfo.name`, or single persisted identity in `<store>/identities/`).
-4. Persisted session identity file in the store (`<store>/identities/<worktree_hash>-<harness>.json`).
-5. Deterministic fallback: `<harness>-<worktree_slug>-<short_hash>` (e.g., `codex-wt-auth-f90e`).
+1. `--agent <id>`, or the `agent_id` parameter of an MCP tool.
+2. The environment variable `PARLEY_AGENT_ID` (recommended for scripts and CI).
+3. In a shell command without `--agent` and `--harness`: the Claude Code window that started it, otherwise the only active agent in this worktree. Agents that parley doesn't know the harness of (`other`) don't count here. This way `parley with-lock` in an agent's shell acts as that agent.
+4. The name remembered for this worktree and harness (`<store>/identities/<worktree_hash>-<harness>.json`). At first use it is `<harness>-<worktree_slug>-<short_hash>`, for example `codex-wt-auth-f90e`. The harness comes from `--harness`, `PARLEY_HARNESS`, Claude Code's own variables, or the name an MCP client gives.
 
-**Several Claude Code windows in one checkout** are several agents. The first live window has the checkout's id from steps 4 and 5; each further one gets that id with a suffix (`claude-code-repo-90b0-3fc4`). Its hooks, shell commands and stdio MCP server all resolve to the same id, also after `/clear`, `/compact` and when the session is resumed later. When the first window has closed, the next new one continues under the checkout's id, with its messages, tasks and handoffs.
+**When you type commands yourself,** rule 3 applies to you too. With exactly one such agent active, a plain `parley msg` is sent in its name, `parley release` gives up its claims and `parley leave` ends its session. Add `--agent human`, or set `PARLEY_AGENT_ID=human` in your terminal.
+
+**Several Claude Code windows in one checkout** are several agents. The first live window has the checkout's id from step 4; each further one gets that id with a suffix (`claude-code-repo-90b0-3fc4`). Its hooks, shell commands and stdio MCP server all resolve to the same id, also after `/clear`, `/compact` and when the session is resumed later. When the first window has closed, the next new one continues under the checkout's id, with its messages, tasks and handoffs.
 
 This needs Claude Code 2.1.214 or newer, which sets `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID`. Older versions, other harnesses and clients of `parley mcp --http` share one id per checkout and harness; give each its own `--agent` or `PARLEY_AGENT_ID` there. One session opened in two windows at once counts as one agent, and so do the subagents of a window unless they pass an `agent_id`. After upgrading parley from 0.7 or older, restart open Claude Code windows: their MCP servers keep the shared id until then.
 
@@ -25,19 +26,23 @@ This needs Claude Code 2.1.214 or newer, which sets `CLAUDE_PID` and `CLAUDE_COD
 When a long-running agent compacts its conversation history, recovery requires **one call**:
 
 - Calling `parley_brief` (or `parley brief`) with the same `agent_id` renews the existing session lease, preserves active claims, and returns pinned invariants, conflicts, unread threads, and reality warnings in ~600–900 tokens.
-- Harnesses with lifecycle hooks (e.g., Claude Code `SessionStart` on `compact`) inject `parley brief --format md` automatically right after compaction.
+- Harnesses with lifecycle hooks (e.g., Claude Code `SessionStart` on `compact`) add a brief automatically right after compaction.
 
 ---
 
 ## 2. Harness Integration Matrix
 
-| Harness | Primary Surface | Auto-Brief Mechanism | Guardrails / Hooks |
+| Harness | Connected by | Brief at the start | Checks |
 |---|---|---|---|
-| **Claude Code** | Stdio MCP (`.mcp.json`) + CLI | `SessionStart` hook running `parley brief --harness claude-code --format md` | `PreToolUse` claim check; `SessionEnd` running `parley leave` |
-| **Codex (CLI)** | Stdio MCP (`~/.codex/config.toml`) + CLI | `AGENTS.md` rule calling `parley_brief` on turn 1 | Optional `parley` pre-commit hook |
-| **Codex (Cloud)** | CLI (`parley`) + durable `.parley/` | `AGENTS.md` + `parley brief` reading committed `.parley/` | Commit `.parley/handoffs/` & `.parley/decisions/` to PR branch |
-| **Antigravity** | Stdio MCP + `SKILL.md` | Portable `parley` skill + workspace rule | `parley_brief` on start, `parley_handoff` / `parley_leave` on wrap-up |
-| **Cursor / Gemini CLI / OpenCode** | Stdio MCP (if supported) or `parley` CLI | `AGENTS.md` / `.cursor/rules/` instruction snippet | `parley brief` + `parley claim` via shell tool |
+| **Claude Code** | `parley setup`: MCP server, instructions, skill, hooks | Automatic, by a hook | Automatic, by hooks: claims before an edit, messages during a turn and before it stops |
+| **Codex (CLI)** | `parley setup`: MCP server, instructions, skill | The agent has to follow the instructions | None. Shell commands need the [sandbox setting](#32-codex-cli--cloud) |
+| **Codex (Cloud)** | `AGENTS.md`, and `parley` if you install it there | The agent has to follow the instructions | None. Sees only what is committed in `.parley/` |
+| **Antigravity** | `parley setup`: MCP server, instructions, skill | The agent has to follow the instructions | None |
+| **Cursor** | `parley setup`: MCP server, rule | The agent has to follow the instructions | None |
+| **Other MCP clients** | Your own entry for `parley mcp` | The agent has to follow the instructions | None |
+| **Shell only** | The commands, and the block in `AGENTS.md` | The agent has to follow the instructions | None |
+
+The git pre-commit check ([§5](#5-optional-git-check)) works with every agent.
 
 ---
 
@@ -45,20 +50,20 @@ When a long-running agent compacts its conversation history, recovery requires *
 
 ### 3.0 One-Command Global Installation (`parley setup`)
 
-Instead of editing JSON/TOML files per harness, run:
-
 ```bash
-parley setup            # auto-detects installed harnesses and wires them all
-parley doctor --global  # verifies ~/.local/bin/parley, MCP configs, and skills
+parley setup
+parley doctor --global
 ```
 
-`parley setup` installs the binary to `~/.local/bin/parley` and configures:
+The first command connects the agents it finds in your home folder (Antigravity, Codex and Claude Code if it finds none). `--claude`, `--codex`, `--antigravity` and `--cursor` pick them by hand, and `--dry-run` only shows the changes. The second command shows what is installed.
+
+`parley setup` copies the program to `~/.local/bin/parley` (not with `--no-install-bin`) and configures:
 - **Antigravity**: `~/.gemini/config/mcp_config.json`, `~/.gemini/config/skills/parley/SKILL.md`, and 4-line rule in `~/.gemini/GEMINI.md`
 - **Codex**: `~/.codex/config.toml` (`[mcp_servers.parley]`, comment-preserving), `~/.agents/skills/parley/SKILL.md`, and 4-line rule in `~/.codex/AGENTS.md`
-- **Claude Code**: `~/.claude.json` (`mcpServers.parley`), `~/.claude/skills/parley/SKILL.md`, 4-line rule in `~/.claude/CLAUDE.md`, and silent-when-solo global hooks in `~/.claude/settings.json` (`SessionStart`, `PreToolUse`, `Stop`, `SessionEnd`)
+- **Claude Code**: `~/.claude.json` (`mcpServers.parley`), `~/.claude/skills/parley/SKILL.md`, 4-line rule in `~/.claude/CLAUDE.md`, and hooks in `~/.claude/settings.json` (`SessionStart`, `PreToolUse`, `Stop`, `Notification`, `SessionEnd`) that do nothing in repositories without parley
 - **Cursor**: `~/.cursor/mcp.json` (`mcpServers.parley`) and `~/.cursor/rules/parley.mdc`
 
-Pass `--no-global-rules` or `--no-global-hooks` to skip installing global rules or global Claude hooks, or `--uninstall` to cleanly remove all Parley entries while preserving user rules and other hooks.
+Pass `--no-global-rules` or `--no-global-hooks` to skip installing global rules or global Claude hooks, or `--uninstall` to remove parley's entries. Your own rules and other hooks stay, and so does the program in `~/.local/bin`. Restart open agent sessions after `setup`.
 
 Global `parley mcp` instances inspect the caller's working directory on `initialize`: if the repo is `parley enable`d, they auto-join and return `instructions` with the agent's ID and active peers; if run from a parent workspace or `/` near active coordinated repos, `instructions` directs the orchestrator to call `parley_discover` and `parley_brief(workspace: "<repo>")`; and on unenabled solo repos they stay silent. Every `parley_*` tool accepts an optional `workspace` parameter (and `?workspace=<path>` on `parley://*` resources).
 
@@ -75,13 +80,13 @@ Global `parley mcp` instances inspect the caller's working directory on `initial
      }
    }
    ```
-2. **Silent-When-Solo Lifecycle Hooks (`~/.claude/settings.json` via `parley setup`, or `.claude/settings.json` via `parley init --hooks`)**:
-   - **`SessionStart`** (including post-compaction): Runs `parley hook session-start --harness claude-code` globally (or `parley brief` in per-repo mode). Silent with zero directory creation on unenabled solo repos. Claude Code adds a `SessionStart` hook's plain stdout to the model's context.
-   - **`PreToolUse` (`Edit|Write|MultiEdit`)**: Runs `parley hook pre-edit --harness claude-code`. Checks the target path from the stdin payload against peers' exclusive claims. A conflict is added to the model's context once per conflict (repeated after 15 minutes if it still holds); with `--block` the edit is refused instead.
+2. **Hooks**. `parley setup` installs all of the following in `~/.claude/settings.json`. `parley init --hooks` writes only the first and the last to the repository's `.claude/settings.json`, so a team that uses it alone gets no warning before an edit and no messages during a turn. With both, the brief at the start appears twice.
+   - **`SessionStart`** (including post-compaction): Runs `parley hook session-start --harness claude-code` (`parley brief` when it comes from `init --hooks`). Silent, and creates nothing, in repositories where parley is off. Claude Code adds a `SessionStart` hook's plain stdout to the model's context.
+   - **`PreToolUse` (`Edit|Write|MultiEdit`)**: Runs `parley hook pre-edit --harness claude-code`. Checks the target path from the stdin payload against peers' exclusive claims. A conflict is added to the model's context once per conflict (repeated after 15 minutes if it still holds); with `--block`, or with `enforcement = "strict"` in `.parley/config.toml`, the edit is refused instead. Changes made with `NotebookEdit` or through a shell command are not checked.
    - **`PreToolUse` (`Bash|mcp__.*`)**: Runs `parley hook pre-tool --harness claude-code`. Adds unread direct messages, intents, requests, blockers and new peer claims to the model's context, each item once. Calls to parley itself (`mcp__…__parley_*` tools, the `parley` CLI) are skipped.
    - **`Stop`**: Runs `parley hook stop --harness claude-code`. If messages addressed to the agent, blockers, or new incoming requests are unread, the agent is handed their text and continues its turn once to deal with them. Other inbox items (open proposals, older unread mail) become a one-time note for the human.
    - **`Notification`** (`permission_prompt|idle_prompt`): Runs `parley hook notification --harness claude-code` to mark the session `blocked` so its claims survive while it waits on a human.
-   - **`SessionEnd`**: Runs `parley hook session-end --harness claude-code` to release claims and leave cleanly.
+   - **`SessionEnd`**: Runs `parley hook session-end --harness claude-code` (`parley leave` when it comes from `init --hooks`) to release claims and leave cleanly.
 
    **How hook output reaches the model.** Claude Code only adds plain hook stdout to the model's context for a few events (`SessionStart`, `UserPromptSubmit`). For `PreToolUse` and `Stop` it reads a JSON reply, so when the stdin payload carries `hook_event_name`, parley answers in that form:
 
@@ -109,37 +114,38 @@ Global `parley mcp` instances inspect the caller's working directory on `initial
    args = ["mcp", "--harness", "codex"]
    ```
 2. **`AGENTS.md`**: Managed snippet instructing Codex to call `parley_brief` (or `parley brief`) before exploring.
-3. **Local sandbox**: by default Codex keeps `.git` read-only for shell commands, and the store is in `.git/parley`. `parley claim`, `parley with-lock` and other commands then stop with an error that names the folder. To allow only that folder, add its full path to `~/.codex/config.toml`:
+3. **Local sandbox**: by default Codex keeps `.git` read-only for shell commands, and the store is in `.git/parley`. `parley claim`, `parley with-lock` and other commands that an agent runs in its shell then stop with an error that names the folder. To allow only that folder, add its full path to `~/.codex/config.toml`:
    ```toml
    [sandbox_workspace_write]
    writable_roots = ["/path/to/repo/.git/parley"]
    ```
-   For a linked worktree, use the main repository's `.git/parley`. `parley doctor` shows the path. Tested on macOS with Codex 0.163.0.
+   For a linked worktree, use the main repository's `.git/parley`. `parley doctor` shows the path. Without this setting an agent can't use `with-lock`, because there is no MCP tool for it. Tested on macOS with Codex 0.163.0.
 4. **Codex Cloud / Remote Sandboxes**:
    - Ingests committed files under `<repo-root>/.parley/{decisions,tasks,handoffs,proposals}/`.
    - Emits durable handoffs (`parley handoff create --durable ...`) and commits them alongside PR branch changes.
 
-### 3.3 Antigravity
+### 3.3 Antigravity and Cursor
 
-1. **MCP Config**: Register `parley mcp --harness antigravity`.
-2. **Portable Skill (`.agents/skills/parley/SKILL.md`)**: Installed by `parley init --skill`.
+`parley setup` does everything. To connect one by hand, register the command `parley mcp --harness antigravity` or `parley mcp --harness cursor` as an MCP server. `parley init --skill` adds parley's skill to a repository as `.agents/skills/parley/SKILL.md`.
 
-### 3.4 Generic / Shell-Only Harnesses
+### 3.4 Agents with only a shell
+
+Quote patterns such as `"src/billing/**"`. Otherwise the shell replaces them with the files that exist now, or zsh stops with `no matches found`.
 
 ```bash
 parley brief --harness other --format md
-parley claim src/billing/** resource:full-gate --intent "Refactor invoice tax calculation"
-parley fact billing.rounding "All currency math uses integer cents." --scope src/billing/** --pinned
+parley claim "src/billing/**" resource:full-gate --intent "Refactor invoice tax calculation"
+parley fact billing.rounding "All currency math uses integer cents." --scope "src/billing/**" --pinned
 parley propose create --key billing.tax --title "Round per line" --body "Apply rounding per line item"
-parley handoff create --summary "..." --verified-cmd "pytest tests/billing" --durable
+parley handoff create --summary "Rounding fixed in invoices" --verified-cmd "pytest tests/billing" --verified-exit 0 --durable
 parley leave
 ```
 
 ---
 
-## 4. Bootstrapper (`parley init`)
+## 4. `parley init`
 
-`parley init` wires a repository idempotently without clobbering existing instructions:
+`parley init` switches parley on for a repository. It adds this block to `AGENTS.md`, and to `CLAUDE.md` if that file exists or `--hooks` is given, and an entry to `.mcp.json`. Your own text in these files stays. You can run it again at any time.
 
 ```markdown
 <!-- parley:start -->
@@ -156,27 +162,35 @@ parley leave
 | (all) | Existing files keep their permissions, and links inside the repository are kept. If a target is a link that leads out of the repository, `init` stops before writing anything and `--uninstall` skips that file. |
 | `--dry-run` | Print planned file changes without writing anything. |
 | `--durable` | Create `<repo-root>/.parley/config.toml` and `decisions/`, `tasks/`, `handoffs/`, `proposals/` dirs, plus `.gitignore` `.parley/local/`. |
-| `--hooks` | Install `.claude/settings.json` hooks and `.git/hooks/pre-commit` check. |
+| `--hooks` | Install two Claude Code hooks (session start and end) in `.claude/settings.json` and the check in `.git/hooks/pre-commit`. `parley setup` installs the full set of hooks for you alone. |
 | `--skill` | Write `.agents/skills/parley/SKILL.md`. |
-| `--uninstall` | Cleanly remove `<!-- parley:start -->`...`<!-- parley:end -->` blocks, `.mcp.json` entry, hooks, and skill while preserving `.parley/` durable data unless `--purge` is passed. |
+| `--uninstall` | Remove `<!-- parley:start -->`...`<!-- parley:end -->` blocks, `.mcp.json` entry, hooks, and skill while preserving `.parley/` durable data unless `--purge` is passed, which also deletes the live store. Files that `init` created stay, even if nothing else is in them. |
 
 ---
 
-## 5. Optional Git Hooks
-
-When `--hooks` is enabled:
-
-1. **`pre-commit` claim check**: Checks staged files (`git diff --cached --name-only`) via `parley claim --check-only`.
-   - In `advisory` mode: warns on overlapping active claims.
-   - In `strict` mode: aborts commit with exit code `3` unless `PARLEY_FORCE=1` is set.
-   - If the check itself can't run (for example because a config file can't be read), it prints a note and the commit goes ahead.
-   - Hooks installed by an earlier version keep their old behavior until you run `parley init --hooks` again.
+In a folder without git, a plain `parley init` doesn't switch the hooks on. Use `parley init --durable` there.
 
 ---
 
-## 6. Compliance & Behavioral Guardrails
+## 5. Optional git check
 
-1. **Tiny instruction footprint**: Keep the `AGENTS.md` / `CLAUDE.md` managed block under 10 lines.
-2. **Minimum viable ceremony**: `parley_brief` at start, `parley_claim` before editing or exclusive runs, and `parley_handoff`/`parley_leave` at wrap-up.
+`parley init --hooks` also installs `.git/hooks/pre-commit`. It compares the files of a commit (`git diff --cached --name-only`) with the claims of other agents.
+
+- By default it warns, and the commit goes ahead. With `enforcement = "strict"` it stops the commit. `PARLEY_FORCE=1 git commit` skips that once.
+- If the check itself can't run, for example because a config file can't be read, it prints a note and the commit goes ahead.
+- Hooks installed by an earlier version keep their old behavior until you run `parley init --hooks` again.
+
+It is a reminder, not a guard. It doesn't notice a conflict when:
+
+- exactly one agent with a known harness, such as Claude Code or Codex, is active in the worktree, and you commit without `PARLEY_AGENT_ID=human`: parley then takes the commit to be that agent's own ([§1.1](#11-agent_id-resolution-order))
+- a file name contains spaces or letters outside ASCII
+- git's `core.hooksPath` points to another folder, as tools like husky set it
+
+---
+
+## 6. Advice for your own instructions
+
+1. **Short instructions**: Keep the `AGENTS.md` / `CLAUDE.md` managed block under 10 lines.
+2. **Three steps are enough**: `parley_brief` at start, `parley_claim` before editing or exclusive runs, and `parley_handoff`/`parley_leave` at wrap-up.
 3. **Reference docs on demand**: Index large design docs in `[[docs]]` inside `.parley/config.toml` rather than pasting them into `AGENTS.md` or `handoff.md`.
-4. **Anti-loop consensus**: `parley_propose` caps debate rounds (`max_rounds`, default `3`) and escalates deadlocks to `needs_human` in Tier 1.
+4. **No endless debates**: `parley_propose` caps debate rounds (`max_rounds`, default `3`) and then marks the proposal `needs_human`, which every brief shows first.

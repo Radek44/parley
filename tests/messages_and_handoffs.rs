@@ -1557,7 +1557,7 @@ fn test_fresh_agent_broadcast_cap_newest_first_and_direct_fifo() {
     let (c, md_out, err) = run_parley(repo, &["--agent", "new-agent", "brief", "--no-ack"]);
     assert_eq!(c, 0, "brief --no-ack failed: {err}");
     assert!(
-        md_out.contains("47 older broadcast(s) omitted; run `parley log` to read"),
+        md_out.contains("47 older broadcast(s) omitted; run `parley wait --since-seq 0 --timeout 1` to read them"),
         "expected older broadcasts omitted note in markdown: {md_out}"
     );
 

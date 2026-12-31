@@ -320,14 +320,14 @@ mod tests {
 
     #[test]
     fn test_normalize_origin_url_equivalence() {
-        let https = normalize_origin_url("https://github.com/Radek44/Untamed.git").unwrap();
-        let ssh = normalize_origin_url("git@github.com:radek44/untamed.git").unwrap();
-        let ssh_url = normalize_origin_url("ssh://git@github.com/Radek44/untamed").unwrap();
+        let https = normalize_origin_url("https://github.com/Acme/Meadows.git").unwrap();
+        let ssh = normalize_origin_url("git@github.com:acme/meadows.git").unwrap();
+        let ssh_url = normalize_origin_url("ssh://git@github.com/Acme/meadows").unwrap();
         let token_https =
-            normalize_origin_url("https://x-access-token:ghp_123@github.com/radek44/untamed.git")
+            normalize_origin_url("https://x-access-token:ghp_123@github.com/acme/meadows.git")
                 .unwrap();
 
-        assert_eq!(https, "github.com/radek44/untamed");
+        assert_eq!(https, "github.com/acme/meadows");
         assert_eq!(ssh, https);
         assert_eq!(ssh_url, https);
         assert_eq!(token_https, https);
@@ -344,13 +344,13 @@ mod tests {
 [remote "upstream"]
 	url = https://github.com/Other/Repo.git
 [remote "origin"]
-	url = git@github.com:Radek44/Parley.git
+	url = git@github.com:Acme/Parley.git
 	fetch = +refs/heads/*:refs/remotes/origin/*
 "#,
         )
         .unwrap();
         let (url, fallback) = super::read_origin_url_from_git_config(tmp.path());
-        assert_eq!(url.as_deref(), Some("github.com/radek44/parley"));
+        assert_eq!(url.as_deref(), Some("github.com/acme/parley"));
         assert!(!fallback);
 
         std::fs::write(

@@ -1,4 +1,4 @@
-# Showcase: three agents, one repository, no collisions
+# Showcase: three agents, one repository
 
 A reproducible demo of what `parley` does. Three coding agents add one feature to a small
 service at the same time, each in its own git worktree. They cannot see each other's
@@ -7,16 +7,19 @@ run once at a time. A person follows along in `parley watch` and makes the one d
 that needs a person.
 
 Any mix of harnesses works (Claude Code, Codex, Cursor, Antigravity). The run recorded
-below used three Claude Code sessions.
+below used three Claude Code sessions, and other mixes haven't been recorded.
 
 ## Set it up
 
+You need `git`, `python3` and a clone of this repository. Connect your agents once per
+computer, then build the demo from the root of the clone:
+
 ```bash
-parley setup                              # once per machine: wires your harnesses
-examples/showcase/setup.sh ~/harbor-demo  # builds the demo repository and three worktrees
+parley setup
+examples/showcase/setup.sh ~/harbor-demo
 ```
 
-The script creates `harbor`, a task tracker with a Python standard-library API, a static
+The script needs `parley` on your `PATH`. It creates `harbor`, a task tracker with a Python standard-library API, a static
 web page and end-to-end tests, then:
 
 - adds worktrees `harbor-web` (branch `web`) and `harbor-qa` (branch `qa`),
@@ -36,7 +39,7 @@ Open four terminals.
 | 4 | `~/harbor-demo/harbor` | `parley watch` | you |
 
 None of the prompts mentions a parley command. The agents learn about each other from
-the session-start brief and the tool descriptions.
+the tool descriptions and, in Claude Code, from the brief at the start of the session.
 
 **API prompt**
 
@@ -100,13 +103,13 @@ The conflict in run 2 is worth reading closely. All three agents claimed `docs/A
 were told about each other, and agreed to edit one section each. Two of them then added
 their section at the end of the file, in different worktrees, and git cannot tell which
 comes first. In run 1 the QA agent merged the other branches before adding its section,
-and there was nothing to resolve. parley now gives that advice when a file is claimed
-from two worktrees: take turns, and whoever edits second merges the first one's branch
-before editing.
+and there was nothing to resolve. parley now warns when a file is claimed from two
+worktrees and advises taking turns: whoever edits second merges the first one's branch
+before editing. It is advice, and git still decides whether the branches merge.
 
-Your run will differ in order and wording. The parts that repeat are the ones parley
-supplies: the overlap warning on `docs/API.md`, the question answered across worktrees,
-the vote, the lock around the test port, and the handoffs.
+Your run will differ in order and wording. What parley adds is the overlap warning on
+`docs/API.md`, a way to ask across worktrees, the vote, the lock around the test port, and
+the handoffs.
 
 ## Clean up
 

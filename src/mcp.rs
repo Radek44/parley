@@ -2578,7 +2578,7 @@ fn tool_definitions() -> Value {
                     "harness": { "type": "string" },
                     "globs": { "type": "array", "items": { "type": "string" } },
                     "mode": { "type": "string", "enum": ["exclusive", "shared"] },
-                    "capacity": { "type": "integer", "description": "Pool capacity N for resource:<slug> claims (shared pool up to N holders; extras queued FIFO)" },
+                    "capacity": { "type": "integer", "description": "Pool capacity N for resource:<slug> claims (shared pool up to N holders; extras wait in a queue; a free slot goes to whoever claims next)" },
                     "intent": { "type": "string" },
                     "ttl_seconds": { "type": "integer" },
                     "force": { "type": "boolean" },

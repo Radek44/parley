@@ -345,34 +345,45 @@ pub struct DoctorArgs {
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
+    /// Show what would change without writing anything
     #[arg(long)]
     pub dry_run: bool,
+    /// Also create `.parley/` with its settings file and folders for records that are committed
     #[arg(long)]
     pub durable: bool,
+    /// Also add session start and end hooks for Claude Code to the repository, and a git pre-commit check. `parley setup` installs the full set of Claude Code hooks
     #[arg(long)]
     pub hooks: bool,
+    /// Also write the parley skill to `.agents/skills/parley/SKILL.md`
     #[arg(long)]
     pub skill: bool,
+    /// Remove what `init` added. Records in `.parley/` stay
     #[arg(long)]
     pub uninstall: bool,
+    /// With `--uninstall`, also delete `.parley/` and the live store
     #[arg(long)]
     pub purge: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct BriefArgs {
+    /// `full`, or `delta` for what changed since the last brief
     #[arg(long, default_value = "full")]
     pub mode: String,
+    /// Start from this sequence number instead of the last one read
     #[arg(long)]
     pub since_seq: Option<i64>,
+    /// Approximate size limit in tokens (default: 900 for full, 300 for delta)
     #[arg(long)]
     pub max_tokens: Option<usize>,
+    /// Paths you work on, to pick matching facts and documents (repeatable)
     #[arg(long)]
     pub scope: Vec<String>,
     #[arg(long)]
     pub model: Option<String>,
     #[arg(long)]
     pub task: Option<String>,
+    /// What you are working on, shown to the others
     #[arg(long)]
     pub summary: Option<String>,
     #[arg(long = "parent")]
@@ -417,23 +428,30 @@ pub struct WhoamiArgs {
 
 #[derive(Debug, Args)]
 pub struct ClaimArgs {
+    /// What to claim: paths or quoted patterns such as "src/auth/**", `lane:<name>`, `resource:<name>` or `action:<name>`
     pub globs: Vec<String>,
+    /// `exclusive` or `shared`
     #[arg(long, default_value = "exclusive")]
     pub mode: String,
-    /// Pool capacity N for `resource:<slug>` claims (allows up to N concurrent shared holders; queues extras FIFO)
+    /// Pool capacity N for `resource:<slug>` claims (up to N holders at once). Others are put on a waiting list, and a free slot goes to whoever claims next
     #[arg(long)]
     pub capacity: Option<u32>,
+    /// What you plan to do, shown to the others
     #[arg(long)]
     pub intent: Option<String>,
+    /// Seconds until the claim runs out unless it is renewed (default: 1200)
     #[arg(long)]
     pub ttl: Option<i64>,
+    /// Take over from another agent. Needs `--reason`
     #[arg(long)]
     pub force: bool,
     /// Required justification when `--force` overrides an active peer claim, or reason for `--request-release` / `--decline-release`
     #[arg(long)]
     pub reason: Option<String>,
+    /// Refuse the claim if it overlaps with one of another agent (exit code 3) instead of warning
     #[arg(long)]
     pub strict: bool,
+    /// Only check for overlaps and claim nothing. Exits 0 on an overlap unless strict mode is on
     #[arg(long, alias = "check")]
     pub check_only: bool,
     /// Record an external runner/writer holding this claim (preserved across normal `parley leave`)
@@ -470,7 +488,9 @@ pub struct ClaimArgs {
 
 #[derive(Debug, Args)]
 pub struct ReleaseArgs {
+    /// Targets to release. A claim that overlaps a target is released as a whole; `claim --release-part` gives up a part
     pub globs: Vec<String>,
+    /// Release every claim you hold
     #[arg(long)]
     pub all: bool,
 }
@@ -484,26 +504,33 @@ pub struct TaskArgs {
 #[derive(Debug, Subcommand)]
 pub enum TaskSubcommand {
     Add {
+        /// Short id such as `T-1` (default: a generated one)
         #[arg(long)]
         id: Option<String>,
+        /// `task`, or `request` for something you need from others
         #[arg(long, default_value = "task")]
         kind: String,
+        /// What is to be done
         #[arg(long)]
         title: String,
+        /// `open`, `in_progress`, `review`, `blocked`, `done` or `cancelled`
         #[arg(long, default_value = "open")]
         status: String,
+        /// Agent who does it
         #[arg(long)]
         owner: Option<String>,
         #[arg(long)]
         scope: Vec<String>,
         #[arg(long)]
         repro_cmd: Option<String>,
+        /// Id of a task that has to come first (repeatable)
         #[arg(long)]
         depends_on: Vec<String>,
         #[arg(long)]
         acceptance: Option<String>,
         #[arg(long)]
         doc_ref: Vec<String>,
+        /// Also write it to `.parley/tasks/`, to be committed
         #[arg(long)]
         durable: bool,
         #[arg(long)]
@@ -590,7 +617,7 @@ pub enum TaskSubcommand {
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
-    /// Batch-upsert tasks from a JSONL file (or `-` for stdin) in a single transaction
+    /// Save tasks from a JSONL file (or `-` for stdin). A line with an invalid value is counted as failed and the others are saved
     Upsert {
         #[arg(long)]
         file: std::path::PathBuf,
@@ -619,11 +646,14 @@ pub enum TaskSubcommand {
 
 #[derive(Debug, Args)]
 pub struct FactArgs {
+    /// Name of the fact, such as `auth.ttl`. Recording the same name again replaces it
     pub key: Option<String>,
+    /// The fact itself
     pub statement: Option<String>,
-    /// Batch-record facts from a JSONL file (or `-` for stdin) in a single transaction
+    /// Record facts from a JSONL file (or `-` for stdin). A line with an invalid value is counted as failed and the others are saved
     #[arg(long)]
     pub file: Option<std::path::PathBuf>,
+    /// Paths the fact is about (repeatable)
     #[arg(long)]
     pub scope: Vec<String>,
     #[arg(long)]
@@ -636,8 +666,10 @@ pub struct FactArgs {
     pub passed: Option<bool>,
     #[arg(long = "doc-ref")]
     pub doc_refs: Vec<String>,
+    /// Show the fact in every full brief
     #[arg(long)]
     pub pinned: bool,
+    /// Also write it to `.parley/decisions/`, to be committed
     #[arg(long)]
     pub durable: bool,
     #[arg(long)]
@@ -646,15 +678,20 @@ pub struct FactArgs {
 
 #[derive(Debug, Args)]
 pub struct MsgArgs {
+    /// The text. Names at its start, such as `@bob`, choose who gets it
     pub body: Vec<String>,
+    /// Who gets it: `@agent`, `#topic` or `#all` (repeatable)
     #[arg(long = "to")]
     pub to: Vec<String>,
+    /// `info`, `question`, `warning`, `request`, `blocker` or `intent`
     #[arg(long, default_value = "info")]
     pub kind: String,
     #[arg(long = "ref")]
     pub refs: Vec<String>,
+    /// Name of the conversation it belongs to
     #[arg(long)]
     pub thread: Option<String>,
+    /// Message number or id that it replies to
     #[arg(long)]
     pub reply_to: Option<String>,
     /// Mark a question or request seq/id as answered (sets reply_to and closes tracking)
@@ -682,10 +719,13 @@ pub struct ProposeArgs {
 #[derive(Debug, Subcommand)]
 pub enum ProposeSubcommand {
     Create {
+        /// Name of the fact that the proposal becomes when it is ratified
         #[arg(long)]
         key: Option<String>,
+        /// The decision in one line
         #[arg(long)]
         title: String,
+        /// The full text
         #[arg(long)]
         body: String,
         #[arg(long)]
@@ -701,12 +741,16 @@ pub enum ProposeSubcommand {
     },
     Vote {
         id: String,
+        /// `agree`, `counter` or `object`
         #[arg(long)]
         stance: String,
+        /// Reason for the vote
         #[arg(long)]
         note: Option<String>,
+        /// Ask a person to decide
         #[arg(long)]
         escalate: bool,
+        /// Settle the proposal now and record it as a fact. Any agent can do this
         #[arg(long)]
         ratify: bool,
         #[arg(long)]
@@ -720,14 +764,19 @@ pub enum ProposeSubcommand {
 
 #[derive(Debug, Args)]
 pub struct WaitArgs {
+    /// Wait for messages in this conversation
     #[arg(long)]
     pub thread: Option<String>,
+    /// Also return messages after this sequence number that are already there
     #[arg(long)]
     pub since_seq: Option<i64>,
+    /// Longest wait in seconds
     #[arg(long, default_value_t = 30)]
     pub timeout: u64,
+    /// Also wake up when a claim on this target is released (repeatable)
     #[arg(long = "watch-glob")]
     pub watch_globs: Vec<String>,
+    /// Also wake up when a handoff arrives
     #[arg(long)]
     pub on_handoff: bool,
 }
@@ -741,14 +790,19 @@ pub struct HandoffArgs {
 #[derive(Debug, Subcommand)]
 pub enum HandoffSubcommand {
     Create {
+        /// Agent who should take over (default: anyone)
         #[arg(long)]
         to: Option<String>,
+        /// Id of the task it belongs to
         #[arg(long)]
         task: Option<String>,
+        /// What was done
         #[arg(long)]
         summary: String,
+        /// File that was changed (repeatable)
         #[arg(long = "changed-file")]
         changed_files: Vec<String>,
+        /// Command that was run to check the work (repeatable). parley records it and does not run it
         #[arg(long = "verified-cmd")]
         verified_cmds: Vec<String>,
         /// Exit code of the `--verified-cmd` commands; stored as not reported when left out
@@ -756,10 +810,13 @@ pub enum HandoffSubcommand {
         verified_exit: Option<i32>,
         #[arg(long)]
         commit: Option<String>,
+        /// What is still to do (repeatable)
         #[arg(long)]
         remaining: Vec<String>,
+        /// What to look out for (repeatable)
         #[arg(long)]
         risk: Vec<String>,
+        /// Also write it to `.parley/handoffs/`, to be committed
         #[arg(long)]
         durable: bool,
         #[arg(long)]
@@ -816,7 +873,7 @@ pub struct WithLockArgs {
     /// Claim target(s) to acquire exclusively (e.g. resource:node-test, resource:git-commit)
     #[arg(required = true)]
     pub targets: Vec<String>,
-    /// Optional intent recorded on the temporary lock
+    /// Text recorded on the lock and shown to the others (default: the command line itself)
     #[arg(long)]
     pub intent: Option<String>,
     /// Command and arguments to run after `--`
