@@ -2372,3 +2372,201 @@ fn test_handoff_without_exit_code_is_not_a_pass() {
         assert_eq!(first["verified"][0]["command"], "cargo test", "{out}");
     }
 }
+
+/// Opens a keyed proposal by `author` and returns its id.
+fn open_proposal(repo: &Path, author: &str, key: &str) -> String {
+    let (code, out, err) = run_parley(
+        repo,
+        &[
+            "--format", "json", "--agent", author, "propose", "create", "--key", key, "--title",
+            "T", "--body", "B",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    serde_json::from_str::<Value>(&out).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn vote(repo: &Path, agent: &str, id: &str, stance: &str, extra: &[&str]) -> (i32, String) {
+    let mut args = vec!["--agent", agent, "propose", "vote", id, "--stance", stance];
+    args.extend(extra);
+    let (code, _, err) = run_parley(repo, &args);
+    (code, err)
+}
+
+fn proposal(repo: &Path, id: &str) -> Value {
+    let (_, out, _) = run_parley(repo, &["--format", "json", "propose", "list", "--all"]);
+    let list: Value = serde_json::from_str(&out).unwrap();
+    let found = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id)
+        .cloned();
+    found.unwrap()
+}
+
+/// A proposal is settled by a second agent or a person, and not over an objection.
+#[test]
+fn test_ratifying_needs_a_second_agent_and_no_objection() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+
+    // The author alone can't settle it, and the refused vote leaves nothing behind.
+    let id = open_proposal(&repo, "ann", "a.one");
+    let (code, err) = vote(&repo, "ann", &id, "agree", &["--ratify"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("other than its author `ann`"), "{err}");
+    assert_eq!(proposal(&repo, &id)["status"], "open");
+    let before = proposal(&repo, &id)["votes"].clone();
+    assert_eq!(before.as_array().unwrap().len(), 1, "only the author's");
+
+    // Neither can the author's sub-agent.
+    let (code, _, err) = run_parley(
+        &repo,
+        &[
+            "--agent",
+            "ann-sub",
+            "join",
+            "--parent",
+            "ann",
+            "--harness",
+            "codex",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, err) = vote(&repo, "ann-sub", &id, "agree", &["--ratify"]);
+    assert_eq!(code, 2, "{err}");
+
+    // An objection blocks it until it is taken back.
+    assert_eq!(vote(&repo, "cat", &id, "object", &[]).0, 0);
+    let (code, err) = vote(&repo, "bob", &id, "agree", &["--ratify"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("`cat` did not agree"), "{err}");
+    assert_eq!(vote(&repo, "cat", &id, "agree", &[]).0, 0);
+    // Now somebody else agrees, so the author may finish it.
+    let (code, err) = vote(&repo, "ann", &id, "agree", &["--ratify"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(proposal(&repo, &id)["status"], "ratified");
+
+    // Ratifying goes with agreeing.
+    let id = open_proposal(&repo, "ann", "a.two");
+    let (code, err) = vote(&repo, "bob", &id, "object", &["--ratify"]);
+    assert_eq!(code, 2, "{err}");
+
+    // After an escalation only a person decides, also over an objection.
+    assert_eq!(vote(&repo, "bob", &id, "object", &["--escalate"]).0, 0);
+    let (code, err) = vote(&repo, "cat", &id, "agree", &["--ratify"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("a person has to settle it"), "{err}");
+    let (code, err) = vote(&repo, "human", &id, "agree", &["--ratify"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(proposal(&repo, &id)["status"], "ratified");
+
+    // A person needs nobody else.
+    let id = open_proposal(&repo, "ann", "a.three");
+    assert_eq!(vote(&repo, "human", &id, "agree", &["--ratify"]).0, 0);
+}
+
+/// Another agent takes over an addressed handoff only on purpose, and both sides hear of it.
+#[test]
+fn test_accepting_a_handoff_for_another_agent_needs_force_and_a_reason() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    for a in ["ann", "bob", "cat"] {
+        assert_eq!(run_parley(&repo, &["--agent", a, "join"]).0, 0);
+    }
+    let create = |to: &[&str]| {
+        let mut args = vec![
+            "--format",
+            "json",
+            "--agent",
+            "ann",
+            "handoff",
+            "create",
+            "--summary",
+            "parser done",
+            "--remaining",
+            "write docs",
+            "--risk",
+            "slow on big files",
+            "--changed-file",
+            "src/p.rs",
+            "--verified-cmd",
+            "cargo test",
+        ];
+        args.extend(to);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{out} {err}");
+        serde_json::from_str::<Value>(&out).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let accept = |agent: &str, id: &str, extra: &[&str]| {
+        let mut args = vec!["--agent", agent, "handoff", "accept", id];
+        args.extend(extra);
+        run_parley(&repo, &args)
+    };
+
+    let id = create(&["--to", "bob"]);
+    let (code, _, err) = accept("cat", &id, &[]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("addressed to `bob`"), "{err}");
+    assert_ne!(
+        accept("cat", &id, &["--force"]).0,
+        0,
+        "force needs a reason"
+    );
+    assert_eq!(accept("cat", &id, &["--reason", "I'm here"]).0, 2);
+
+    let (code, out, err) = accept("cat", &id, &["--force", "--reason", "bob is offline"]);
+    assert_eq!(code, 0, "{err}");
+    // Whoever accepts gets to read what it is about.
+    for part in [
+        "parser done",
+        "write docs",
+        "slow on big files",
+        "src/p.rs",
+        "`cargo test` (result not reported)",
+    ] {
+        assert!(out.contains(part), "{part}: {out}");
+    }
+    for a in ["ann", "bob"] {
+        let (_, brief, _) = run_parley(&repo, &["--agent", a, "brief", "--mode", "full"]);
+        assert!(brief.contains("took over handoff"), "{a}: {brief}");
+        assert!(brief.contains("bob is offline"), "{a}: {brief}");
+    }
+
+    // The addressee, a person, and anyone when no name is given, just accept.
+    assert_eq!(accept("bob", &create(&["--to", "@bob"]), &[]).0, 0);
+    assert_eq!(accept("human", &create(&["--to", "bob"]), &[]).0, 0);
+    assert_eq!(accept("cat", &create(&[]), &[]).0, 0);
+
+    // The same over MCP.
+    let id = create(&["--to", "bob"]);
+    let resps = mcp_session(
+        &repo,
+        &["--agent", "cat", "mcp"],
+        &[
+            mcp_call(
+                1,
+                "parley_handoff",
+                json!({ "action": "accept", "handoff_id": id }),
+            ),
+            mcp_call(
+                2,
+                "parley_handoff",
+                json!({ "action": "accept", "handoff_id": id, "force": true, "reason": "bob left" }),
+            ),
+        ],
+    );
+    assert_eq!(resps[0]["result"]["isError"], true, "{}", resps[0]);
+    assert!(
+        mcp_text(&resps[1]).contains("accepted_by=cat"),
+        "{}",
+        resps[1]
+    );
+}

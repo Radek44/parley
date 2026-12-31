@@ -1643,8 +1643,17 @@ fn call_tool(
                         let handoff_id = opt_str(&args, "handoff_id").ok_or_else(|| {
                             AppError::InvalidInput("`handoff_id` is required".into())
                         })?;
-                        let h =
-                            engine.accept_handoff(agent_override, harness_override, &handoff_id)?;
+                        let force = args
+                            .get("force")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let h = engine.accept_handoff(
+                            agent_override,
+                            harness_override,
+                            &handoff_id,
+                            force,
+                            opt_str(&args, "reason").as_deref(),
+                        )?;
                         if caller_identity
                             .as_ref()
                             .is_some_and(|(aid, _)| h.from != *aid)
@@ -2668,7 +2677,7 @@ fn tool_definitions() -> Value {
                     "stance": { "type": "string", "enum": ["agree", "counter", "object"] },
                     "note": { "type": "string" },
                     "escalate": { "type": "boolean" },
-                    "ratify": { "type": "boolean" },
+                    "ratify": { "type": "boolean", "description": "Settle it. Needs the agreement of an agent other than the author and no objection" },
                     "durable": { "type": "boolean" },
                     "include_closed": { "type": "boolean" }
                 }
@@ -2724,6 +2733,8 @@ fn tool_definitions() -> Value {
                     "remaining": { "type": "array", "items": { "type": "string" } },
                     "risks": { "type": "array", "items": { "type": "string" } },
                     "supersedes": { "type": "string" },
+                    "force": { "type": "boolean", "description": "Accept a handoff addressed to another agent; needs `reason`" },
+                    "reason": { "type": "string" },
                     "durable": { "type": "boolean" },
                     "allow_unknown_recipient": { "type": "boolean", "description": "Allow targeting an agent id that has not joined this store yet" }
                 }

@@ -909,8 +909,33 @@ impl Store {
         Ok(h)
     }
 
-    pub fn accept_handoff(&self, handoff_id: &str, agent_id: &str) -> Result<Handoff, AppError> {
+    /// Whether `agent_id` may act as the recipient of `h`: the agent it is addressed to, a
+    /// person, or anyone when it names nobody.
+    fn is_recipient(h: &Handoff, agent_id: &str) -> bool {
+        agent_id == "human"
+            || Self::normalize_recipient_key(h.to.as_deref()).is_none_or(|r| r == agent_id)
+    }
+
+    /// Accepts a pending handoff. An agent it is not addressed to has to `force` it with a
+    /// `reason`; the sender and the addressee are told.
+    pub fn accept_handoff(
+        &self,
+        handoff_id: &str,
+        agent_id: &str,
+        force: bool,
+        reason: Option<&str>,
+    ) -> Result<Handoff, AppError> {
         self.sweep_handoffs(now_utc())?;
+        self.in_write_tx(|| self.accept_pending_handoff(handoff_id, agent_id, force, reason))
+    }
+
+    fn accept_pending_handoff(
+        &self,
+        handoff_id: &str,
+        agent_id: &str,
+        force: bool,
+        reason: Option<&str>,
+    ) -> Result<Handoff, AppError> {
         let mut h = self
             .get_handoff(handoff_id)?
             .ok_or_else(|| AppError::InvalidInput(format!("handoff `{handoff_id}` not found")))?;
@@ -918,6 +943,24 @@ impl Store {
             return Err(AppError::InvalidInput(format!(
                 "handoff `{handoff_id}` is `{}` and cannot be accepted (must be `pending`)",
                 h.status
+            )));
+        }
+        let taken_over = !Self::is_recipient(&h, agent_id);
+        let reason = guard_opt_text(
+            "reason",
+            reason
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_string),
+            &self.config.security,
+            false,
+        )?;
+        if taken_over && !(force && reason.is_some()) {
+            return Err(AppError::InvalidInput(format!(
+                "handoff `{handoff_id}` is addressed to `{}`, not to `{agent_id}`; to take it \
+                 over anyway, accept it with `force` and a `reason` (CLI: `--force --reason \
+                 \"<why>\"`). The sender and the addressee are told",
+                h.to.as_deref().unwrap_or("-")
             )));
         }
         h.status = "accepted".to_string();
@@ -932,13 +975,51 @@ impl Store {
             agent_id,
             "handoff.accepted",
             Some(handoff_id),
-            &serde_json::json!({ "accepted_by": agent_id }),
+            &if taken_over {
+                serde_json::json!({ "accepted_by": agent_id, "to": h.to, "reason": reason })
+            } else {
+                serde_json::json!({ "accepted_by": agent_id })
+            },
         )?;
+        if taken_over {
+            let mut to: Vec<String> = Self::normalize_recipient_key(h.to.as_deref())
+                .into_iter()
+                .chain([h.from.clone()])
+                .filter(|a| a != agent_id)
+                .map(|a| format!("@{a}"))
+                .collect();
+            to.dedup();
+            if !to.is_empty() {
+                self.send_message(MessageSendRequest {
+                    from: agent_id.to_string(),
+                    to,
+                    kind: "warning".to_string(),
+                    body: format!(
+                        "`{agent_id}` took over handoff `{handoff_id}`, which was addressed to \
+                         `{}`. Reason: {}",
+                        h.to.as_deref().unwrap_or("-"),
+                        reason.as_deref().unwrap_or("-")
+                    ),
+                    refs: vec![handoff_id.to_string()],
+                    allow_secret_like: true,
+                    allow_unknown_recipient: true,
+                    ..Default::default()
+                })?;
+            }
+        }
         Ok(h)
     }
 
     pub fn dismiss_handoff(&self, handoff_id: &str, agent_id: &str) -> Result<Handoff, AppError> {
         self.sweep_handoffs(now_utc())?;
+        self.in_write_tx(|| self.dismiss_pending_handoff(handoff_id, agent_id))
+    }
+
+    fn dismiss_pending_handoff(
+        &self,
+        handoff_id: &str,
+        agent_id: &str,
+    ) -> Result<Handoff, AppError> {
         let mut h = self
             .get_handoff(handoff_id)?
             .ok_or_else(|| AppError::InvalidInput(format!("handoff `{handoff_id}` not found")))?;
@@ -948,10 +1029,7 @@ impl Store {
                 h.status
             )));
         }
-        let recipient_match = Self::normalize_recipient_key(h.to.as_deref()).map(|r| r == agent_id);
-        let authorized =
-            agent_id == "human" || h.from == agent_id || recipient_match.unwrap_or(true);
-        if !authorized {
+        if h.from != agent_id && !Self::is_recipient(&h, agent_id) {
             return Err(AppError::InvalidInput(format!(
                 "agent `{agent_id}` is not authorized to dismiss handoff `{handoff_id}` (sender: `{}`, recipient: `{}`)",
                 h.from,

@@ -76,8 +76,35 @@ struct ThreadGroup<'a> {
 enum InputMode {
     Normal,
     Filter,
-    ComposeMessage { target: String },
-    AddTaskNote { task_id: String },
+    ComposeMessage {
+        target: String,
+    },
+    AddTaskNote {
+        task_id: String,
+    },
+    /// Waiting for `y` before a decision is carried out.
+    Confirm(Decision),
+}
+
+/// A decision taken in the TUI for everyone in the store. It names its record by id, because
+/// the lists refresh while the question is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Decision {
+    Ratify(String),
+    Accept(String),
+    Dismiss(String),
+    ReleaseHold { id: String, target: String },
+}
+
+impl Decision {
+    fn question(&self) -> String {
+        match self {
+            Decision::Ratify(id) => format!("Ratify proposal {id}?"),
+            Decision::Accept(id) => format!("Accept handoff {id}?"),
+            Decision::Dismiss(id) => format!("Dismiss handoff {id}?"),
+            Decision::ReleaseHold { target, .. } => format!("Clear the hold on {target}?"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +113,7 @@ enum UiAction {
     Quit,
     SubmitMessage { target: String, body: String },
     SubmitTaskNote { task_id: String, body: String },
+    Decide(Decision),
 }
 
 struct WatchState {
@@ -833,6 +861,15 @@ fn apply_input_key(state: &mut WatchState, key: KeyEvent) -> UiAction {
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
         return UiAction::Quit;
     }
+    if let InputMode::Confirm(decision) = &state.input_mode {
+        let decision = decision.clone();
+        state.input_mode = InputMode::Normal;
+        if matches!(key.code, KeyCode::Char('y' | 'Y')) {
+            return UiAction::Decide(decision);
+        }
+        state.set_toast("Nothing changed");
+        return UiAction::None;
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('u')) {
         state.input_buf.clear();
         if state.input_mode == InputMode::Filter {
@@ -875,7 +912,7 @@ fn apply_input_key(state: &mut WatchState, key: KeyEvent) -> UiAction {
                         }
                     }
                 }
-                InputMode::Normal => UiAction::None,
+                InputMode::Normal | InputMode::Confirm(_) => UiAction::None,
             }
         }
         KeyCode::Backspace => {
@@ -971,6 +1008,17 @@ fn handle_key(
                 state.last_refresh = Instant::now();
                 clamp_selection(snap, state);
                 state.set_toast(format!("Added note to `{task_id}`"));
+                return Ok(false);
+            }
+            UiAction::Decide(decision) => {
+                match carry_out(engine, &decision) {
+                    Ok(done) => state.set_toast(done),
+                    // An agent may have settled the same record in the meantime.
+                    Err(e) => state.set_toast(format!("Not done: {e}")),
+                }
+                *snap = engine.watch_snapshot(200, 100)?;
+                state.last_refresh = Instant::now();
+                clamp_selection(snap, state);
                 return Ok(false);
             }
         }
@@ -1082,59 +1130,105 @@ fn handle_key(
             state.set_toast("Snapshot refreshed");
         }
         KeyCode::Char('a') if state.tab == 4 => {
-            ratify_selected_proposal(engine, snap, state)?;
+            ask_to_ratify(snap, state);
         }
         KeyCode::Char('A') if state.tab == 5 => {
-            accept_selected_handoff(engine, snap, state)?;
+            ask_about_handoff(snap, state, Decision::Accept);
         }
         KeyCode::Char('d') if state.tab == 5 => {
-            dismiss_selected_handoff(engine, snap, state)?;
+            ask_about_handoff(snap, state, Decision::Dismiss);
         }
         KeyCode::Char('x') if state.tab == 6 => {
-            release_selected_hold(engine, snap, state)?;
+            ask_to_release_hold(snap, state);
         }
         _ => {}
     }
     Ok(false)
 }
 
-fn ratify_selected_proposal(
-    engine: &crate::Engine,
-    snap: &mut WatchSnapshot,
-    state: &mut WatchState,
-) -> Result<(), AppError> {
+fn ask_to_ratify(snap: &WatchSnapshot, state: &mut WatchState) {
     let props = filtered_proposals(snap, state);
     let Some(prop) = props.get(state.selected[4]).copied() else {
         state.set_toast("No proposal selected");
-        return Ok(());
+        return;
     };
     if prop.status != "open" && prop.status != "needs_human" {
         state.set_toast(format!(
             "Proposal `{}` is already `{}`",
             prop.id, prop.status
         ));
-        return Ok(());
+        return;
     }
-    let prop_id = prop.id.clone();
-    let outcome = engine.vote_proposal(
-        Some("human"),
-        Some("human"),
-        prop_id.clone(),
-        "agree".to_string(),
-        Some("ratified in parley watch TUI".to_string()),
-        false,
-        true,
-        false,
-    )?;
-    record_human_action(engine, "watch.ratify", "proposals_ratified");
-    *snap = engine.watch_snapshot(200, 100)?;
-    state.last_refresh = Instant::now();
-    if let Some(fact) = outcome.ratified_fact {
-        state.set_toast(format!("Ratified `{}` -> fact `{}`", prop_id, fact.key));
-    } else {
-        state.set_toast(format!("Ratified proposal `{}`", prop_id));
+    state.input_mode = InputMode::Confirm(Decision::Ratify(prop.id.clone()));
+}
+
+fn ask_about_handoff(
+    snap: &WatchSnapshot,
+    state: &mut WatchState,
+    decision: fn(String) -> Decision,
+) {
+    let handoffs = filtered_handoffs(snap, state);
+    let Some(handoff) = handoffs.get(state.selected[5]).copied() else {
+        state.set_toast("No handoff selected");
+        return;
+    };
+    if handoff.status != "pending" {
+        state.set_toast(format!(
+            "Handoff `{}` is already `{}`",
+            handoff.id, handoff.status
+        ));
+        return;
     }
-    Ok(())
+    state.input_mode = InputMode::Confirm(decision(handoff.id.clone()));
+}
+
+fn ask_to_release_hold(snap: &WatchSnapshot, state: &mut WatchState) {
+    let holds = filtered_holds(snap, state);
+    let Some(hold) = holds.get(state.selected[6]).copied() else {
+        state.set_toast("No hold selected");
+        return;
+    };
+    state.input_mode = InputMode::Confirm(Decision::ReleaseHold {
+        id: hold.id.clone(),
+        target: hold.target.clone(),
+    });
+}
+
+/// Carries out a confirmed decision as `human` and says what was done.
+fn carry_out(engine: &crate::Engine, decision: &Decision) -> Result<String, AppError> {
+    let human = Some("human");
+    match decision {
+        Decision::Ratify(id) => {
+            let outcome = engine.vote_proposal(
+                human,
+                human,
+                id.clone(),
+                "agree".to_string(),
+                Some("ratified in parley watch TUI".to_string()),
+                false,
+                true,
+                false,
+            )?;
+            record_human_action(engine, "watch.ratify", "proposals_ratified");
+            Ok(match outcome.ratified_fact {
+                Some(fact) => format!("Ratified `{id}` -> fact `{}`", fact.key),
+                None => format!("Ratified proposal `{id}`"),
+            })
+        }
+        Decision::Accept(id) => {
+            engine.accept_handoff(human, human, id, false, None)?;
+            record_human_action(engine, "watch.accept_handoff", "handoffs_accepted");
+            Ok(format!("Accepted handoff `{id}`"))
+        }
+        Decision::Dismiss(id) => {
+            engine.dismiss_handoff(human, human, id)?;
+            Ok(format!("Dismissed handoff `{id}`"))
+        }
+        Decision::ReleaseHold { id, target } => {
+            engine.release_hold(human, human, id)?;
+            Ok(format!("Released hold `{id}` ({target})"))
+        }
+    }
 }
 
 /// Decisions taken in the TUI count in `parley stats` like the same decisions taken by an agent.
@@ -1151,77 +1245,6 @@ fn record_human_action(engine: &crate::Engine, op: &str, signal: &str) {
         )
         .with_signal(signal, 1),
     );
-}
-
-fn accept_selected_handoff(
-    engine: &crate::Engine,
-    snap: &mut WatchSnapshot,
-    state: &mut WatchState,
-) -> Result<(), AppError> {
-    let handoffs = filtered_handoffs(snap, state);
-    let Some(handoff) = handoffs.get(state.selected[5]).copied() else {
-        state.set_toast("No handoff selected");
-        return Ok(());
-    };
-    if handoff.status != "pending" {
-        state.set_toast(format!(
-            "Handoff `{}` is already `{}`",
-            handoff.id, handoff.status
-        ));
-        return Ok(());
-    }
-    let hid = handoff.id.clone();
-    let _ = engine.accept_handoff(Some("human"), Some("human"), &hid)?;
-    record_human_action(engine, "watch.accept_handoff", "handoffs_accepted");
-    *snap = engine.watch_snapshot(200, 100)?;
-    state.last_refresh = Instant::now();
-    state.set_toast(format!("Accepted handoff `{}`", hid));
-    Ok(())
-}
-
-fn dismiss_selected_handoff(
-    engine: &crate::Engine,
-    snap: &mut WatchSnapshot,
-    state: &mut WatchState,
-) -> Result<(), AppError> {
-    let handoffs = filtered_handoffs(snap, state);
-    let Some(handoff) = handoffs.get(state.selected[5]).copied() else {
-        state.set_toast("No handoff selected");
-        return Ok(());
-    };
-    if handoff.status != "pending" {
-        state.set_toast(format!(
-            "Handoff `{}` is already `{}`",
-            handoff.id, handoff.status
-        ));
-        return Ok(());
-    }
-    let hid = handoff.id.clone();
-    let _ = engine.dismiss_handoff(Some("human"), Some("human"), &hid)?;
-    *snap = engine.watch_snapshot(200, 100)?;
-    state.last_refresh = Instant::now();
-    state.set_toast(format!("Dismissed handoff `{}`", hid));
-    Ok(())
-}
-
-fn release_selected_hold(
-    engine: &crate::Engine,
-    snap: &mut WatchSnapshot,
-    state: &mut WatchState,
-) -> Result<(), AppError> {
-    let holds = filtered_holds(snap, state);
-    let Some(hold) = holds.get(state.selected[6]).copied() else {
-        state.set_toast("No hold selected");
-        return Ok(());
-    };
-    let hid = hold.id.clone();
-    let target = hold.target.clone();
-    let _ = engine.release_hold(Some("human"), Some("human"), &hid)?;
-    *snap = engine.watch_snapshot(200, 100)?;
-    state.last_refresh = Instant::now();
-    clamp_selection(snap, state);
-    state.set_toast(format!("Released hold `{hid}` ({target})"));
-    Ok(())
 }
 
 fn current_list_len(snap: &WatchSnapshot, state: &WatchState) -> usize {
@@ -2189,7 +2212,7 @@ fn render_proposals(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, state: 
         if p.status == "open" || p.status == "needs_human" {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Press [a] to ratify this proposal as human decision.",
+                "Press [a], then [y], to ratify this proposal as human decision.",
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -2633,7 +2656,7 @@ fn render_handoffs_events(f: &mut Frame<'_>, area: Rect, snap: &WatchSnapshot, s
         if h.status == "pending" {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Press [d] to dismiss/supersede this pending handoff.",
+                "Press [d], then [y], to dismiss/supersede this pending handoff.",
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -2902,6 +2925,19 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, state: &WatchState) {
             Span::raw(format!("{}█  ", state.input_buf)),
             Span::styled(
                 "[Enter] save  [Esc] cancel",
+                Style::default().fg(Color::Gray),
+            ),
+        ]),
+        InputMode::Confirm(decision) => Line::from(vec![
+            Span::styled(
+                format!(" {} ", decision.question()),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  [y] yes  [any other key] no",
                 Style::default().fg(Color::Gray),
             ),
         ]),
@@ -3670,6 +3706,23 @@ mod tests {
                 body: "lgtm".to_string(),
             }
         );
+    }
+
+    /// Decisions that count for every agent are asked back first, and only `y` carries them out.
+    #[test]
+    fn test_decisions_wait_for_a_yes() {
+        let mut st = WatchState::new();
+        for no in [KeyCode::Char('n'), KeyCode::Enter, KeyCode::Esc] {
+            st.input_mode = InputMode::Confirm(Decision::Accept("H-1".into()));
+            assert_eq!(apply_input_key(&mut st, KeyEvent::from(no)), UiAction::None);
+            assert_eq!(st.input_mode, InputMode::Normal);
+        }
+        st.input_mode = InputMode::Confirm(Decision::Accept("H-1".into()));
+        assert_eq!(
+            apply_input_key(&mut st, KeyEvent::from(KeyCode::Char('y'))),
+            UiAction::Decide(Decision::Accept("H-1".into()))
+        );
+        assert_eq!(st.input_mode, InputMode::Normal);
     }
 
     #[test]
