@@ -3533,15 +3533,15 @@ mod tests {
     fn test_short_agent_name() {
         assert_eq!(
             short_agent_name(
-                "claude-code-corsairs-gambi-e381",
-                "corsairs-gambit-604e3f0c"
+                "claude-code-lantern-harbou-e381",
+                "lantern-harbour-604e3f0c"
             ),
             "claude·e381"
         );
         assert_eq!(
             short_agent_name(
-                "antigravity-corsairs-gambi-bf28",
-                "corsairs-gambit-604e3f0c"
+                "antigravity-lantern-harbou-bf28",
+                "lantern-harbour-604e3f0c"
             ),
             "antigravity·bf28"
         );
@@ -3551,15 +3551,15 @@ mod tests {
             "claude·agent-sync"
         );
         assert_eq!(
-            short_agent_name("claude-code-untamed-tools-fd4a", "untamed-1c5d5e28"),
+            short_agent_name("claude-code-meadows-tools-fd4a", "meadows-1c5d5e28"),
             "claude·tools"
         );
         assert_eq!(
-            short_agent_name("claude-code-untamed-1a90", "untamed-1c5d5e28"),
+            short_agent_name("claude-code-meadows-1a90", "meadows-1c5d5e28"),
             "claude·1a90"
         );
         assert_eq!(
-            short_agent_name("codex-bridge-layout", "corsairs-gambit-604e3f0c"),
+            short_agent_name("codex-bridge-layout", "lantern-harbour-604e3f0c"),
             "codex-bridge-layout"
         );
         assert_eq!(
