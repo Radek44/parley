@@ -43,6 +43,12 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Err(err @ AppError::Queued(_)) => {
+            if let AppError::Queued(out) = &err {
+                print!("{out}");
+            }
+            ExitCode::from(err.exit_code() as u8)
+        }
         Err(AppError::ChildExit(code)) => ExitCode::from((code & 0xff) as u8),
         Err(err) => {
             let code = err.exit_code() as u8;

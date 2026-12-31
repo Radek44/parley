@@ -313,7 +313,7 @@ pub struct ClaimAcquireRequest {
     pub ack_expired: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClaimAcquireResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim: Option<Claim>,
@@ -336,6 +336,19 @@ pub struct ClaimAcquireResult {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expired_external_advisories: Vec<ExternalWriterAdvisory>,
+    /// `claim` was held before and got a new lease; it is not a new one.
+    #[serde(skip)]
+    pub renewed: bool,
+}
+
+/// What `release` gave up.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReleaseReport {
+    /// Claims that ended.
+    pub released_ids: Vec<String>,
+    /// Claims that go on without the released part, as they are now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partly_released: Vec<Claim>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -508,7 +521,7 @@ pub type BranchChange = (Option<String>, Option<String>);
 
 /// Monotonic SQLite `PRAGMA user_version` stamp for fast-path schema initialization.
 /// Bump this whenever tables, columns, or indexes in `init_schema` change.
-const SQLITE_USER_VERSION: i64 = 12;
+const SQLITE_USER_VERSION: i64 = 13;
 
 pub struct Store {
     conn: Connection,
@@ -990,6 +1003,7 @@ impl Store {
         self.ensure_column("messages", "corrected_by", "INTEGER")?;
         self.ensure_column("messages", "retracted_by", "INTEGER")?;
         self.ensure_column("handoffs", "dismissed_by", "TEXT")?;
+        self.ensure_column("resource_queues", "notified_at", "TEXT")?;
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, seq);",
         )?;
@@ -1235,10 +1249,10 @@ impl Store {
                         "sweeper_build": sweeper_build,
                     }),
                 )?;
-                let _ = self.notify_next_resource_waiters(&globs);
             }
         }
 
+        self.settle_resource_queues(now)?;
         self.sweep_handoffs(now)?;
         self.sweep_release_requests(now)?;
         self.last_swept_ms.set(Some(now_ms));

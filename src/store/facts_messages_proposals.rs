@@ -1137,7 +1137,9 @@ impl Store {
 
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
+        let mut renewed_at = None;
         loop {
+            self.renew_waiting_session(agent_id, &mut renewed_at)?;
             let step =
                 self.poll_activity_once(agent_id, thread_id, since_seq, &norm_watch, on_handoff)?;
             if let Some(res) = step.ready {

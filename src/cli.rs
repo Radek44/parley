@@ -433,7 +433,7 @@ pub struct ClaimArgs {
     /// `exclusive` or `shared`
     #[arg(long, default_value = "exclusive")]
     pub mode: String,
-    /// Pool capacity N for `resource:<slug>` claims (up to N holders at once). Others are put on a waiting list, and a free slot goes to whoever claims next
+    /// Pool capacity N for `resource:<slug>` claims (up to N holders at once). Others are queued (exit code 5), and a free slot is held for the first of them for 5 minutes
     #[arg(long)]
     pub capacity: Option<u32>,
     /// What you plan to do, shown to the others
@@ -448,7 +448,7 @@ pub struct ClaimArgs {
     /// Required justification when `--force` overrides an active peer claim, or reason for `--request-release` / `--decline-release`
     #[arg(long)]
     pub reason: Option<String>,
-    /// Refuse the claim if it overlaps with one of another agent (exit code 3) instead of warning
+    /// Refuse the claim if it overlaps with one of another agent, or if the pool is full (exit code 3), instead of warning or queueing
     #[arg(long)]
     pub strict: bool,
     /// Only check for overlaps and claim nothing. Exits 0 on an overlap unless strict mode is on
@@ -488,7 +488,7 @@ pub struct ClaimArgs {
 
 #[derive(Debug, Args)]
 pub struct ReleaseArgs {
-    /// Targets to release. A claim that overlaps a target is released as a whole; `claim --release-part` gives up a part
+    /// Targets or claim ids to release. A claim on more than the target stays, without that part
     pub globs: Vec<String>,
     /// Release every claim you hold
     #[arg(long)]
@@ -1599,7 +1599,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     ));
                 } else if let Some(ref q) = res.queued {
                     out.push_str(&format!(
-                        "Resource pool `{}` full (cap={}): queued at position #{} (`{}`)\n",
+                        "No slot of `{}` (cap={}) for you yet: queued at position #{} (`{}`). You get a message when a slot is held for you; then claim it again.\n",
                         q.resource,
                         q.capacity,
                         res.queue_position.unwrap_or(1),
@@ -1674,12 +1674,15 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     ("lane_warnings", res.lane_warnings.len()),
                 ],
             );
+            if res.queued.is_some() {
+                return Err(AppError::Queued(rendered));
+            }
             Ok(rendered)
         }
         Commands::Release(args) => {
             if !args.all && args.globs.is_empty() {
                 return Err(AppError::InvalidInput(
-                    "pass one or more globs or `--all` to release claims".into(),
+                    "pass one or more targets or claim ids, or `--all`, to release claims".into(),
                 ));
             }
             let globs = if args.globs.is_empty() {
@@ -1687,10 +1690,25 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             } else {
                 Some(args.globs)
             };
-            let released = engine.release(agent, harness, globs, args.all)?;
-            let payload = serde_json::json!({ "released_ids": released });
-            let rendered = format_output(cli.format, &payload, || {
-                format!("Released {} claim(s).\n", released.len())
+            let report = engine.release(agent, harness, globs, args.all)?;
+            let rendered = format_output(cli.format, &report, || {
+                let mut out = String::new();
+                if !report.released_ids.is_empty() || report.partly_released.is_empty() {
+                    out = format!("Released {} claim(s).\n", report.released_ids.len());
+                }
+                for c in &report.partly_released {
+                    let except = if c.exclusions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" except `{}`", c.exclusions.join(", "))
+                    };
+                    out.push_str(&format!(
+                        "Released a part of claim `{}`; you still hold `{}`{except}\n",
+                        c.id,
+                        c.globs.join(", ")
+                    ));
+                }
+                out
             })?;
             record_cli_simple(&engine, agent, harness, "cli.release", &rendered, "ok", &[]);
             Ok(rendered)
@@ -2767,37 +2785,44 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
             let intent = args
                 .intent
                 .unwrap_or_else(|| format!("with-lock: {}", args.command.join(" ")));
-            if let Err(err) = engine.claim(
+            let res = engine.claim(
                 agent,
                 harness,
-                args.targets.clone(),
+                args.targets,
                 "exclusive".to_string(),
                 Some(intent),
                 None,
                 false,
                 true,
                 false,
-            ) {
-                if let AppError::StrictConflict { ref conflicts, .. } = err {
-                    record_cli_simple(
-                        &engine,
-                        agent,
-                        harness,
-                        "cli.with_lock",
-                        &err.to_string(),
-                        "blocked",
-                        &[("conflicts_detected", conflicts.len().max(1))],
-                    );
-                }
-                return Err(err);
+            );
+            if let Err(AppError::StrictConflict { message, conflicts }) = &res {
+                record_cli_simple(
+                    &engine,
+                    agent,
+                    harness,
+                    "cli.with_lock",
+                    message,
+                    "blocked",
+                    &[("conflicts_detected", conflicts.len().max(1))],
+                );
             }
+            let res = res?;
+            let Some(lock) = res.claim else {
+                return Err(AppError::Internal(anyhow::anyhow!(
+                    "the lock was not granted"
+                )));
+            };
 
             let status_res = std::process::Command::new(&args.command[0])
                 .args(&args.command[1..])
                 .current_dir(cwd)
                 .status();
 
-            let _ = engine.release(agent, harness, Some(args.targets), false);
+            // A claim the agent held before stays; it only got a new lease.
+            if !res.renewed {
+                let _ = engine.release_claim(agent, harness, &lock.id);
+            }
 
             let status = status_res?;
             if status.success() {

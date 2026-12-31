@@ -38,6 +38,11 @@ pub enum AppError {
 
     #[error("command exited with code {0}")]
     ChildExit(i32),
+
+    /// The claim is waiting in a queue. Holds the normal output of the command: this isn't a
+    /// failure, but a script must not go on as if it had the claim.
+    #[error("queued")]
+    Queued(String),
 }
 
 impl AppError {
@@ -48,6 +53,7 @@ impl AppError {
             AppError::StrictConflict { .. } => 3,
             AppError::SecretRejected { .. } => 4,
             AppError::ChildExit(code) => *code,
+            AppError::Queued(_) => 5,
             AppError::StoreUnwritable { .. }
             | AppError::Internal(_)
             | AppError::Io(_)

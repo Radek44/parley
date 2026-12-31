@@ -3,8 +3,9 @@ use crate::error::AppError;
 use crate::model::{
     Claim, Conflict, ResourceQueueEntry, SharedResourceHolder, SharedResourceSummary,
 };
+use crate::queue::{Waiter, SLOT_HOLD_SECONDS};
 use crate::store::ClaimAcquireResult;
-use crate::util::{fmt_ts, new_ulid, now_utc};
+use crate::util::{fmt_ts, new_ulid, now_utc, parse_ts};
 use chrono::Duration;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::{Path, PathBuf};
@@ -286,7 +287,37 @@ fn display_agent(holder_project: &str, holder_agent: &str, viewer_project: &str)
     }
 }
 
-fn wake_next_waiters_tx(
+/// Agents waiting for a slot, in the order they came. Their sessions are in other stores, so
+/// only the time limit tells whether one is still there.
+fn list_waiters_tx(
+    tx: &Transaction<'_>,
+    resource: &str,
+) -> Result<Vec<(Waiter, String, String)>, AppError> {
+    let mut stmt = tx.prepare(
+        "SELECT id, project_id, agent_id, notified_at FROM pool_queues \
+         WHERE resource = ?1 AND status = 'waiting' ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![resource], |row| {
+            Ok((
+                Waiter {
+                    queue_id: row.get(0)?,
+                    told_at: row
+                        .get::<_, Option<String>>(3)?
+                        .and_then(|t| parse_ts(&t).ok()),
+                    gone: false,
+                },
+                row.get(1)?,
+                row.get(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Holds every free slot for the agent whose turn it is, and passes on slots that nobody
+/// picked up in time.
+fn settle_queue_tx(
     tx: &Transaction<'_>,
     resource: &str,
     capacity: u32,
@@ -294,60 +325,92 @@ fn wake_next_waiters_tx(
     ended_holder: Option<&str>,
     now_str: &str,
 ) -> Result<(), AppError> {
-    let active_count: i64 = tx.query_row(
+    let waiting = list_waiters_tx(tx, resource)?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let active_count: u32 = tx.query_row(
         "SELECT COUNT(*) FROM pool_claims WHERE resource = ?1 AND status = 'active'",
         params![resource],
         |row| row.get(0),
     )?;
-    let open_slots = (capacity as usize).saturating_sub(active_count.max(0) as usize);
-    if open_slots == 0 {
-        return Ok(());
-    }
+    let waiters: Vec<Waiter> = waiting.iter().map(|(w, ..)| w.clone()).collect();
+    let free = capacity.saturating_sub(active_count) as usize;
+    let plan = crate::queue::plan(&waiters, free, parse_ts(now_str)?);
 
-    let already_notified: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM pool_queues WHERE resource = ?1 AND status = 'waiting' AND notified_at IS NOT NULL",
-        params![resource],
-        |row| row.get(0),
-    )?;
-    let to_notify = open_slots.saturating_sub(already_notified.max(0) as usize);
-    if to_notify == 0 {
-        return Ok(());
-    }
-
-    let mut stmt = tx.prepare(
-        "SELECT id, project_id, agent_id FROM pool_queues \
-         WHERE resource = ?1 AND status = 'waiting' AND notified_at IS NULL \
-         ORDER BY created_at ASC, id ASC LIMIT ?2",
-    )?;
-    let candidates: Vec<(String, String, String)> = stmt
-        .query_map(params![resource, to_notify as i64], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    for (queue_id, target_project, target_agent) in candidates {
-        tx.execute(
-            "UPDATE pool_queues SET notified_at = ?2 WHERE id = ?1",
-            params![queue_id, now_str],
-        )?;
+    let add_event = |kind: &str, queue_id: &str, project: &str, agent: &str| {
         tx.execute(
             "INSERT INTO pool_events \
              (ts, resource, event_type, target_project_id, target_agent_id, claim_id, queue_id, detail, consumed_at) \
-             VALUES (?1, ?2, 'slot_available', ?3, ?4, ?5, ?6, ?7, NULL)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
             params![
                 now_str,
                 resource,
-                target_project,
-                target_agent,
+                kind,
+                project,
+                agent,
                 ended_claim_id,
                 queue_id,
-                ended_holder,
+                ended_holder
             ],
+        )
+    };
+    for (w, project, agent) in &waiting {
+        let id = &w.queue_id;
+        if plan.tell.contains(id) {
+            tx.execute(
+                "UPDATE pool_queues SET notified_at = ?2 WHERE id = ?1",
+                params![id, now_str],
+            )?;
+            add_event("slot_available", id, project, agent)?;
+            continue;
+        }
+        let dropped = plan.drop.contains(id);
+        if dropped {
+            tx.execute(
+                "UPDATE pool_queues SET status = 'lapsed' WHERE id = ?1",
+                params![id],
+            )?;
+            add_event("queue_lapsed", id, project, agent)?;
+        } else if plan.untell.contains(id) {
+            tx.execute(
+                "UPDATE pool_queues SET notified_at = NULL WHERE id = ?1",
+                params![id],
+            )?;
+        } else {
+            continue;
+        }
+        // The slot it was told about is no longer its own.
+        tx.execute(
+            "UPDATE pool_events SET consumed_at = ?2 \
+             WHERE queue_id = ?1 AND event_type = 'slot_available' AND consumed_at IS NULL",
+            params![id, now_str],
         )?;
     }
-
     Ok(())
+}
+
+/// Tells an agent once that it lost its place in the queue since its last claim.
+fn take_lapse_warning_tx(
+    tx: &Transaction<'_>,
+    req: &SharedAcquireRequest<'_>,
+    now_str: &str,
+) -> Result<Vec<String>, AppError> {
+    let lapsed = tx.execute(
+        "UPDATE pool_events SET consumed_at = ?4 \
+         WHERE resource = ?1 AND target_project_id = ?2 AND target_agent_id = ?3 \
+           AND event_type = 'queue_lapsed' AND consumed_at IS NULL",
+        params![req.resource, req.project_id, req.agent_id, now_str],
+    )?;
+    Ok(if lapsed == 0 {
+        Vec::new()
+    } else {
+        vec![format!(
+            "you lost your earlier place in the queue for `{}`: a slot was held for you for {} minutes and you didn't take it",
+            req.resource,
+            SLOT_HOLD_SECONDS / 60
+        )]
+    })
 }
 
 fn sweep_expired_tx(
@@ -366,10 +429,6 @@ fn sweep_expired_tx(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-
-    if expired.is_empty() {
-        return Ok(());
-    }
 
     for (claim_id, holder_project, holder_agent) in &expired {
         tx.execute(
@@ -392,7 +451,7 @@ fn sweep_expired_tx(
     let last = expired
         .last()
         .map(|(id, p, a)| (id.as_str(), format!("{a}@{p}")));
-    wake_next_waiters_tx(
+    settle_queue_tx(
         tx,
         resource,
         capacity,
@@ -510,19 +569,7 @@ pub fn acquire(req: SharedAcquireRequest<'_>) -> Result<ClaimAcquireResult, AppE
         let mine = &holders[idx];
         if req.check_only {
             tx.commit()?;
-            return Ok(ClaimAcquireResult {
-                claim: None,
-                conflicts: Vec::new(),
-                queued: None,
-                queue_position: None,
-                stolen_ids: Vec::new(),
-                partially_stolen_ids: Vec::new(),
-                protected_warnings: Vec::new(),
-                lane_warnings: Vec::new(),
-                takeover_hints: Vec::new(),
-                warnings: Vec::new(),
-                expired_external_advisories: Vec::new(),
-            });
+            return Ok(ClaimAcquireResult::default());
         }
         let next_intent = req
             .intent
@@ -544,37 +591,25 @@ pub fn acquire(req: SharedAcquireRequest<'_>) -> Result<ClaimAcquireResult, AppE
         tx.commit()?;
         return Ok(ClaimAcquireResult {
             claim: Some(updated.to_claim(req.resource, req.project_id, req.cfg.capacity)),
-            conflicts: Vec::new(),
-            queued: None,
-            queue_position: None,
-            stolen_ids: Vec::new(),
-            partially_stolen_ids: Vec::new(),
-            protected_warnings: Vec::new(),
-            lane_warnings: Vec::new(),
-            takeover_hints: Vec::new(),
-            warnings: Vec::new(),
-            expired_external_advisories: Vec::new(),
+            renewed: true,
+            ..Default::default()
         });
     }
 
-    if other_holders_count < req.cfg.capacity as usize {
+    // Those in front of the caller come first, each with a slot.
+    let ahead: Vec<String> = list_waiters_tx(&tx, req.resource)?
+        .into_iter()
+        .take_while(|(_, project, agent)| !(project == req.project_id && agent == req.agent_id))
+        .map(|(_, project, agent)| display_agent(&project, &agent, req.project_id))
+        .collect();
+    let full = other_holders_count >= req.cfg.capacity as usize;
+    if other_holders_count + ahead.len() < req.cfg.capacity as usize {
         if req.check_only {
             tx.commit()?;
-            return Ok(ClaimAcquireResult {
-                claim: None,
-                conflicts: Vec::new(),
-                queued: None,
-                queue_position: None,
-                stolen_ids: Vec::new(),
-                partially_stolen_ids: Vec::new(),
-                protected_warnings: Vec::new(),
-                lane_warnings: Vec::new(),
-                takeover_hints: Vec::new(),
-                warnings: Vec::new(),
-                expired_external_advisories: Vec::new(),
-            });
+            return Ok(ClaimAcquireResult::default());
         }
 
+        let warnings = take_lapse_warning_tx(&tx, &req, &now_str)?;
         let cid = new_ulid();
         let intent_owned = req.intent.map(str::to_string);
         tx.execute(
@@ -614,50 +649,49 @@ pub fn acquire(req: SharedAcquireRequest<'_>) -> Result<ClaimAcquireResult, AppE
         tx.commit()?;
         return Ok(ClaimAcquireResult {
             claim: Some(created_row.to_claim(req.resource, req.project_id, req.cfg.capacity)),
-            conflicts: Vec::new(),
-            queued: None,
-            queue_position: None,
-            stolen_ids: Vec::new(),
-            partially_stolen_ids: Vec::new(),
-            protected_warnings: Vec::new(),
-            lane_warnings: Vec::new(),
-            takeover_hints: Vec::new(),
-            warnings: Vec::new(),
-            expired_external_advisories: Vec::new(),
+            warnings,
+            ..Default::default()
         });
     }
 
-    // Pool is at capacity.
+    // Pool is at capacity, or what is free is held for others.
+    let reason = match ahead.first() {
+        Some(first) if !full => format!(
+            "the free slot of shared resource `{}` is held for `{first}`, who is first in the queue",
+            req.resource
+        ),
+        _ => format!(
+            "shared resource `{}` is at capacity ({}/{} held)",
+            req.resource, other_holders_count, req.cfg.capacity
+        ),
+    };
     if req.force {
-        return Err(AppError::InvalidInput(format!(
-            "cannot force-steal configured shared resource `{}` while pool is at capacity ({})",
-            req.resource, req.cfg.capacity
-        )));
+        return Err(AppError::InvalidInput(if full {
+            format!(
+                "cannot force-steal configured shared resource `{}` while pool is at capacity ({})",
+                req.resource, req.cfg.capacity
+            )
+        } else {
+            format!("cannot force: {reason}")
+        }));
     }
     if req.strict {
         tx.commit()?;
         return Err(AppError::StrictConflict {
-            message: format!(
-                "shared resource `{}` is at capacity ({}/{} held)",
-                req.resource, other_holders_count, req.cfg.capacity
-            ),
+            message: reason,
             conflicts,
         });
+    }
+    let mut warnings = Vec::new();
+    if !full {
+        warnings.push(reason);
     }
     if req.check_only {
         tx.commit()?;
         return Ok(ClaimAcquireResult {
-            claim: None,
             conflicts,
-            queued: None,
-            queue_position: None,
-            stolen_ids: Vec::new(),
-            partially_stolen_ids: Vec::new(),
-            protected_warnings: Vec::new(),
-            lane_warnings: Vec::new(),
-            takeover_hints: Vec::new(),
-            warnings: Vec::new(),
-            expired_external_advisories: Vec::new(),
+            warnings,
+            ..Default::default()
         });
     }
 
@@ -721,7 +755,7 @@ pub fn acquire(req: SharedAcquireRequest<'_>) -> Result<ClaimAcquireResult, AppE
             capacity: req.cfg.capacity,
             intent: intent_owned,
             status: "waiting".to_string(),
-            created_at: now_str,
+            created_at: now_str.clone(),
         }
     };
 
@@ -738,19 +772,14 @@ pub fn acquire(req: SharedAcquireRequest<'_>) -> Result<ClaimAcquireResult, AppE
         .map(|i| i + 1)
         .unwrap_or(1);
 
+    warnings.extend(take_lapse_warning_tx(&tx, &req, &now_str)?);
     tx.commit()?;
     Ok(ClaimAcquireResult {
-        claim: None,
         conflicts,
         queued: Some(entry),
         queue_position: Some(pos),
-        stolen_ids: Vec::new(),
-        partially_stolen_ids: Vec::new(),
-        protected_warnings: Vec::new(),
-        lane_warnings: Vec::new(),
-        takeover_hints: Vec::new(),
-        warnings: Vec::new(),
-        expired_external_advisories: Vec::new(),
+        warnings,
+        ..Default::default()
     })
 }
 
@@ -799,18 +828,15 @@ pub fn release_by_resource(
         params![resource, project_id, agent_id],
     )?;
 
-    if !ids.is_empty() {
-        let last_id = ids.last().map(String::as_str);
-        let holder = format!("{agent_id}@{project_id}");
-        wake_next_waiters_tx(
-            &tx,
-            resource,
-            cfg.capacity,
-            last_id,
-            Some(&holder),
-            &now_str,
-        )?;
-    }
+    let holder = (!ids.is_empty()).then(|| format!("{agent_id}@{project_id}"));
+    settle_queue_tx(
+        &tx,
+        resource,
+        cfg.capacity,
+        ids.last().map(String::as_str),
+        holder.as_deref(),
+        &now_str,
+    )?;
 
     tx.commit()?;
     Ok(ids)
@@ -855,7 +881,7 @@ pub fn release_by_id(
          VALUES (?1, ?2, 'slot_released', NULL, NULL, ?3, NULL, ?4, NULL)",
         params![now_str, resource, cid, holder],
     )?;
-    wake_next_waiters_tx(
+    settle_queue_tx(
         &tx,
         resource,
         cfg.capacity,

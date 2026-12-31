@@ -468,7 +468,7 @@ pub struct ResourceQueueEntry {
     pub capacity: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
-    /// `"waiting"` | `"granted"` | `"cancelled"`
+    /// `"waiting"` | `"granted"` | `"cancelled"` | `"lapsed"`
     pub status: String,
     pub created_at: String,
 }

@@ -1123,22 +1123,36 @@ fn call_tool(
                         // `release` + `claim_id` releases that one claim. It does not go
                         // through the glob match, which would also end the caller's other
                         // claims that overlap it.
-                        let ids = match opt_str(&args, "claim_id") {
-                            Some(claim_id) if globs.is_empty() => {
-                                engine.release_claim(agent_override, harness_override, &claim_id)?
+                        let report = match opt_str(&args, "claim_id") {
+                            Some(claim_id) if globs.is_empty() => crate::store::ReleaseReport {
+                                released_ids: engine.release_claim(
+                                    agent_override,
+                                    harness_override,
+                                    &claim_id,
+                                )?,
+                                ..Default::default()
+                            },
+                            None if globs.is_empty() => {
+                                return Err(AppError::InvalidInput(
+                                    "`release` needs `globs` or `claim_id`; `release_all` releases everything"
+                                        .into(),
+                                ))
                             }
                             _ => engine.release(
                                 agent_override,
                                 harness_override,
-                                if globs.is_empty() { None } else { Some(globs) },
+                                Some(globs),
                                 false,
                             )?,
                         };
-                        Ok(json!({ "released_ids": ids }))
+                        serde_json::to_value(&report)
+                            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
                     }
                     "release_all" => {
-                        let ids = engine.release(agent_override, harness_override, None, true)?;
-                        Ok(json!({ "released_ids": ids }))
+                        let report =
+                            engine.release(agent_override, harness_override, None, true)?;
+                        serde_json::to_value(&report)
+                            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
                     }
                     "request_release" => {
                         let claim_id = req_str(&args, "claim_id")?;
@@ -2587,7 +2601,7 @@ fn tool_definitions() -> Value {
                     "harness": { "type": "string" },
                     "globs": { "type": "array", "items": { "type": "string" } },
                     "mode": { "type": "string", "enum": ["exclusive", "shared"] },
-                    "capacity": { "type": "integer", "description": "Pool capacity N for resource:<slug> claims (shared pool up to N holders; extras wait in a queue; a free slot goes to whoever claims next)" },
+                    "capacity": { "type": "integer", "description": "Pool capacity N for resource:<slug> claims (shared pool up to N holders; extras are queued; a free slot is held for the first of them for 5 minutes)" },
                     "intent": { "type": "string" },
                     "ttl_seconds": { "type": "integer" },
                     "force": { "type": "boolean" },
@@ -2597,7 +2611,7 @@ fn tool_definitions() -> Value {
                     "override_hold": { "type": "boolean", "description": "Override an active durable hold on a target (holder is notified)" },
                     "ack_expired": { "type": "boolean", "description": "Acknowledge and clear recently expired external-writer advisories matching globs" },
                     "held_by": { "type": "string", "description": "External runner/writer id owning this claim across normal leave" },
-                    "claim_id": { "type": "string", "description": "Target claim ID for request_release or release_part" },
+                    "claim_id": { "type": "string", "description": "Target claim ID for release, request_release or release_part" },
                     "request_id": { "type": "string", "description": "Release request ID for accept_release or decline_release" },
                     "timeout_seconds": { "type": "integer", "description": "Escalation timeout in seconds for request_release" }
                 }

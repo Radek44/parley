@@ -1344,7 +1344,7 @@ fn test_counted_resource_claims_capacity_queue_and_slot_notification() {
             "2",
         ],
     );
-    assert_eq!(c, 0, "w3 queue failed: {err}");
+    assert_eq!(c, 5, "w3 is queued, not refused: {err}");
     let w3_v: Value = serde_json::from_str(&w3_s).unwrap();
     assert!(w3_v["claim"].is_null());
     assert_eq!(w3_v["queue_position"], 1);
@@ -1363,7 +1363,7 @@ fn test_counted_resource_claims_capacity_queue_and_slot_notification() {
             "2",
         ],
     );
-    assert_eq!(c, 0, "w4 queue failed: {err}");
+    assert_eq!(c, 5, "w4 is queued, not refused: {err}");
     let w4_v: Value = serde_json::from_str(&w4_s).unwrap();
     assert_eq!(w4_v["queue_position"], 2);
 
@@ -2223,8 +2223,9 @@ fn test_shared_resource_pool_cross_project_isolation_capacity_mismatch_and_error
         });
         (h_a.join().unwrap(), h_b.join().unwrap())
     });
-    assert_eq!(res_a.0, 0, "stderr_a={} stdout_a={}", res_a.2, res_a.1);
-    assert_eq!(res_b.0, 0, "stderr_b={} stdout_b={}", res_b.2, res_b.1);
+    let mut codes = [res_a.0, res_b.0];
+    codes.sort();
+    assert_eq!(codes, [0, 5], "a={res_a:?} b={res_b:?}");
     let json_a: Value = serde_json::from_str(&res_a.1).unwrap();
     let json_b: Value = serde_json::from_str(&res_b.1).unwrap();
 
@@ -2262,7 +2263,7 @@ fn test_shared_resource_pool_cross_project_isolation_capacity_mismatch_and_error
             "second-waiter",
         ],
     );
-    assert_eq!(code, 0, "stderr={d_q_err}");
+    assert_eq!(code, 5, "stderr={d_q_err}");
     let d_q_json: Value = serde_json::from_str(&d_q_out).unwrap();
     assert!(d_q_json["claim"].is_null());
     assert_eq!(d_q_json["queue_position"], json!(2), "{d_q_json}");
@@ -2602,4 +2603,358 @@ fn test_shared_resource_pool_cross_project_isolation_capacity_mismatch_and_error
         .unwrap()
         .into_iter()
         .all(|c| !c.globs.iter().any(|g| g == "resource:shared-gpu")));
+}
+
+/// Runs parley and checks the exit code.
+fn expect(repo: &Path, code: i32, args: &[&str]) -> String {
+    let (c, out, err) = run_parley(repo, args);
+    assert_eq!(c, code, "{args:?}\nstdout: {out}\nstderr: {err}");
+    format!("{out}{err}")
+}
+
+#[test]
+fn test_release_gives_up_the_target_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = &init_plain_repo(&dir);
+    std::fs::create_dir_all(repo.join(".parley")).unwrap();
+    std::fs::write(
+        repo.join(".parley/config.toml"),
+        "[lanes]\ncore = [\"src/core/**\"]\n",
+    )
+    .unwrap();
+
+    // A wider claim stays, without the released file, also when its lease is renewed.
+    expect(repo, 0, &["--agent", "ann", "claim", "src/**"]);
+    let out = expect(repo, 0, &["--agent", "ann", "release", "src/a.rs"]);
+    assert!(
+        out.contains("you still hold `src/**` except `src/a.rs`"),
+        "{out}"
+    );
+    expect(
+        repo,
+        0,
+        &["--agent", "ann", "msg", "--to", "#all", "still here"],
+    );
+    expect(
+        repo,
+        0,
+        &["--agent", "ben", "claim", "src/a.rs", "--strict"],
+    );
+    expect(
+        repo,
+        3,
+        &["--agent", "ben", "claim", "src/b.rs", "--strict"],
+    );
+    let out = expect(repo, 0, &["--agent", "ann", "release", "src/a.rs"]);
+    assert!(out.contains("Released 0"), "it was given up before: {out}");
+
+    // A list keeps its other files, and a target that covers a claim ends it.
+    expect(repo, 0, &["--agent", "cat", "claim", "x.md", "y.md"]);
+    expect(repo, 0, &["--agent", "cat", "release", "x.md"]);
+    expect(repo, 0, &["--agent", "ben", "claim", "x.md", "--strict"]);
+    expect(repo, 3, &["--agent", "ben", "claim", "y.md", "--strict"]);
+    let out = expect(repo, 0, &["--agent", "ann", "release", "src"]);
+    assert!(out.contains("Released 1"), "{out}");
+    expect(
+        repo,
+        0,
+        &["--agent", "ben", "claim", "src/b.rs", "--strict"],
+    );
+
+    // A lane goes together with the files it stands for.
+    expect(
+        repo,
+        0,
+        &["--agent", "dan", "claim", "lane:core", "--intent", "x"],
+    );
+    expect(
+        repo,
+        3,
+        &["--agent", "ann", "claim", "src/core/m.rs", "--strict"],
+    );
+    let out = expect(repo, 0, &["--agent", "dan", "release", "lane:core"]);
+    assert!(out.contains("Released 1"), "{out}");
+    expect(
+        repo,
+        0,
+        &["--agent", "ann", "claim", "src/core/m.rs", "--strict"],
+    );
+    let out = expect(
+        repo,
+        0,
+        &["--agent", "dan", "claim", "lane:cor", "--intent", "x"],
+    );
+    assert!(
+        out.contains("not in `[lanes]`") && out.contains("core"),
+        "{out}"
+    );
+    let out = expect(
+        repo,
+        0,
+        &["--agent", "dan", "claim", "lane:core", "--intent", "x"],
+    );
+    assert!(!out.contains("not in `[lanes]`"), "{out}");
+}
+
+#[test]
+fn test_release_takes_a_claim_id_and_needs_a_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = &init_plain_repo(&dir);
+    let claim = |glob: &str| {
+        let out = expect(
+            repo,
+            0,
+            &["--format", "json", "--agent", "ann", "claim", glob],
+        );
+        let v: Value = serde_json::from_str(&out).unwrap();
+        v["claim"]["id"].as_str().unwrap().to_string()
+    };
+    let (wide, narrow) = (claim("src/**"), claim("src/a.rs"));
+    let out = expect(repo, 2, &["--agent", "ben", "release", &wide]);
+    assert!(out.contains("not an active claim of yours"), "{out}");
+    let out = expect(repo, 0, &["--agent", "ann", "release", &wide]);
+    assert!(out.contains("Released 1"), "{out}");
+    expect(
+        repo,
+        0,
+        &["--agent", "ben", "claim", "src/b.rs", "--strict"],
+    );
+    expect(
+        repo,
+        3,
+        &["--agent", "ben", "claim", "src/a.rs", "--strict"],
+    );
+    expect(repo, 2, &["--agent", "ann", "release", &wide]);
+
+    let resps = mcp_session(
+        repo,
+        &["mcp", "--agent", "ann"],
+        &[
+            mcp_call(1, "parley_claim", json!({ "action": "release" })),
+            mcp_call(
+                2,
+                "parley_claim",
+                json!({ "globs": ["docs/**"], "intent": "x" }),
+            ),
+            mcp_call(
+                3,
+                "parley_claim",
+                json!({ "action": "release", "globs": ["docs/a.md"] }),
+            ),
+            mcp_call(
+                4,
+                "parley_claim",
+                json!({ "action": "release", "globs": [narrow] }),
+            ),
+        ],
+    );
+    assert_eq!(resps[0]["result"]["isError"], json!(true), "{}", resps[0]);
+    assert!(mcp_text(&resps[0]).contains("release_all"), "{}", resps[0]);
+    let part = mcp_text(&resps[2]);
+    assert!(
+        part.contains("you still hold docs/**") && part.contains("excl=[docs/a.md]"),
+        "{part}"
+    );
+    assert!(!part.contains("no matching"), "{part}");
+    assert!(
+        mcp_text(&resps[3]).contains("ok released 1"),
+        "{}",
+        resps[3]
+    );
+}
+
+#[test]
+fn test_with_lock_leaves_earlier_claims_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = &init_plain_repo(&dir);
+    let pool = dir.path().join("pool.sqlite");
+    write_user_config(&format!(
+        "[shared_resources.\"resource:lab\"]\nstore = {:?}\ncapacity = 1\n",
+        pool.to_string_lossy()
+    ));
+
+    expect(repo, 0, &["--agent", "ann", "claim", "src/**"]);
+    expect(repo, 0, &["--agent", "ann", "claim", "resource:port"]);
+    for target in ["src/a.rs", "resource:port", "resource:lab"] {
+        expect(
+            repo,
+            0,
+            &["--agent", "ann", "with-lock", target, "--", "true"],
+        );
+    }
+    expect(
+        repo,
+        3,
+        &["--agent", "ben", "claim", "src/a.rs", "--strict"],
+    );
+    expect(
+        repo,
+        3,
+        &["--agent", "ben", "claim", "resource:port", "--strict"],
+    );
+    // The lock on the shared pool was its own, so it is free again.
+    expect(
+        repo,
+        0,
+        &["--agent", "ben", "claim", "resource:lab", "--strict"],
+    );
+}
+
+/// A pool with one slot: strict claims don't queue, the free slot waits for the first in line,
+/// and it is passed on when that agent doesn't take it. The same for both kinds of pool.
+fn check_queue_order(repo: &Path, resource: &str, capacity: &[&str], db: &Path, table: &str) {
+    let claim = |code: i32, agent: &str, extra: &[&str]| {
+        let args = [&["--agent", agent, "claim", resource], capacity, extra].concat();
+        expect(repo, code, &args)
+    };
+    let release = |agent: &str| {
+        expect(repo, 0, &["--agent", agent, "release", resource]);
+    };
+    let too_late = |agent: &str| {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let sql = format!(
+            "UPDATE {table} SET notified_at = '2020-01-01T00:00:00.000Z' \
+             WHERE agent_id = ?1 AND status = 'waiting' AND notified_at IS NOT NULL"
+        );
+        assert_eq!(conn.execute(&sql, [agent]).unwrap(), 1, "{agent} was told");
+    };
+
+    claim(0, "one", &[]);
+    assert!(claim(3, "strict", &["--strict"]).contains("at capacity"));
+    let out = claim(5, "two", &[]);
+    assert!(
+        out.contains("position #1"),
+        "a refused claim isn't queued: {out}"
+    );
+    assert!(claim(5, "three", &[]).contains("position #2"));
+    claim(0, "one", &[]);
+
+    release("one");
+    let out = claim(5, "three", &[]);
+    assert!(out.contains("held for `two`"), "{out}");
+    assert!(claim(3, "strict", &["--strict"]).contains("held for `two`"));
+    assert!(claim(0, "strict", &["--check"]).contains("held for `two`"));
+    claim(5, "one", &[]);
+    claim(0, "two", &[]);
+    claim(0, "two", &[]);
+
+    release("two");
+    too_late("three");
+    let out = claim(5, "four", &[]);
+    assert!(out.contains("held for `one`"), "{out}");
+    let out = claim(5, "three", &[]);
+    assert!(out.contains("position #3"), "back to the end: {out}");
+    let told = expect(repo, 0, &["--agent", "three", "brief"]) + &out;
+    assert!(told.contains("lost your"), "{told}");
+    claim(0, "one", &[]);
+
+    // Giving up the place passes a held slot on at once.
+    release("one");
+    release("four");
+    claim(0, "three", &[]);
+    release("three");
+    claim(0, "strict", &["--strict"]);
+    release("strict");
+}
+
+#[test]
+fn test_a_free_slot_is_held_for_the_first_in_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = &init_plain_repo(&dir);
+    let db = repo.join(".git/parley/state.db");
+    check_queue_order(
+        repo,
+        "resource:gpu",
+        &["--capacity", "1"],
+        &db,
+        "resource_queues",
+    );
+
+    // A larger number doesn't get past the queue, and an expired agent is passed over.
+    let claim = |code: i32, agent: &str, n: &str| {
+        expect(
+            repo,
+            code,
+            &["--agent", agent, "claim", "resource:gpu", "--capacity", n],
+        )
+    };
+    claim(0, "one", "1");
+    claim(5, "two", "1");
+    claim(5, "three", "1");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET status = 'expired' WHERE agent_id = 'two'",
+            [],
+        )
+        .unwrap();
+    expect(repo, 0, &["--agent", "one", "release", "resource:gpu"]);
+    assert!(claim(5, "four", "9").contains("held for `three`"));
+    claim(0, "three", "1");
+}
+
+#[test]
+fn test_a_free_slot_of_a_shared_pool_is_held_for_the_first_in_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = &init_plain_repo(&dir);
+    let db = dir.path().join("pool.sqlite");
+    write_user_config(&format!(
+        "[shared_resources.\"resource:lab\"]\nstore = {:?}\ncapacity = 1\n",
+        db.to_string_lossy()
+    ));
+    check_queue_order(repo, "resource:lab", &[], &db, "pool_queues");
+}
+
+#[test]
+fn test_every_free_slot_is_offered_and_waiting_keeps_the_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = &init_plain_repo(&dir);
+    let claim = |code: i32, agent: &str| {
+        expect(
+            repo,
+            code,
+            &["--agent", agent, "claim", "resource:gpu", "--capacity", "2"],
+        )
+    };
+    let holder = ["--agent", "one", "claim", "resource:gpu", "--capacity", "2"];
+    expect(repo, 0, &holder);
+    claim(0, "two");
+    for agent in ["three", "four", "five"] {
+        claim(5, agent);
+    }
+    // Waiting is a sign of life: the session gets a new lease.
+    let db = repo.join(".git/parley/state.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE sessions SET lease_expires_at = '2020-01-01T00:00:00.000Z' WHERE agent_id = 'three'",
+        [],
+    )
+    .unwrap();
+    expect(
+        repo,
+        0,
+        &[
+            "--agent",
+            "three",
+            "wait",
+            "--watch-glob",
+            "resource:gpu",
+            "--timeout",
+            "1",
+        ],
+    );
+    expect(repo, 0, &["--agent", "one", "release", "--all"]);
+    expect(repo, 0, &["--agent", "two", "leave"]);
+    // Two places are free, and both of the first two are told.
+    let told: Vec<String> = conn
+        .prepare("SELECT agent_id FROM resource_queues WHERE notified_at IS NOT NULL AND status = 'waiting' ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(told, ["three", "four"]);
+    claim(5, "five");
+    claim(0, "four");
+    claim(0, "three");
 }

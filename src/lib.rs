@@ -11,6 +11,7 @@ pub mod init;
 pub mod mcp;
 pub mod mcp_text;
 pub mod model;
+pub mod queue;
 pub mod registry;
 pub mod security;
 pub mod setup;
@@ -37,7 +38,8 @@ use crate::shared_pool::SharedAcquireRequest;
 use crate::store::{
     derive_project_id, resolve_store_dir, ActionRecordRequest, BoardQuery, ClaimAcquireRequest,
     ClaimAcquireResult, FactRecordRequest, HandoffCreateRequest, MessageSendRequest,
-    ProposalCreateRequest, ProposalVoteRequest, Store, TaskUpsertRequest, WaitResult,
+    ProposalCreateRequest, ProposalVoteRequest, ReleaseReport, Store, TaskUpsertRequest,
+    WaitResult,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -1000,74 +1002,68 @@ impl Engine {
         )
     }
 
+    /// Gives up targets or claims named by id, in this repository and in shared pools.
     pub fn release(
         &self,
         agent_override: Option<&str>,
         harness: Option<&str>,
-        globs: Option<Vec<String>>,
+        targets: Option<Vec<String>>,
         release_all: bool,
-    ) -> Result<Vec<String>, AppError> {
+    ) -> Result<ReleaseReport, AppError> {
         let (agent_id, _) = self.identity(agent_override, harness)?;
-        if self.config.shared_resources.is_empty() {
-            return self.store.release_claims(
+        let mut report = ReleaseReport::default();
+        let mut shared_targets = Vec::new();
+        let mut local_targets = Vec::new();
+        if release_all {
+            shared_targets.extend(self.config.shared_resources.keys().cloned());
+        } else {
+            for t in targets.unwrap_or_default() {
+                if self.is_claim_id(&t)? {
+                    report
+                        .released_ids
+                        .extend(self.release_claim(agent_override, harness, &t)?);
+                    continue;
+                }
+                let norm = crate::util::normalize_claim_target(&t, self.repo_root())?;
+                if !self.config.shared_resources.contains_key(&norm) {
+                    local_targets.push(t);
+                } else if !shared_targets.contains(&norm) {
+                    shared_targets.push(norm);
+                }
+            }
+        }
+        if release_all || !local_targets.is_empty() {
+            let local = self.store.release_claims(
                 &agent_id,
-                globs.as_deref(),
+                Some(&local_targets),
                 release_all,
                 self.repo_root(),
-            );
+            )?;
+            report.released_ids.extend(local.released_ids);
+            report.partly_released = local.partly_released;
         }
-        if release_all {
-            let mut ids = self
-                .store
-                .release_claims(&agent_id, None, true, self.repo_root())?;
-            for (res, cfg) in &self.config.shared_resources {
-                ids.extend(crate::shared_pool::release_by_resource(
+        for res in &shared_targets {
+            report
+                .released_ids
+                .extend(crate::shared_pool::release_by_resource(
                     res,
-                    cfg,
+                    &self.config.shared_resources[res],
                     self.durable_root(),
                     &self.project_id,
                     &agent_id,
                 )?);
-            }
-            return Ok(ids);
         }
-        let Some(raw_globs) = globs else {
-            return self
-                .store
-                .release_claims(&agent_id, None, false, self.repo_root());
-        };
-        let mut shared_targets = Vec::new();
-        let mut local_targets = Vec::new();
-        for g in &raw_globs {
-            let norm = crate::util::normalize_claim_target(g, self.repo_root())?;
-            if self.config.shared_resources.contains_key(&norm) {
-                if !shared_targets.contains(&norm) {
-                    shared_targets.push(norm);
-                }
-            } else {
-                local_targets.push(g.clone());
-            }
+        Ok(report)
+    }
+
+    /// Whether `target` names a claim and not a file: it has the form of a claim id, and no
+    /// file of the repository has that name.
+    fn is_claim_id(&self, target: &str) -> Result<bool, AppError> {
+        if ulid::Ulid::from_string(target).is_err() {
+            return Ok(false);
         }
-        let mut ids = Vec::new();
-        for res in &shared_targets {
-            let cfg = &self.config.shared_resources[res];
-            ids.extend(crate::shared_pool::release_by_resource(
-                res,
-                cfg,
-                self.durable_root(),
-                &self.project_id,
-                &agent_id,
-            )?);
-        }
-        if !local_targets.is_empty() {
-            ids.extend(self.store.release_claims(
-                &agent_id,
-                Some(&local_targets),
-                false,
-                self.repo_root(),
-            )?);
-        }
-        Ok(ids)
+        Ok(self.store.get_claim(target)?.is_some()
+            || !self.repo_root().is_some_and(|r| r.join(target).exists()))
     }
 
     /// Releases one claim of the caller by id, leaving its other claims alone.
@@ -1078,9 +1074,8 @@ impl Engine {
         claim_id: &str,
     ) -> Result<Vec<String>, AppError> {
         let (agent_id, _) = self.identity(agent_override, harness)?;
-        let local = self.store.release_claim_by_id(&agent_id, claim_id)?;
-        if !local.is_empty() || self.config.shared_resources.is_empty() {
-            return Ok(local);
+        if self.store.get_claim(claim_id)?.is_some() {
+            return self.store.release_claim_by_id(&agent_id, claim_id);
         }
         for (res, cfg) in &self.config.shared_resources {
             let released = crate::shared_pool::release_by_id(
@@ -1095,7 +1090,8 @@ impl Engine {
                 return Ok(released);
             }
         }
-        Ok(Vec::new())
+        // Not known anywhere; the store words the error.
+        self.store.release_claim_by_id(&agent_id, claim_id)
     }
 
     pub fn upsert_task_req(
@@ -1652,7 +1648,10 @@ impl Engine {
 
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
+        let mut renewed_at = None;
         loop {
+            self.store
+                .renew_waiting_session(&agent_id, &mut renewed_at)?;
             for (res_name, cfg, start_seq) in &shared_watch {
                 if crate::shared_pool::poll_wait_wake(
                     res_name,
