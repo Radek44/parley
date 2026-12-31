@@ -26,6 +26,8 @@ cat > harbor/__init__.py <<'EOF'
 EOF
 
 cat > harbor/models.py <<'EOF'
+from __future__ import annotations
+
 from dataclasses import asdict, dataclass
 
 
@@ -52,6 +54,8 @@ def parse_new_task(payload: dict) -> dict:
 EOF
 
 cat > harbor/store.py <<'EOF'
+from __future__ import annotations
+
 import threading
 
 from .models import Task

@@ -53,8 +53,8 @@ the tool descriptions and, in Claude Code, from the brief at the start of the se
 
 > You are the QA engineer on harbor, a small task tracker (see README.md). Two engineers are adding task due dates right now in sibling git worktrees, one on the API and one on the web UI. Your job: (1) make sure the team agrees on how dates are represented: if nobody has proposed a rule yet, open a proposal so it is voted on and recorded; (2) when the API engineer hands off, merge their branch into yours, run the test suite and report the result to both of them; (3) add a "Testing" section to docs/API.md that explains how to run the suite safely. Commit on your branch and hand off when you are done.
 
-In `parley watch`, press `5` to read the proposal and `a` to ratify it, `4` to read the
-conversation, `1` to return to the overview. An agent waiting on a permission prompt
+In `parley watch`, press `5` to read the proposal, then `a` and `y` to ratify it. `4` shows the
+conversation, and `1` returns to the overview. An agent waiting on a permission prompt
 shows up as `[BLOCKED]` under Needs Attention.
 
 ## What happens
