@@ -311,7 +311,6 @@ impl Store {
         let returning_int: i64 = i64::from(!final_stop);
         let stopped_at = final_stop.then(|| now_str.clone());
         self.in_write_tx(|| {
-            let mut released_globs: Vec<String> = Vec::new();
             let released = if keep_claims {
                 0
             } else {
@@ -331,7 +330,6 @@ impl Store {
                         count += n;
                         let globs: Vec<String> =
                             serde_json::from_str(&globs_json).unwrap_or_default();
-                        released_globs.extend(globs.iter().cloned());
                         self.append_event(
                             agent_id,
                             "claim.released",
@@ -375,7 +373,7 @@ impl Store {
                     "stop_reason": stop_reason,
                 }),
             )?;
-            let _ = self.notify_next_resource_waiters(&released_globs);
+            self.settle_resource_queues(now_utc())?;
             Ok(released)
         })
     }
@@ -504,6 +502,29 @@ impl Store {
             )?;
         }
         Ok(n > 0)
+    }
+
+    /// Keeps an active session and its claims alive while the agent waits, about once a minute.
+    pub fn renew_waiting_session(
+        &self,
+        agent_id: &str,
+        renewed_at: &mut Option<std::time::Instant>,
+    ) -> Result<(), AppError> {
+        if renewed_at.is_some_and(|t| t.elapsed().as_secs() < 60) {
+            return Ok(());
+        }
+        *renewed_at = Some(std::time::Instant::now());
+        let now = now_utc();
+        let exp = fmt_ts(now + Duration::seconds(self.config.leases.session_ttl_seconds.max(1)));
+        let n = self.conn.execute(
+            "UPDATE sessions SET last_seen_at = ?2, lease_expires_at = ?3 \
+             WHERE agent_id = ?1 AND status = 'active'",
+            params![agent_id, fmt_ts(now), exp],
+        )?;
+        if n > 0 {
+            self.renew_agent_claims(agent_id, now)?;
+        }
+        Ok(())
     }
 
     /// Extends the lease of an already-active session without emitting an event.

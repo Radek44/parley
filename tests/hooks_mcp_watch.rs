@@ -5119,7 +5119,7 @@ fn test_watch_once_renders_standalone_holds_and_shared_pools() {
             ]
         )
         .0,
-        0
+        5
     );
     let (code, _, err) = run_parley(
         &root_a,

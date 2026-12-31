@@ -128,7 +128,7 @@ fn claim(out: &mut String, rest: &mut Map<String, Value>) {
         push_line(
             out,
             &format!(
-                "queued {}{pos} (cap {}, request {}); wake with parley_wait(watch_globs)",
+                "not claimed, queued {}{pos} (cap {}, request {}); wake with parley_wait(watch_globs), then claim again",
                 str_of(&q, "resource"),
                 q.get("capacity").and_then(Value::as_u64).unwrap_or(1),
                 str_of(&q, "id")
@@ -164,14 +164,28 @@ fn claim(out: &mut String, rest: &mut Map<String, Value>) {
     ] {
         if let Some(Value::Array(ids)) = rest.remove(key) {
             if key == "released_ids" {
-                if ids.is_empty() {
+                if ids.is_empty() && !rest.contains_key("partly_released") {
                     push_line(out, "no matching active claims to release");
-                } else {
+                } else if !ids.is_empty() {
                     push_line(out, &format!("{label} {} claim(s)", ids.len()));
                 }
             } else if !ids.is_empty() {
                 push_line(out, &format!("{label}: {}", join_values(&ids)));
             }
+        }
+    }
+    if let Some(Value::Array(claims)) = rest.remove("partly_released") {
+        for c in &claims {
+            let mut line = format!(
+                "ok released a part of claim {}; you still hold {}",
+                str_of(c, "id"),
+                join(c, "globs")
+            );
+            let excl = join(c, "exclusions");
+            if !excl.is_empty() {
+                line.push_str(&format!(" excl=[{excl}]"));
+            }
+            push_line(out, &line);
         }
     }
     if let Some(r) = rest.remove("release_request").filter(|v| !v.is_null()) {
