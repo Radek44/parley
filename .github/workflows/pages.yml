@@ -10,11 +10,6 @@ on:
       - 'site/**'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
-  # Temporary, to try the check on GitHub. Removed before merging.
-  pull_request:
-    paths:
-      - 'site/**'
-      - '.github/workflows/pages.yml'
 
 permissions: {}
 
