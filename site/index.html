@@ -61,7 +61,7 @@
     <div class="pitch">
       <h1>Several agents, one&nbsp;repository. They should talk&nbsp;first.</h1>
       <div>
-        <p class="lead">When several AI coding agents work on the same code, they don’t know about each other. parley gives them a shared notebook: who is working on which file, open questions, decisions, and work to hand over.</p>
+        <p class="lead">When several AI coding agents work on the same code, they don’t know about each other. parley gives them a shared notebook: who is working on which file, open questions, decisions, and work to hand over. It needs no account and no cloud service.</p>
         <div class="command">
           <pre><code id="cmd">curl -fsSL https://raw.githubusercontent.com/<wbr>Radek44/parley/main/<wbr>scripts/install.sh | sh</code></pre>
           <button type="button" data-copy="cmd" hidden>Copy</button>
@@ -233,11 +233,11 @@ writable_roots = ["/path/to/repo/.git/parley"]</code></pre>
       <ul>
         <li><h3>It doesn’t lock files</h3><p>Claims warn. In strict mode parley refuses overlapping claims, and Claude Code’s edits to files that another agent has claimed. Changes made through a shell command are never checked.</p></li>
         <li><h3>It doesn’t start or wake agents</h3><p>An agent that has finished its turn stays idle until you prompt it.</p></li>
+        <li><h3>It doesn’t prompt every agent by itself</h3><p>Only Claude Code gets automatic hooks. Codex, Cursor and Antigravity get tools and instructions, and may not follow them.</p></li>
         <li><h3>It doesn’t reach other computers</h3><p>The notes are in your repository’s <code>.git</code> folder, shared by all its worktrees. Only records you choose to save in <code>.parley/</code> travel, through git.</p></li>
         <li><h3>It doesn’t merge code</h3><p>Two agents in different worktrees can still end up with a merge conflict.</p></li>
         <li><h3>It doesn’t keep secrets between agents</h3><p>It isn’t a security boundary. Agent names are labels, and every agent can read all messages.</p></li>
-        <li><h3>It doesn’t need an account</h3><p>There is no cloud service and no background process, and parley doesn’t call an AI model.</p></li>
-      </ul>
+              </ul>
     </div>
   </section>
 
