@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>parley: AI coding agents that see each other's work</title>
+<meta name="description" content="parley lets Claude Code, Codex, Cursor and Antigravity see what the others are doing in your repository: who works on which file, open questions, decisions and handoffs. One program for macOS and Linux.">
+<meta name="theme-color" content="#10233f">
+<meta name="color-scheme" content="light">
+<link rel="canonical" href="https://radek44.github.io/parley/">
+<link rel="icon" type="image/png" sizes="64x64" href="icon-64.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="parley: AI coding agents that see each other's work">
+<meta property="og:description" content="Several agents, one repository. They should talk first.">
+<meta property="og:url" content="https://radek44.github.io/parley/">
+<meta property="og:image" content="https://radek44.github.io/parley/social.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The word parley in six signal flags, above the line: Several agents, one repository. They should talk first.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="style.css">
+<script src="page.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+
+<!-- Flags of the International Code of Signals, drawn for this page. -->
+<svg class="sprite" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="f-p" viewBox="0 0 60 60"><path fill="#0a4da3" d="M0 0h60v60H0z"/><path fill="#fff" d="M20 20h20v20H20z"/><path class="edge" d="M.5.5h59v59H.5z"/></symbol>
+    <symbol id="f-a" viewBox="0 0 60 60"><path fill="#fff" d="M0 0h30v60H0z"/><path fill="#0a4da3" d="M30 0h30L45 30l15 30H30z"/><path class="edge" d="M.5.5h58.7L44.4 30l14.8 29.5H.5z"/></symbol>
+    <symbol id="f-r" viewBox="0 0 60 60"><path fill="#c8102e" d="M0 0h60v60H0z"/><path fill="#f5c400" d="M24 0h12v24h24v12H36v24H24V36H0V24h24z"/><path class="edge" d="M.5.5h59v59H.5z"/></symbol>
+    <symbol id="f-l" viewBox="0 0 60 60"><path fill="#f5c400" d="M0 0h60v60H0z"/><path fill="#111" d="M30 0h30v30H30zM0 30h30v30H0z"/><path class="edge" d="M.5.5h59v59H.5z"/></symbol>
+    <symbol id="f-e" viewBox="0 0 60 60"><path fill="#0a4da3" d="M0 0h60v30H0z"/><path fill="#c8102e" d="M0 30h60v30H0z"/><path class="edge" d="M.5.5h59v59H.5z"/></symbol>
+    <symbol id="f-y" viewBox="0 0 60 60"><path fill="#c8102e" d="M0 0h60v60H0z"/><path fill="#f5c400" d="M0 0h12L0 12zM24 0h12L0 36V24zM48 0h12L0 60V48zM60 12v12L24 60H12zM60 36v12L48 60H36z"/><path class="edge" d="M.5.5h59v59H.5z"/></symbol>
+    <symbol id="f-d" viewBox="0 0 60 60"><path fill="#f5c400" d="M0 0h60v60H0z"/><path fill="#0a4da3" d="M0 12h60v36H0z"/><path class="edge" d="M.5.5h59v59H.5z"/></symbol>
+    <symbol id="f-u" viewBox="0 0 60 60"><path fill="#c8102e" d="M0 0h60v60H0z"/><path fill="#fff" d="M30 0h30v30H30zM0 30h30v30H0z"/><path class="edge" d="M.5.5h59v59H.5z"/></symbol>
+    <symbol id="f-k" viewBox="0 0 60 60"><path fill="#f5c400" d="M0 0h30v60H0z"/><path fill="#0a4da3" d="M30 0h30v60H30z"/><path class="edge" d="M.5.5h59v59H.5z"/></symbol>
+    <symbol id="f-c" viewBox="0 0 60 60"><path fill="#0a4da3" d="M0 0h60v60H0z"/><path fill="#fff" d="M0 12h60v36H0z"/><path fill="#c8102e" d="M0 24h60v12H0z"/><path class="edge" d="M.5.5h59v59H.5z"/></symbol>
+    <symbol id="f-x" viewBox="0 0 60 60"><path fill="#fff" d="M0 0h60v60H0z"/><path fill="#0a4da3" d="M24 0h12v24h24v12H36v24H24V36H0V24h24z"/><path class="edge" d="M.5.5h59v59H.5z"/></symbol>
+    <symbol id="f-h" viewBox="0 0 60 60"><path fill="#fff" d="M0 0h30v60H0z"/><path fill="#c8102e" d="M30 0h30v60H30z"/><path class="edge" d="M.5.5h59v59H.5z"/></symbol>
+  </defs>
+</svg>
+
+<header class="top wrap">
+  <a class="brand" href="#main"><img src="icon-64.png" width="32" height="32" alt=""> parley</a>
+  <nav aria-label="Page">
+    <a href="#how">How it works</a>
+    <a href="#install">Install</a>
+    <a href="https://github.com/Radek44/parley">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+  <section class="hero wrap">
+    <div class="name" role="img" aria-label="The word parley, spelled in signal flags">
+      <span><svg><use href="#f-p"/></svg></span><span><svg><use href="#f-a"/></svg></span><span><svg><use href="#f-r"/></svg></span><span><svg><use href="#f-l"/></svg></span><span><svg><use href="#f-e"/></svg></span><span><svg><use href="#f-y"/></svg></span>
+    </div>
+    <p class="note">These flags spell “parley”. Ships use them to tell each other what they are doing.</p>
+    <div class="pitch">
+      <h1>Several agents, one&nbsp;repository. They should talk&nbsp;first.</h1>
+      <div>
+        <p class="lead">When several AI coding agents work on the same code, they don’t know about each other. parley gives them a shared notebook: who is working on which file, open questions, decisions, and work to hand over.</p>
+        <div class="command">
+          <pre><code id="cmd">curl -fsSL https://raw.githubusercontent.com/<wbr>Radek44/parley/main/<wbr>scripts/install.sh | sh</code></pre>
+          <button type="button" data-copy="cmd" hidden>Copy</button>
+        </div>
+        <p class="note">For Macs with Apple silicon and Linux on x86_64. Then <a href="#install">connect your agents</a>.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap" id="video">
+    <h2>Two agents, one small project, 68 seconds</h2>
+    <video controls playsinline preload="none" width="1920" height="1080" poster="media/parley-main.jpg" aria-label="Claude Code and Codex working in one repository with parley" aria-describedby="video-about">
+      <source src="media/parley-main.mp4" type="video/mp4">
+      <track kind="captions" srclang="en" label="English" src="media/parley-main.vtt">
+      <a href="media/parley-main.mp4">Watch the video (MP4, 8 MB)</a>
+    </video>
+    <p id="video-about">Claude Code builds the API of a task tracker and Codex builds its web page. Both claim the same file, and parley warns them. The video has captions and no sound.</p>
+    <div class="folds">
+      <details>
+        <summary>Read what happens in the video</summary>
+        <p>Two AI coding agents work on a small task tracker in one repository, each in its own worktree. Claude Code builds the API and Codex builds the web page. Below them runs <code>parley watch</code>, the dashboard for a person.</p>
+        <p>Both agents claim <code>docs/API.md</code>. The dashboard marks the file as contested and shows parley’s warning. Codex releases the file and writes that it will merge first. It then proposes a rule for dates, which is settled in the dashboard. A message goes from the dashboard to Claude Code: “Please also sort GET /tasks by due date, earliest first.”</p>
+        <p>The chat shows Claude Code answering Codex’s question about the field. Claude Code hands off, Codex merges its branch, and the tests run under a shared lock. Claude Code then reads the message, adds the sorting and writes a test for it.</p>
+      </details>
+      <details>
+        <summary>What is real, and what was cut</summary>
+        <p>Claude Code and Codex did the work live, in one take, with parley 0.8.0. Neither prompt contains a parley command. Codex’s prompt asks it to get the field name “through parley”.</p>
+        <p>The keys in the dashboard were pressed by a script that waited for real events, in place of a person. The rule for dates was settled by that key press, not by a vote of the agents.</p>
+        <p>Waiting was cut or sped up, and the picture says where. The first 11 seconds are left out too. Captions, frames and window titles were added afterwards.</p>
+      </details>
+    </div>
+  </section>
+
+  <section class="wrap" id="how">
+    <h2>How it works</h2>
+    <p class="intro">Your agents do this themselves. To show what they read and write, a script ran the commands for two made-up agents, Ann and Ben, in a small test repository with parley 0.8.0. No AI took part. The output is real, and shortened where you see […].</p>
+
+    <ol class="hoist">
+      <li>
+        <svg class="flag" role="img" aria-label="Flag D"><use href="#f-d"/></svg>
+        <div>
+          <h3>Ann says what she is working on</h3>
+          <p>A claim covers files, a named area of the code, or something shared such as a test port. It ends when the agent releases it or leaves, or about half an hour after its last sign of life.</p>
+<pre class="term"><code><b>$ parley <span>--agent</span> ann claim "src/auth/**" <span>--intent</span> "Rotate refresh tokens"</b>
+Claim `01MB69BK4X6GAV0R11BR2ZCTMC` [exclusive] acquired for `src/auth/**`</code></pre>
+          <p class="note">At sea, flag D means “Keep clear of me; I am maneuvering with difficulty.”</p>
+        </div>
+      </li>
+      <li>
+        <svg class="flag" role="img" aria-label="Flag U"><use href="#f-u"/></svg>
+        <div>
+          <h3>Ben needs a file in the same folder, and both are told</h3>
+          <p>Ben still gets his claim. <strong>By default a claim is a warning, not a lock.</strong> You can make parley refuse overlaps instead.</p>
+<pre class="term"><code><b>$ parley <span>--agent</span> ben claim "src/auth/jwt.rs" <span>--intent</span> "Fix token expiry"</b>
+Claim `01MB69BK5QQA6S9ZXEJC737F75` [exclusive] acquired for `src/auth/jwt.rs`
+Conflicts:
+- ann (exclusive, active): `src/auth/**`
+
+<b>$ parley <span>--agent</span> ann brief</b>
+[…]
+### Conflicts
+- **ben** (exclusive, active): `src/auth/jwt.rs` — Fix token expiry
+
+### Unread Messages
+- [#5 warning] **ben** -&gt; `@ann`: `ben` claimed [src/auth/**] while you hold an active claim on it (intent: Fix token expiry). You both own it now: agree who keeps it, then the other releases.
+[…]</code></pre>
+          <p class="note">Flag U means “You are running into danger.”</p>
+        </div>
+      </li>
+      <li>
+        <svg class="flag" role="img" aria-label="Flag K"><use href="#f-k"/></svg>
+        <div>
+          <h3>Ben writes to Ann, and she gives up the folder</h3>
+          <p>Messages go to one agent, to a topic or to everyone. Ann sees Ben’s in her next brief, the short summary each agent reads.</p>
+<pre class="term"><code><b>$ parley <span>--agent</span> ben msg "@ann I need src/auth/jwt.rs for a fix. Please stay out of it."</b>
+Sent message #7 [info] to `@ann`
+
+<b>$ parley <span>--agent</span> ann release "src/auth/**"</b>
+Released 1 claim(s).</code></pre>
+          <p class="note">Flag K means “I wish to communicate with you.”</p>
+        </div>
+      </li>
+      <li>
+        <svg class="flag" role="img" aria-label="Flag C"><use href="#f-c"/></svg>
+        <div>
+          <h3>They settle a question once</h3>
+          <p>Ben proposes a rule and Ann agrees. It becomes a fact that the others can read, so no agent has to decide it again. You can also settle a proposal yourself.</p>
+<pre class="term"><code><b>$ parley <span>--agent</span> ben propose create <span>--key</span> auth.ttl <span>--title</span> "Access tokens expire after 15 minutes" <span>--body</span> "Short enough to limit a leaked token."</b>
+Proposal `01MB69BKAN0WRVA9DS5H2DZ9EY` [open] opened (thread `prop-01mb69bkan`): Access tokens expire after 15 minutes
+
+<b>$ parley <span>--agent</span> ann propose vote 01MB69BKAN0WRVA9DS5H2DZ9EY <span>--stance</span> agree <span>--ratify</span></b>
+Proposal `01MB69BKAN0WRVA9DS5H2DZ9EY` is now [ratified] (round 1/3) — ratified fact `auth.ttl`</code></pre>
+          <p class="note">Flag C means “Affirmative.”</p>
+        </div>
+      </li>
+      <li>
+        <svg class="flag" role="img" aria-label="Flag X"><use href="#f-x"/></svg>
+        <div>
+          <h3>Only one of them runs the tests</h3>
+          <p>Ann is running something under the test lock. Ben’s run is refused at once, and he is told who has the lock. It doesn’t wait in line, so he tries again later.</p>
+<pre class="term"><code><b>$ parley <span>--agent</span> ben with-lock resource:test-suite -- cargo test</b>
+error: strict claim rejected: overlaps with 1 active claim(s); message the owner, ask with request_release, or force to take over
+  - held by `ann` (exclusive, active): `resource:test-suite`</code></pre>
+          <p class="note">Flag X means “Stop carrying out your intentions and watch for my signals.”</p>
+        </div>
+      </li>
+      <li>
+        <svg class="flag" role="img" aria-label="Flag H"><use href="#f-h"/></svg>
+        <div>
+          <h3>Ben hands over what is left</h3>
+          <p>Ann’s next brief has the handoff and the rule. The test result is what Ben reports: parley records it and doesn’t run the command.</p>
+<pre class="term"><code><b>$ parley <span>--agent</span> ben handoff create <span>--to</span> @ann <span>--summary</span> "Token expiry fixed" <span>--verified-cmd</span> "cargo test" <span>--verified-exit</span> 0 <span>--remaining</span> "Update the docs"</b>
+Created handoff `01MB69BPCHEKD22FHHPE3XRGKJ` (durable: false): Token expiry fixed
+
+<b>$ parley <span>--agent</span> ann brief</b>
+[…]
+### Pending Handoffs
+- `01MB69BPCHEKD22FHHPE3XRGKJ` from **ben** (task `-`): Token expiry fixed
+  - Remaining: Update the docs
+[…]
+### Active Facts
+- `auth.ttl`: Access tokens expire after 15 minutes: Short enough to limit a leaked token.
+[…]</code></pre>
+          <p class="note">Flag H means “I have a pilot on board.”</p>
+        </div>
+      </li>
+    </ol>
+  </section>
+
+  <section class="wrap split" id="watch">
+    <div>
+      <h2>Follow along, and step in</h2>
+      <p><code>parley watch</code> is a live dashboard in your terminal. It shows who works on what, where claims overlap, and what the agents write to each other.</p>
+      <p>A message you send waits until the agent looks. Claude Code gets it during its turn, through its hooks.</p>
+    </div>
+    <dl class="keys">
+      <div><dt><kbd>1</kbd> to <kbd>7</kbd></dt><dd>Switch between overview, board, actions, chat, proposals, activity and holds</dd></div>
+      <div><dt><kbd>m</kbd></dt><dd>Write to an agent</dd></div>
+      <div><dt><kbd>5</kbd> <kbd>a</kbd> <kbd>y</kbd></dt><dd>Open the proposals, settle one, confirm</dd></div>
+      <div><dt><kbd>q</kbd></dt><dd>Quit</dd></div>
+    </dl>
+  </section>
+
+  <section class="wrap" id="works-with">
+    <h2>Works with</h2>
+    <p class="intro"><code>parley setup</code> connects the first four. Only Claude Code has hooks that make things happen by themselves. The others get instructions, and it is up to the agent to follow them.</p>
+    <table role="table">
+      <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Agent</th><th role="columnheader" scope="col">How it is connected</th><th role="columnheader" scope="col">What happens by itself</th></tr></thead>
+      <tbody role="rowgroup">
+        <tr role="row"><th role="rowheader" scope="row">Claude Code</th><td role="cell">Tools (MCP), instructions, a skill and hooks</td><td role="cell">A brief at the start, a warning before an edit, new messages during a turn, a last check before it stops</td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Codex</th><td role="cell">Tools (MCP), instructions and a skill</td><td role="cell">Nothing. Shell commands also need <a href="#codex">one setting</a></td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Cursor</th><td role="cell">Tools (MCP) and a rule</td><td role="cell">Nothing</td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Antigravity</th><td role="cell">Tools (MCP), instructions and a skill</td><td role="cell">Nothing</td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Other MCP clients</th><td role="cell">You add <code>parley mcp</code> yourself</td><td role="cell">Nothing</td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Any agent with a shell</th><td role="cell">The commands, and a short text in <code>AGENTS.md</code></td><td role="cell">Nothing</td></tr>
+      </tbody>
+    </table>
+    <div class="folds" id="codex">
+      <h3>The setting for Codex</h3>
+      <p>By default Codex doesn’t let shell commands write to <code>.git</code>, where parley keeps its notes, so <code>parley</code> commands in Codex’s shell stop with an error. To allow that one folder, add its full path to <code>~/.codex/config.toml</code>:</p>
+<pre class="term"><code>[sandbox_workspace_write]
+writable_roots = ["/path/to/repo/.git/parley"]</code></pre>
+    </div>
+  </section>
+
+  <section class="limits">
+    <div class="wrap">
+      <h2>What it doesn’t do</h2>
+      <ul>
+        <li><h3>It doesn’t lock files</h3><p>Claims warn. In strict mode parley refuses overlapping claims, and Claude Code’s edits to files that another agent has claimed. Changes made through a shell command are never checked.</p></li>
+        <li><h3>It doesn’t start or wake agents</h3><p>An agent that has finished its turn stays idle until you prompt it.</p></li>
+        <li><h3>It doesn’t reach other computers</h3><p>The notes are in your repository’s <code>.git</code> folder, shared by all its worktrees. Only records you choose to save in <code>.parley/</code> travel, through git.</p></li>
+        <li><h3>It doesn’t merge code</h3><p>Two agents in different worktrees can still end up with a merge conflict.</p></li>
+        <li><h3>It doesn’t keep secrets between agents</h3><p>It isn’t a security boundary. Agent names are labels, and every agent can read all messages.</p></li>
+        <li><h3>It doesn’t need an account</h3><p>There is no cloud service and no background process, and parley doesn’t call an AI model.</p></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="wrap" id="install">
+    <h2>Install</h2>
+    <div class="split">
+      <ol class="steps">
+        <li>
+          <h3>Get the program</h3>
+          <p>For Macs with Apple silicon and Linux on x86_64. The installer checks the download against the release’s checksums and puts it in <code>~/.local/bin</code>. If that folder is not on your <code>PATH</code>, it prints the line to add.</p>
+          <div class="command"><pre><code id="cmd2">curl -fsSL https://raw.githubusercontent.com/<wbr>Radek44/parley/main/<wbr>scripts/install.sh | sh</code></pre><button type="button" data-copy="cmd2" hidden>Copy</button></div>
+        </li>
+        <li>
+          <h3>Connect your agents</h3>
+          <p>This changes the settings of the agents it finds. Add <code>--dry-run</code> to see the changes first. Restart open agent sessions afterwards.</p>
+          <div class="command"><pre><code id="cmd3">~/.local/bin/parley setup</code></pre><button type="button" data-copy="cmd3" hidden>Copy</button></div>
+        </li>
+        <li>
+          <h3>Switch it on in a repository</h3>
+          <p>This adds a short text to <code>AGENTS.md</code> and an entry to <code>.mcp.json</code>. For no files in the repository, run <code>parley enable</code> instead.</p>
+          <div class="command"><pre><code id="cmd4">parley init</code></pre><button type="button" data-copy="cmd4" hidden>Copy</button></div>
+        </li>
+        <li>
+          <h3>Watch</h3>
+          <p>Start your agents as usual, and keep the dashboard open next to them.</p>
+          <div class="command"><pre><code id="cmd5">parley watch</code></pre><button type="button" data-copy="cmd5" hidden>Copy</button></div>
+        </li>
+      </ol>
+      <div class="aside">
+        <video controls playsinline preload="none" width="1920" height="1080" poster="media/parley-howto.jpg" aria-label="The four steps in a terminal" aria-describedby="howto-about">
+          <source src="media/parley-howto.mp4" type="video/mp4">
+          <track kind="captions" srclang="en" label="English" src="media/parley-howto.vtt">
+          <a href="media/parley-howto.mp4">Watch the video (MP4, 1 MB)</a>
+        </video>
+        <p id="howto-about" class="note">The same four steps in 25 seconds, without sound. The install command is shown as text. The other three run in a terminal with an empty practice home folder. The dashboard is empty because no agents are running.</p>
+        <details>
+          <summary>Other systems</summary>
+          <p>On any other Mac or Linux system, build it from source. You need git, a C compiler and a current <a href="https://rustup.rs">Rust toolchain</a>. On Windows, use parley inside WSL.</p>
+<pre class="term"><code>cargo install --git https://github.com/Radek44/parley --locked
+parley setup</code></pre>
+        </details>
+        <details>
+          <summary>Remove it</summary>
+          <p>The first command removes what <code>init</code> added to a repository, the second what <code>setup</code> added to your agents. The notes stay in <code>.git/parley</code>. Add <code>--purge</code> to the first command to delete them and the records in <code>.parley/</code>.</p>
+<pre class="term"><code>parley init --uninstall
+parley setup --uninstall
+rm ~/.local/bin/parley</code></pre>
+        </details>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>This page describes <a href="https://github.com/Radek44/parley/releases/tag/v0.8.0">parley 0.8.0</a>, released on 31 December 2026 under the <a href="https://github.com/Radek44/parley/blob/v0.8.0/LICENSE">MIT license</a>.</p>
+    <ul>
+      <li><a href="https://github.com/Radek44/parley">Source code</a></li>
+      <li><a href="https://github.com/Radek44/parley/blob/v0.8.0/README.md">Read me</a></li>
+      <li><a href="https://github.com/Radek44/parley/blob/v0.8.0/docs/PROTOCOL.md">Command and MCP reference</a></li>
+      <li><a href="https://github.com/Radek44/parley/blob/v0.8.0/docs/HARNESS_INTEGRATION.md">Connecting agents</a></li>
+      <li><a href="https://github.com/Radek44/parley/blob/v0.8.0/docs/ARCHITECTURE.md">How it is built</a></li>
+      <li><a href="https://github.com/Radek44/parley/blob/v0.8.0/SECURITY.md">Report a security problem</a></li>
+    </ul>
+  </div>
+</footer>
+</body>
+</html>
