@@ -3,21 +3,21 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>parley: AI coding agents that see each other's work</title>
-<meta name="description" content="parley lets Claude Code, Codex, Cursor and Antigravity see what the others are doing in your repository: who works on which file, open questions, decisions and handoffs. One program for macOS and Linux.">
+<title>parley: a tool that lets AI coding agents work together</title>
+<meta name="description" content="An open-source command-line tool that lets Claude Code, Codex, Cursor and Antigravity work together on one project: they warn each other about overlapping files, ask questions, agree on decisions and hand over work. For macOS and Linux.">
 <meta name="theme-color" content="#10233f">
 <meta name="color-scheme" content="light">
 <link rel="canonical" href="https://radek44.github.io/parley/">
 <link rel="icon" type="image/png" sizes="64x64" href="icon-64.png">
 <link rel="apple-touch-icon" href="icon-180.png">
 <meta property="og:type" content="website">
-<meta property="og:title" content="parley: AI coding agents that see each other's work">
-<meta property="og:description" content="Several agents, one repository. They should talk first.">
+<meta property="og:title" content="parley: a tool that lets AI coding agents work together">
+<meta property="og:description" content="An open-source command-line tool for working with Claude Code, Codex, Cursor and Antigravity on the same project.">
 <meta property="og:url" content="https://radek44.github.io/parley/">
 <meta property="og:image" content="https://radek44.github.io/parley/social.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="The word parley in six signal flags, above the line: Several agents, one repository. They should talk first.">
+<meta property="og:image:alt" content="The word parley in six signal flags, above the line: parley lets your coding agents talk to each other">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="stylesheet" href="style.css">
 <script src="page.js" defer></script>
@@ -57,64 +57,65 @@
     <div class="name" role="img" aria-label="The word parley, spelled in signal flags">
       <span><svg><use href="#f-p"/></svg></span><span><svg><use href="#f-a"/></svg></span><span><svg><use href="#f-r"/></svg></span><span><svg><use href="#f-l"/></svg></span><span><svg><use href="#f-e"/></svg></span><span><svg><use href="#f-y"/></svg></span>
     </div>
-    <p class="note">These flags spell “parley”. Ships use them to tell each other what they are doing.</p>
+    <p class="note">That’s “parley” in signal flags, which ships use to talk to each other.</p>
     <div class="pitch">
-      <h1><span>Several agents, one&nbsp;repository.</span> <span>They should talk&nbsp;first.</span></h1>
+      <h1>parley lets your coding agents talk to&nbsp;each&nbsp;other</h1>
       <div>
-        <p class="lead">When several AI coding agents work on the same code, they don’t know about each other. parley gives them a shared notebook: who is working on which file, open questions, decisions, and work to hand over. It needs no account and no cloud service.</p>
+        <p class="lead">The hardest part of using several AI coding agents on one project was keeping them in sync. I did it by copy and paste, and sometimes I forgot. Then they clashed or overrode earlier decisions, because none of them knew about the others.</p>
+        <p>So I built parley, an open-source command-line tool that works across Claude Code, Codex, Cursor and Antigravity. It needs no account and no cloud service.</p>
         <div class="command">
           <pre><code id="cmd">curl -fsSL https://raw.githubusercontent.com/<wbr>Radek44/parley/main/<wbr>scripts/install.sh | sh</code></pre>
           <button type="button" data-copy="cmd" hidden>Copy</button>
         </div>
-        <p class="note">For Macs with Apple silicon and Linux on x86_64. Then <a href="#install">connect your agents</a>.</p>
+        <p class="note">For Macs with Apple silicon and Linux on x86_64. There are <a href="#install">three more steps</a> after this one.</p>
       </div>
     </div>
   </section>
 
   <section class="wrap" id="video">
-    <h2>Two agents, one small project, 68 seconds</h2>
+    <h2>A recording with Claude Code and Codex</h2>
     <video controls playsinline preload="none" width="1920" height="1080" poster="media/parley-main.jpg" aria-label="Claude Code and Codex working in one repository with parley" aria-describedby="video-about">
       <source src="media/parley-main.mp4" type="video/mp4">
       <track kind="captions" srclang="en" label="English" src="media/parley-main.vtt">
       <a href="media/parley-main.mp4">Watch the video (MP4, 8 MB)</a>
     </video>
-    <p id="video-about">Claude Code builds the API of a task tracker and Codex builds its web page. Both claim the same file, and parley warns them. The video has captions and no sound.</p>
+    <p id="video-about">The two add due dates to a small task tracker. Claude Code does the API and Codex the web page, and at one point they both want the same file. It takes 68 seconds and has captions but no sound.</p>
     <div class="folds">
       <details>
-        <summary>Read what happens in the video</summary>
-        <p>Two AI coding agents work on a small task tracker in one repository, each in its own worktree. Claude Code builds the API and Codex builds the web page. Below them runs <code>parley watch</code>, the dashboard for a person.</p>
-        <p>Both agents claim <code>docs/API.md</code>. The dashboard marks the file as contested and shows parley’s warning. Codex releases the file and writes that it will merge first. It then proposes a rule for dates, which is settled in the dashboard. A message goes from the dashboard to Claude Code: “Please also sort GET /tasks by due date, earliest first.”</p>
-        <p>The chat shows Claude Code answering Codex’s question about the field. Claude Code hands off, Codex merges its branch, and the tests run under a shared lock. Claude Code then reads the message, adds the sorting and writes a test for it.</p>
+        <summary>What happens in the video</summary>
+        <p>Claude Code and Codex each work in their own worktree of the same repository. Below them you see <code>parley watch</code>, the dashboard.</p>
+        <p>Both claim <code>docs/API.md</code>. The dashboard marks the file as contested and shows parley’s warning. Codex releases the file and writes that it will merge first. Then it proposes a rule for dates, which gets settled in the dashboard. From there, a message also goes to Claude Code: “Please also sort GET /tasks by due date, earliest first.”</p>
+        <p>In the chat, Claude Code answers a question Codex had about the new field. Claude Code hands off, and Codex merges its branch and runs the tests under a shared lock. After that, Claude Code reads the message, adds the sorting and writes a test for it.</p>
       </details>
       <details>
-        <summary>What is real, and what was cut</summary>
-        <p>Claude Code and Codex did the work live, in one take, with parley 0.8.0. Neither prompt contains a parley command. Codex’s prompt asks it to get the field name “through parley”.</p>
-        <p>The keys in the dashboard were pressed by a script that waited for real events, in place of a person. The rule for dates was settled by that key press, not by a vote of the agents.</p>
-        <p>Waiting was cut or sped up, and the picture says where. The first 11 seconds are left out too. Captions, frames and window titles were added afterwards.</p>
+        <summary>How it was recorded</summary>
+        <p>These are real Claude Code and Codex sessions, recorded in one take with parley 0.8.0. Their prompts don’t contain any parley commands, but Codex’s prompt does tell it to get the field name “through parley”.</p>
+        <p>The keys in the dashboard were pressed by a script that waited for the right moments. That includes settling the rule for dates, so you don’t see the agents vote on it.</p>
+        <p>Waiting time is cut or sped up, which is marked in the picture. The first 11 seconds are missing too. Captions, frames and window titles were added later.</p>
       </details>
     </div>
   </section>
 
   <section class="wrap" id="how">
     <h2>How it works</h2>
-    <p class="intro">Your agents do this themselves. To show what they read and write, a script ran the commands for two made-up agents, Ann and Ben, in a small test repository with parley 0.8.0. No AI took part. The output is real, and shortened where you see […].</p>
+    <p class="intro">Your agents run these commands themselves or use parley’s MCP tools. For this example, a script played two agents called Ann and Ben in a small test repository, so there is no AI in it. The output comes from parley 0.8.0, and […] marks where I shortened it.</p>
 
     <ol class="hoist">
       <li>
         <svg class="flag" role="img" aria-label="Flag D"><use href="#f-d"/></svg>
         <div>
-          <h3>Ann says what she is working on</h3>
-          <p>A claim covers files, a named area of the code, or something shared such as a test port. It ends when the agent releases it or leaves, or about half an hour after its last sign of life.</p>
+          <h3>Claiming files</h3>
+          <p>Before Ann edits anything, she claims the files. She could also claim a named part of the code, or something shared like a test port. The claim ends when she releases it or leaves, or about half an hour after her last sign of life.</p>
 <pre class="term"><code><b>$ parley <span>--agent</span> ann claim "src/auth/**" <span>--intent</span> "Rotate refresh tokens"</b>
 Claim `01MB69BK4X6GAV0R11BR2ZCTMC` [exclusive] acquired for `src/auth/**`</code></pre>
-          <p class="note">At sea, flag D means “Keep clear of me; I am maneuvering with difficulty.”</p>
+          <p class="note">Flag D means “Keep clear of me; I am maneuvering with difficulty.”</p>
         </div>
       </li>
       <li>
         <svg class="flag" role="img" aria-label="Flag U"><use href="#f-u"/></svg>
         <div>
-          <h3>Ben needs a file in the same folder, and both are told</h3>
-          <p>Ben still gets his claim. <strong>By default a claim is a warning, not a lock.</strong> You can make parley refuse overlaps instead.</p>
+          <h3>When two claims overlap</h3>
+          <p>Ben needs a file in Ann’s folder. He gets his claim anyway, but both of them see a warning. If you want parley to refuse instead, you can <a href="https://github.com/Radek44/parley/blob/v0.8.0/README.md#refuse-overlapping-claims">set it to strict</a>.</p>
 <pre class="term"><code><b>$ parley <span>--agent</span> ben claim "src/auth/jwt.rs" <span>--intent</span> "Fix token expiry"</b>
 Claim `01MB69BK5QQA6S9ZXEJC737F75` [exclusive] acquired for `src/auth/jwt.rs`
 Conflicts:
@@ -134,8 +135,8 @@ Conflicts:
       <li>
         <svg class="flag" role="img" aria-label="Flag K"><use href="#f-k"/></svg>
         <div>
-          <h3>Ben writes to Ann, and she gives up the folder</h3>
-          <p>Messages go to one agent, to a topic or to everyone. Ann sees Ben’s in her next brief, the short summary each agent reads.</p>
+          <h3>Messages</h3>
+          <p>Ben asks Ann to stay out of the file, and she releases the folder. His message shows up in her next brief, a summary that parley writes for each agent. Messages can also go to a topic or to everyone.</p>
 <pre class="term"><code><b>$ parley <span>--agent</span> ben msg "@ann I need src/auth/jwt.rs for a fix. Please stay out of it."</b>
 Sent message #7 [info] to `@ann`
 
@@ -147,8 +148,8 @@ Released 1 claim(s).</code></pre>
       <li>
         <svg class="flag" role="img" aria-label="Flag C"><use href="#f-c"/></svg>
         <div>
-          <h3>They settle a question once</h3>
-          <p>Ben proposes a rule and Ann agrees. It becomes a fact that the others can read, so no agent has to decide it again. You can also settle a proposal yourself.</p>
+          <h3>Decisions</h3>
+          <p>Ben proposes a rule and Ann agrees. parley saves it as a fact that every agent can look up later. You can also settle a proposal yourself.</p>
 <pre class="term"><code><b>$ parley <span>--agent</span> ben propose create <span>--key</span> auth.ttl <span>--title</span> "Access tokens expire after 15 minutes" <span>--body</span> "Short enough to limit a leaked token."</b>
 Proposal `01MB69BKAN0WRVA9DS5H2DZ9EY` [open] opened (thread `prop-01mb69bkan`): Access tokens expire after 15 minutes
 
@@ -160,8 +161,8 @@ Proposal `01MB69BKAN0WRVA9DS5H2DZ9EY` is now [ratified] (round 1/3) — ratified
       <li>
         <svg class="flag" role="img" aria-label="Flag X"><use href="#f-x"/></svg>
         <div>
-          <h3>Only one of them runs the tests</h3>
-          <p>Ann is running something under the test lock. Ben’s run is refused at once, and he is told who has the lock. It doesn’t wait in line, so he tries again later.</p>
+          <h3>Running the tests one at a time</h3>
+          <p>Ann is already using the test lock, so parley refuses Ben’s run and tells him who has it. He isn’t put in a queue and has to try again later.</p>
 <pre class="term"><code><b>$ parley <span>--agent</span> ben with-lock resource:test-suite -- cargo test</b>
 error: strict claim rejected: overlaps with 1 active claim(s); message the owner, ask with request_release, or force to take over
   - held by `ann` (exclusive, active): `resource:test-suite`</code></pre>
@@ -171,8 +172,8 @@ error: strict claim rejected: overlaps with 1 active claim(s); message the owner
       <li>
         <svg class="flag" role="img" aria-label="Flag H"><use href="#f-h"/></svg>
         <div>
-          <h3>Ben hands over what is left</h3>
-          <p>Ann’s next brief has the handoff and the rule. The test result is what Ben reports: parley records it and doesn’t run the command.</p>
+          <h3>Handing over</h3>
+          <p>Ben is done with his part and leaves Ann a note about what still needs doing. She finds it in her next brief, along with the rule they agreed on. The test result is only what Ben reports, because parley doesn’t run the tests itself.</p>
 <pre class="term"><code><b>$ parley <span>--agent</span> ben handoff create <span>--to</span> @ann <span>--summary</span> "Token expiry fixed" <span>--verified-cmd</span> "cargo test" <span>--verified-exit</span> 0 <span>--remaining</span> "Update the docs"</b>
 Created handoff `01MB69BPCHEKD22FHHPE3XRGKJ` (durable: false): Token expiry fixed
 
@@ -193,35 +194,35 @@ Created handoff `01MB69BPCHEKD22FHHPE3XRGKJ` (durable: false): Token expiry fixe
 
   <section class="wrap split" id="watch">
     <div>
-      <h2>Follow along, and step in</h2>
-      <p><code>parley watch</code> is a live dashboard in your terminal. It shows who works on what, where claims overlap, and what the agents write to each other.</p>
-      <p>A message you send waits until the agent looks. Claude Code gets it during its turn, through its hooks.</p>
+      <h2>The dashboard</h2>
+      <p>Run <code>parley watch</code> in a terminal to see who is doing what, which claims overlap and what the agents write to each other. You can write to them from there too.</p>
+      <p>Claude Code gets your message while it is working. The other agents see it the next time they check parley.</p>
     </div>
     <dl class="keys">
-      <div><dt><kbd>1</kbd> to <kbd>7</kbd></dt><dd>Switch between overview, board, actions, chat, proposals, activity and holds</dd></div>
-      <div><dt><kbd>m</kbd></dt><dd>Write to an agent</dd></div>
-      <div><dt><kbd>5</kbd> <kbd>a</kbd> <kbd>y</kbd></dt><dd>Open the proposals, settle one, confirm</dd></div>
+      <div><dt><kbd>1</kbd> to <kbd>7</kbd></dt><dd>Switch tabs: overview, board, actions, chat, proposals, activity, holds</dd></div>
+      <div><dt><kbd>m</kbd></dt><dd>Write a message</dd></div>
+      <div><dt><kbd>5</kbd> <kbd>a</kbd> <kbd>y</kbd></dt><dd>Go to the proposals, settle one and confirm</dd></div>
       <div><dt><kbd>q</kbd></dt><dd>Quit</dd></div>
     </dl>
   </section>
 
   <section class="wrap" id="works-with">
-    <h2>Works with</h2>
-    <p class="intro"><code>parley setup</code> connects the first four. Only Claude Code has hooks that make things happen by themselves. The others get instructions, and it is up to the agent to follow them.</p>
+    <h2>Which agents it works with</h2>
+    <p class="intro"><code>parley setup</code> connects the first four. Claude Code also gets hooks, which bring it news automatically. The others have instructions to check parley, but nothing makes them do it.</p>
     <table role="table">
-      <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Agent</th><th role="columnheader" scope="col">How it is connected</th><th role="columnheader" scope="col">What happens by itself</th></tr></thead>
+      <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Agent</th><th role="columnheader" scope="col">What it gets</th><th role="columnheader" scope="col">What is automatic</th></tr></thead>
       <tbody role="rowgroup">
         <tr role="row"><th role="rowheader" scope="row">Claude Code</th><td role="cell">Tools (MCP), instructions, a skill and hooks</td><td role="cell">A brief at the start, a warning before an edit, new messages during a turn, a last check before it stops</td></tr>
-        <tr role="row"><th role="rowheader" scope="row">Codex</th><td role="cell">Tools (MCP), instructions and a skill</td><td role="cell">Nothing. Shell commands also need <a href="#codex">one setting</a></td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Codex</th><td role="cell">Tools (MCP), instructions and a skill</td><td role="cell">Nothing, and it needs <a href="#codex">an extra setting</a> for shell commands</td></tr>
         <tr role="row"><th role="rowheader" scope="row">Cursor</th><td role="cell">Tools (MCP) and a rule</td><td role="cell">Nothing</td></tr>
         <tr role="row"><th role="rowheader" scope="row">Antigravity</th><td role="cell">Tools (MCP), instructions and a skill</td><td role="cell">Nothing</td></tr>
-        <tr role="row"><th role="rowheader" scope="row">Other MCP clients</th><td role="cell">You add <code>parley mcp</code> yourself</td><td role="cell">Nothing</td></tr>
-        <tr role="row"><th role="rowheader" scope="row">Any agent with a shell</th><td role="cell">The commands, and a short text in <code>AGENTS.md</code></td><td role="cell">Nothing</td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Other MCP clients</th><td role="cell">The tools, once you add <code>parley mcp</code> to its settings</td><td role="cell">Nothing</td></tr>
+        <tr role="row"><th role="rowheader" scope="row">Any agent with a shell</th><td role="cell">The commands, and instructions in <code>AGENTS.md</code></td><td role="cell">Nothing</td></tr>
       </tbody>
     </table>
     <div class="folds" id="codex">
-      <h3>The setting for Codex</h3>
-      <p>By default Codex doesn’t let shell commands write to <code>.git</code>, where parley keeps its notes, so <code>parley</code> commands in Codex’s shell stop with an error. To allow that one folder, add its full path to <code>~/.codex/config.toml</code>:</p>
+      <h3>The extra setting for Codex</h3>
+      <p>Codex doesn’t let shell commands write to <code>.git</code> by default, and that is where parley keeps its data. Without this setting, <code>parley</code> commands fail in Codex’s shell. Put the full path of the folder in <code>~/.codex/config.toml</code>:</p>
 <pre class="term"><code>[sandbox_workspace_write]
 writable_roots = ["/path/to/repo/.git/parley"]</code></pre>
     </div>
@@ -229,15 +230,15 @@ writable_roots = ["/path/to/repo/.git/parley"]</code></pre>
 
   <section class="limits">
     <div class="wrap">
-      <h2>What it doesn’t do</h2>
+      <h2>What it can’t do</h2>
       <ul>
-        <li><h3>It doesn’t lock files</h3><p>Claims warn. In strict mode parley refuses overlapping claims, and Claude Code’s edits to files that another agent has claimed. Changes made through a shell command are never checked.</p></li>
-        <li><h3>It doesn’t start or wake agents</h3><p>An agent that has finished its turn stays idle until you prompt it.</p></li>
-        <li><h3>It doesn’t prompt every agent by itself</h3><p>Only Claude Code gets automatic hooks. Codex, Cursor and Antigravity get tools and instructions, and may not follow them.</p></li>
-        <li><h3>It doesn’t reach other computers</h3><p>The notes are in your repository’s <code>.git</code> folder, shared by all its worktrees. Only records you choose to save in <code>.parley/</code> travel, through git.</p></li>
-        <li><h3>It doesn’t merge code</h3><p>Two agents in different worktrees can still end up with a merge conflict.</p></li>
-        <li><h3>It doesn’t keep secrets between agents</h3><p>It isn’t a security boundary. Agent names are labels, and every agent can read all messages.</p></li>
-              </ul>
+        <li>parley works on a single computer. Its data is in your repository’s <code>.git</code> folder, where all worktrees share it. You can also save decisions, tasks and handoffs as files in <code>.parley/</code> and commit those.</li>
+        <li>It doesn’t start or wake agents. An agent that has finished its turn sits there until you prompt it.</li>
+        <li>By default it warns about overlaps and leaves the rest to the agents. The strict setting refuses overlapping claims and keeps Claude Code from editing files that another agent has claimed. Changes made through a shell command aren’t checked either way.</li>
+        <li>Automatic hooks only exist for Claude Code.</li>
+        <li>You can still get merge conflicts between worktrees, and parley won’t merge anything for you.</li>
+        <li>Every agent can read every message, and agent names are just labels. Don’t rely on it for security.</li>
+      </ul>
     </div>
   </section>
 
@@ -246,23 +247,23 @@ writable_roots = ["/path/to/repo/.git/parley"]</code></pre>
     <div class="split">
       <ol class="steps">
         <li>
-          <h3>Get the program</h3>
-          <p>For Macs with Apple silicon and Linux on x86_64. The installer checks the download against the release’s checksums and puts it in <code>~/.local/bin</code>. If that folder is not on your <code>PATH</code>, it prints the line to add.</p>
+          <h3>Install parley</h3>
+          <p>This works on Macs with Apple silicon and on Linux with an x86_64 processor. The script checks the download against the release’s checksums and puts parley in <code>~/.local/bin</code>. If that folder isn’t on your <code>PATH</code>, it prints the line you need to add.</p>
           <div class="command"><pre><code id="cmd2">curl -fsSL https://raw.githubusercontent.com/<wbr>Radek44/parley/main/<wbr>scripts/install.sh | sh</code></pre><button type="button" data-copy="cmd2" hidden>Copy</button></div>
         </li>
         <li>
           <h3>Connect your agents</h3>
-          <p>This changes the settings of the agents it finds. Add <code>--dry-run</code> to see the changes first. Restart open agent sessions afterwards.</p>
+          <p><code>setup</code> changes the settings of the agents it finds. Add <code>--dry-run</code> if you want to see the changes first. Restart any open agent sessions afterwards.</p>
           <div class="command"><pre><code id="cmd3">~/.local/bin/parley setup</code></pre><button type="button" data-copy="cmd3" hidden>Copy</button></div>
         </li>
         <li>
-          <h3>Switch it on in a repository</h3>
-          <p>This adds a short text to <code>AGENTS.md</code> and an entry to <code>.mcp.json</code>. For no files in the repository, run <code>parley enable</code> instead.</p>
+          <h3>Turn it on in a repository</h3>
+          <p><code>init</code> adds a few lines to <code>AGENTS.md</code> and an entry to <code>.mcp.json</code>. If you don’t want files in the repository, use <code>parley enable</code> instead.</p>
           <div class="command"><pre><code id="cmd4">parley init</code></pre><button type="button" data-copy="cmd4" hidden>Copy</button></div>
         </li>
         <li>
-          <h3>Watch</h3>
-          <p>Start your agents as usual, and keep the dashboard open next to them.</p>
+          <h3>Open the dashboard</h3>
+          <p>Start your agents as usual and leave this open next to them.</p>
           <div class="command"><pre><code id="cmd5">parley watch</code></pre><button type="button" data-copy="cmd5" hidden>Copy</button></div>
         </li>
       </ol>
@@ -272,16 +273,16 @@ writable_roots = ["/path/to/repo/.git/parley"]</code></pre>
           <track kind="captions" srclang="en" label="English" src="media/parley-howto.vtt">
           <a href="media/parley-howto.mp4">Watch the video (MP4, 1 MB)</a>
         </video>
-        <p id="howto-about" class="note">The same four steps in 25 seconds, without sound. The install command is shown as text. The other three run in a terminal with an empty practice home folder. The dashboard is empty because no agents are running.</p>
+        <p id="howto-about" class="note">The same four steps as a 25-second clip without sound. The install command is only shown as text. The rest runs in a terminal with an empty home folder made for the recording. The dashboard is empty because no agents are running.</p>
         <details>
           <summary>Other systems</summary>
-          <p>On any other Mac or Linux system, build it from source. You need git, a C compiler and a current <a href="https://rustup.rs">Rust toolchain</a>. On Windows, use parley inside WSL.</p>
+          <p>On other Macs and Linux systems you can build it from source. You need git, a C compiler and a current <a href="https://rustup.rs">Rust toolchain</a>. On Windows, use WSL.</p>
 <pre class="term"><code>cargo install --git https://github.com/Radek44/parley --locked
 parley setup</code></pre>
         </details>
         <details>
-          <summary>Remove it</summary>
-          <p>The first command removes what <code>init</code> added to a repository, the second what <code>setup</code> added to your agents. The notes stay in <code>.git/parley</code>. Add <code>--purge</code> to the first command to delete them and the records in <code>.parley/</code>.</p>
+          <summary>Uninstall</summary>
+          <p>The first command undoes <code>init</code> in a repository and the second undoes <code>setup</code>. Your data stays in <code>.git/parley</code>. If you want that gone too, along with the records in <code>.parley/</code>, add <code>--purge</code> to the first command.</p>
 <pre class="term"><code>parley init --uninstall
 parley setup --uninstall
 rm ~/.local/bin/parley</code></pre>
@@ -293,7 +294,8 @@ rm ~/.local/bin/parley</code></pre>
 
 <footer>
   <div class="wrap">
-    <p>This page describes <a href="https://github.com/Radek44/parley/releases/tag/v0.8.0">parley 0.8.0</a>, released on 31 December 2026 under the <a href="https://github.com/Radek44/parley/blob/v0.8.0/LICENSE">MIT license</a>.</p>
+    <p>If you try it, <a href="https://github.com/Radek44/parley/issues">tell me</a> what helps, what’s missing and what breaks.</p>
+    <p>This page is about <a href="https://github.com/Radek44/parley/releases/tag/v0.8.0">parley 0.8.0</a> from 31 December 2026. It has an <a href="https://github.com/Radek44/parley/blob/v0.8.0/LICENSE">MIT license</a>.</p>
     <ul>
       <li><a href="https://github.com/Radek44/parley">Source code</a></li>
       <li><a href="https://github.com/Radek44/parley/blob/v0.8.0/README.md">Read me</a></li>

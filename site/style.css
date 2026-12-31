@@ -18,7 +18,6 @@ body { margin: 0; background: var(--fog); color: var(--navy); font: 1.125rem/1.6
 
 h1, h2, h3 { line-height: 1.15; margin: 0; font-weight: 700; text-wrap: balance; }
 h1 { font-size: clamp(2.3rem, 5vw, 3.75rem); letter-spacing: -.02em; line-height: 1.05; }
-h1 span { display: block; text-wrap: balance; }
 h2 { font-size: clamp(1.8rem, 3.5vw, 2.6rem); letter-spacing: -.015em; margin-bottom: 1.25rem; }
 h3 { font-size: 1.3rem; }
 p { margin: .6rem 0 0; max-width: 40rem; }
@@ -96,7 +95,8 @@ tbody th { width: 25%; font-weight: 700; }
 tbody td:nth-child(2) { width: 32%; }
 
 .limits { background: var(--fog-deep); margin-block: 2rem; }
-.limits ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 1.9rem 4rem; }
+.limits ul { margin: 0; padding-left: 1.2rem; max-width: 44rem; }
+.limits li + li { margin-top: .8rem; }
 
 .steps { margin: 0; padding: 0; list-style: none; counter-reset: s; }
 .steps li { counter-increment: s; }
@@ -111,7 +111,7 @@ footer :focus-visible, .command :focus-visible { outline-color: #f5c400; }
 .command button:focus-visible { outline-offset: -4px; }
 
 @media (max-width: 52rem) {
-  .pitch, .split, .limits ul { grid-template-columns: minmax(0, 1fr); }
+  .pitch, .split { grid-template-columns: minmax(0, 1fr); }
   .pitch { margin-top: 2rem; }
   section { padding-block: 2.25rem; }
 }
@@ -130,7 +130,7 @@ footer :focus-visible, .command :focus-visible { outline-color: #f5c400; }
   tbody tr { border-top: 1px solid var(--line); padding-block: .9rem; }
   tbody th, tbody td, tbody td:nth-child(2) { width: auto; border: 0; padding: 0; }
   tbody td:last-child { margin-top: .3rem; color: var(--soft); }
-  tbody td:last-child::before { content: "By itself: "; }
+  tbody td:last-child::before { content: "Automatic: "; }
   .keys div { grid-template-columns: 7rem 1fr; }
 }
 @media (prefers-reduced-motion: reduce) {
