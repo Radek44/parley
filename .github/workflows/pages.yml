@@ -11,7 +11,8 @@ on:
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
   group: pages

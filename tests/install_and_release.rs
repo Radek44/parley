@@ -549,10 +549,13 @@ fn test_workflows_pin_actions_and_only_read() {
         );
         for (job, spec) in flow["jobs"].as_mapping().unwrap() {
             let job = job.as_str().unwrap();
-            let expected = if (name.as_str(), job) == ("release.yml", "publish") {
-                json!({"contents": "write"})
-            } else {
-                Value::Null
+            let expected = match (name.as_str(), job) {
+                ("release.yml", "publish") => json!({"contents": "write"}),
+                ("pages.yml", "check") => json!({"pages": "read"}),
+                ("pages.yml", "deploy") => {
+                    json!({"contents": "read", "pages": "write", "id-token": "write"})
+                }
+                _ => Value::Null,
             };
             assert_eq!(
                 serde_json::to_value(&spec["permissions"]).unwrap(),
