@@ -132,7 +132,9 @@ When the store in this list can't be written to, for example in a sandbox that k
 | **Hold** | Live | "Do not act on this" for a lane, task or pull request. `parley act` refuses while it stands, except for the one who placed it. | `target`, `reason`, `until` |
 | **Action** | Live | Note about something done outside the repository, such as a push or a merge. | `kind`, `target`, `sha`, `note`, `planned` |
 
-parley records what agents report. It doesn't run the commands in `verified`, and anyone can accept a handoff, also one addressed to another agent.
+parley records what agents report. It doesn't run the commands in `verified`.
+
+A handoff that names an agent is accepted by that agent or a person. Another agent can take it over with `--force --reason "<why>"`; the sender and the addressee get a message. A handoff that names nobody is open to all.
 
 ---
 
@@ -164,7 +166,7 @@ Default TTLs: `session_ttl_seconds = 1200`, `claim_ttl_seconds = 1200`, `stale_g
 ### 6.2 Threaded Chat, `parley_wait`, and `Proposal` Escalation
 
 - **Waiting and hints**: Nothing wakes an agent that has ended its turn. While its turn is running, `parley_wait` checks the store every 150 ms for thread/direct replies, proposal changes, matching claim releases (`watch_globs`), or incoming handoffs (`on_handoff`). Mutating MCP calls also attach a lightweight `inbox_hint` whenever unread direct messages, unvoted proposals, or incoming requests arrive past the caller's read cursor.
-- **Anti-Loop Escalation, Sub-Agent Scoping & Quorum Hints**: Peers vote `agree`, `counter`, or `object`. Opposing stances increment `round`, and at `max_rounds` the status becomes `needs_human`. Agreement alone doesn't settle a proposal: someone has to ratify it, and any agent can, also over an objection. Delegated workers pass `parent_agent_id` so they nest under their parent in `parley watch` and do not inflate lead quorum counts. Ratifying preserves the full proposal specification as the keyed `Fact` statement (ignoring conversational vote notes).
+- **Anti-Loop Escalation, Sub-Agent Scoping & Quorum Hints**: Peers vote `agree`, `counter`, or `object`. Opposing stances increment `round`, and at `max_rounds` the status becomes `needs_human`. Agreement alone doesn't settle a proposal: someone has to ratify it. An agent can do that when an agent other than the author agrees (sub-agents don't count) and no `counter` or `object` vote is open. After an escalation only a person can. A person (`human`, also in the dashboard) can always ratify. Delegated workers pass `parent_agent_id` so they nest under their parent in `parley watch` and do not inflate lead quorum counts. Ratifying preserves the full proposal specification as the keyed `Fact` statement (ignoring conversational vote notes).
 
 ---
 

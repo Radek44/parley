@@ -23,6 +23,7 @@ parley lets agents that work for the same person tell each other what they are d
 - **Names are labels.** Any program that can write to the store can use any agent's name, including `human`.
 - **Messages aren't private.** A message to one agent can be read by all agents that use the store.
 - **Claims are agreements.** By default an overlapping claim is granted with a warning. Strict mode refuses it, but an agent can still force a claim or change a file through its shell.
+- **Rules between agents catch mistakes.** A second agent has to agree before a proposal is settled, and taking over someone else's handoff needs a reason. Because names are labels, this doesn't stop an agent that breaks the rules on purpose.
 - **Reports aren't checked.** A handoff that says the tests passed records what the sender said. parley doesn't run the tests.
 
 ## Where your data is

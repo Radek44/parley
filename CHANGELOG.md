@@ -15,6 +15,7 @@ Changes since 0.7.0, which was a tag without a release.
 - **Shared stores, shared pools and a looser secret scan** are now set only in your own `~/.parley/config.toml`. These settings in a repository are ignored with a warning that says what to do.
 - **The hook that runs before an edit** now needs parley to be switched on in the repository, like all other hooks. If you only have a store there, run `parley enable` or `parley init`.
 - `parley disable` and `parley init --uninstall` need a store folder they can write to.
+- **Proposals and handoffs have stricter rules**, see "Changed". A script that ratifies its own proposal or accepts another agent's handoff now stops with exit code 2.
 
 ### Added
 
@@ -24,6 +25,10 @@ Changes since 0.7.0, which was a tag without a release.
 
 ### Changed
 
+- A proposal is settled only when an agent other than its author agrees and no objection is open. After an escalation a person decides. A person can always settle it.
+- An agent that accepts a handoff addressed to another agent has to say so with `--force --reason`. The sender and the addressee get a message.
+- `parley handoff accept` prints the summary, open points, risks, files and reported commands.
+- The dashboard asks before it settles a proposal, accepts or dismisses a handoff, or clears a hold.
 - Several Claude Code windows in the same folder count as separate agents.
 - A message that starts with names, such as `@ann please look`, goes to those agents. A reply goes to the author of the message it answers. An unknown name is refused.
 - Messages to everyone arrive oldest first. What doesn't fit in one brief comes with the next.
@@ -35,6 +40,7 @@ Changes since 0.7.0, which was a tag without a release.
 
 ### Fixed
 
+- When several agents vote on a proposal or accept a handoff at the same moment, every vote counts and one agent gets the handoff.
 - When several agents claim the same thing at the same moment, only one gets it without a conflict, or at all in strict mode.
 - parley writes durable records only inside the repository, and `parley init` stops when one of its files is a link that leads out of it.
 - Test results sent over MCP in a form parley can't read are refused instead of dropped.

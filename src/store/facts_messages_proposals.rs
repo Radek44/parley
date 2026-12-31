@@ -711,7 +711,55 @@ impl Store {
         })
     }
 
+    /// Records a vote, and settles the proposal when `ratify` is set and allowed. One locked
+    /// step, so votes that arrive together all count and a refused one leaves nothing behind.
     pub fn vote_proposal(
+        &self,
+        req: ProposalVoteRequest,
+        repo_root: Option<&Path>,
+    ) -> Result<ProposalVoteOutcome, AppError> {
+        self.in_write_tx(|| self.record_vote(req, repo_root))
+    }
+
+    /// What still keeps `agent_id` from settling `p`, judged by the votes in it. A person can
+    /// always settle it. An agent needs the agreement of an agent that is neither the author
+    /// nor a sub-agent, no open objection, and a proposal that was not handed to a person.
+    fn ratify_blocker(
+        p: &Proposal,
+        agent_id: &str,
+        known_workers: &BTreeSet<String>,
+    ) -> Option<String> {
+        if agent_id == "human" {
+            return None;
+        }
+        if p.status == "needs_human" {
+            return Some("it was escalated, so a person has to settle it".to_string());
+        }
+        let against: Vec<&str> = p
+            .votes
+            .iter()
+            .filter(|v| v.stance != "agree")
+            .map(|v| v.agent_id.as_str())
+            .collect();
+        if !against.is_empty() {
+            return Some(format!(
+                "`{}` did not agree; settle that first, or let a person decide (`--escalate`)",
+                against.join("`, `")
+            ));
+        }
+        let seconded = p.votes.iter().any(|v| {
+            v.stance == "agree" && v.agent_id != p.author && !known_workers.contains(&v.agent_id)
+        });
+        (!seconded).then(|| {
+            format!(
+                "it needs the agreement of an agent other than its author `{}` (sub-agents don't \
+                 count), or of a person",
+                p.author
+            )
+        })
+    }
+
+    fn record_vote(
         &self,
         req: ProposalVoteRequest,
         repo_root: Option<&Path>,
@@ -769,6 +817,27 @@ impl Store {
             .votes
             .iter()
             .any(|v| v.stance == "counter" || v.stance == "object");
+
+        let known_workers: BTreeSet<String> = self
+            .list_sessions(true)?
+            .into_iter()
+            .filter(|s| s.parent_agent_id.is_some())
+            .map(|s| s.agent_id)
+            .collect();
+        if req.ratify && !req.escalate {
+            if stance != "agree" {
+                return Err(AppError::InvalidInput(format!(
+                    "`ratify` goes with the stance `agree`, not `{stance}`; nothing was saved"
+                )));
+            }
+            if let Some(blocker) = Self::ratify_blocker(&p, &req.agent_id, &known_workers) {
+                return Err(AppError::InvalidInput(format!(
+                    "proposal `{}` can't be ratified yet: {blocker}. Nothing was saved; vote \
+                     without `ratify` to record your stance",
+                    p.id
+                )));
+            }
+        }
 
         let mut ratified_fact = None;
         if req.escalate || (has_disagreement && p.round >= p.max_rounds && !req.ratify) {
@@ -855,12 +924,6 @@ impl Store {
             .list_sessions(false)?
             .into_iter()
             .filter(|s| s.status == "active" && s.parent_agent_id.is_none())
-            .map(|s| s.agent_id)
-            .collect();
-        let known_workers: BTreeSet<String> = self
-            .list_sessions(true)?
-            .into_iter()
-            .filter(|s| s.parent_agent_id.is_some())
             .map(|s| s.agent_id)
             .collect();
         let all_active_agreed = active_leads.iter().all(|id| {

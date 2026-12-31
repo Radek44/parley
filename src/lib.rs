@@ -1821,10 +1821,14 @@ impl Engine {
         agent_override: Option<&str>,
         harness: Option<&str>,
         handoff_id: &str,
+        force: bool,
+        reason: Option<&str>,
     ) -> Result<Handoff, AppError> {
         let (agent_id, norm_h) = self.identity(agent_override, harness)?;
         self.touch_session(&agent_id, &norm_h)?;
-        let mut h = self.store.accept_handoff(handoff_id, &agent_id)?;
+        let mut h = self
+            .store
+            .accept_handoff(handoff_id, &agent_id, force, reason)?;
         if h.durable {
             let root = self.durable_root();
             let written = durable::write_durable_handoff(&self.store, root, &h, &self.config)?;

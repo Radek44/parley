@@ -687,3 +687,106 @@ fn test_an_exclusive_holder_fills_a_pool_seat() {
         assert_eq!(res.queue_position, Some(agent));
     }
 }
+
+/// Runs `act` for every agent at the same moment, each with its own connection.
+fn all_at_once<T: Send + 'static>(
+    store_dir: &Path,
+    act: impl Fn(&Store, &str) -> T + Send + Sync + 'static,
+) -> Vec<T> {
+    let barrier = Arc::new(Barrier::new(AGENTS));
+    let act = Arc::new(act);
+    let handles: Vec<_> = (0..AGENTS)
+        .map(|agent| {
+            let (barrier, act) = (barrier.clone(), act.clone());
+            let dir = store_dir.to_path_buf();
+            std::thread::spawn(move || {
+                let store = Store::open(&dir, Config::default()).unwrap();
+                barrier.wait();
+                act(&store, &format!("racer{agent}"))
+            })
+        })
+        .collect();
+    handles.into_iter().map(|h| h.join().unwrap()).collect()
+}
+
+#[test]
+fn test_simultaneous_votes_all_count() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("store");
+    let store = Store::open(&dir, Config::default()).unwrap();
+    for _ in 0..10 {
+        let p = store
+            .create_proposal(
+                parley::store::ProposalCreateRequest {
+                    id: None,
+                    key: None,
+                    title: "T".into(),
+                    body: "B".into(),
+                    author: "ann".into(),
+                    thread_id: None,
+                    scope: Vec::new(),
+                    doc_refs: Vec::new(),
+                    max_rounds: None,
+                    durable: false,
+                    created_at: None,
+                    allow_secret_like: false,
+                },
+                None,
+            )
+            .unwrap();
+        let id = p.id.clone();
+        all_at_once(&dir, move |store, agent| {
+            store
+                .vote_proposal(
+                    parley::store::ProposalVoteRequest {
+                        proposal_id: id.clone(),
+                        agent_id: agent.to_string(),
+                        stance: "agree".into(),
+                        note: None,
+                        escalate: false,
+                        ratify: false,
+                        allow_secret_like: false,
+                    },
+                    None,
+                )
+                .unwrap();
+        });
+        let votes = store.get_proposal(&p.id).unwrap().unwrap().votes;
+        assert_eq!(votes.len(), AGENTS + 1, "the author agrees by opening it");
+    }
+}
+
+#[test]
+fn test_simultaneous_accepts_have_one_winner() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("store");
+    let store = Store::open(&dir, Config::default()).unwrap();
+    for round in 0..10 {
+        let h = store
+            .create_handoff(
+                parley::store::HandoffCreateRequest {
+                    id: None,
+                    from: "ann".into(),
+                    to: None,
+                    task_id: None,
+                    branch: None,
+                    summary: "S".into(),
+                    changed_files: Vec::new(),
+                    verified: Vec::new(),
+                    remaining: Vec::new(),
+                    risks: Vec::new(),
+                    durable: false,
+                    supersedes: None,
+                    created_at: None,
+                    allow_secret_like: false,
+                    allow_unknown_recipient: false,
+                },
+                None,
+            )
+            .unwrap();
+        let won = all_at_once(&dir, move |store, agent| {
+            store.accept_handoff(&h.id, agent, false, None).is_ok()
+        });
+        assert_eq!(won.iter().filter(|w| **w).count(), 1, "round {round}");
+    }
+}

@@ -750,7 +750,8 @@ pub enum ProposeSubcommand {
         /// Ask a person to decide
         #[arg(long)]
         escalate: bool,
-        /// Settle the proposal now and record it as a fact. Any agent can do this
+        /// Settle the proposal and record it as a fact. Needs the agreement of an agent other
+        /// than its author and no objection; a person (`--agent human`) can always do it
         #[arg(long)]
         ratify: bool,
         #[arg(long)]
@@ -858,6 +859,12 @@ pub enum HandoffSubcommand {
     },
     Accept {
         id: String,
+        /// Take over a handoff that is addressed to another agent
+        #[arg(long, requires = "reason")]
+        force: bool,
+        /// Why you take it over; the sender and the addressee get to read it
+        #[arg(long)]
+        reason: Option<String>,
     },
     Dismiss {
         id: String,
@@ -2430,15 +2437,16 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                 record_cli_simple(&engine, agent, harness, "cli.handoff", &rendered, "ok", &[]);
                 Ok(rendered)
             }
-            HandoffSubcommand::Accept { id } => {
+            HandoffSubcommand::Accept { id, force, reason } => {
                 let caller = engine.identity(agent, harness).ok().map(|(a, _)| a);
-                let h = engine.accept_handoff(agent, harness, &id)?;
+                let h = engine.accept_handoff(agent, harness, &id, force, reason.as_deref())?;
                 let cross_peer = usize::from(caller.as_deref().is_some_and(|a| h.from != a));
                 let rendered = format_output(cli.format, &h, || {
                     format!(
-                        "Accepted handoff `{}` by `{}`\n",
+                        "Accepted handoff `{}` by `{}`\n{}",
                         h.id,
-                        h.accepted_by.as_deref().unwrap_or("-")
+                        h.accepted_by.as_deref().unwrap_or("-"),
+                        format_handoff_content(&h)
                     )
                 })?;
                 record_cli_simple(
@@ -3124,6 +3132,44 @@ fn format_status_md(s: &StatusReport) -> String {
                 srv.last_agent_id.as_deref().unwrap_or("-"),
                 srv.last_seen_at
             ));
+        }
+    }
+    out
+}
+
+/// What the next agent needs to read when it takes a handoff over.
+fn format_handoff_content(h: &crate::model::Handoff) -> String {
+    let mut out = format!("From: `{}`", h.from);
+    for (label, value) in [("task", &h.task_id), ("branch", &h.branch)] {
+        if let Some(v) = value {
+            out.push_str(&format!(", {label} `{v}`"));
+        }
+    }
+    out.push_str(&format!("\nSummary: {}\n", h.summary));
+    for (label, items) in [
+        ("Still to do", &h.remaining),
+        ("Risks", &h.risks),
+        ("Changed files", &h.changed_files),
+    ] {
+        if !items.is_empty() {
+            out.push_str(&format!("{label}:\n"));
+            for item in items {
+                out.push_str(&format!("- {item}\n"));
+            }
+        }
+    }
+    if !h.verified.is_empty() {
+        out.push_str("Commands the sender reported:\n");
+        for v in &h.verified {
+            let exit = v.exit_code.map_or("result not reported".to_string(), |c| {
+                format!("exit code {c}")
+            });
+            let commit = v
+                .commit
+                .as_deref()
+                .map(|c| format!(", commit `{c}`"))
+                .unwrap_or_default();
+            out.push_str(&format!("- `{}` ({exit}{commit})\n", v.command));
         }
     }
     out
