@@ -20,12 +20,12 @@ When working inside any multi-agent repository or git worktree:
 2. **Before Editing or Exclusive Gates**: Acquire a claim via `parley_claim` (supports paths/globs, `lane:<slug>`, and `resource:<slug>`). Respect active exclusive conflicts and `lane_warnings`.
    - **Own Namespace Needs No Claim**: Do not claim files solely inside your own namespace (e.g., `.parley/handoffs/<agent>-*` or private scratch files).
    - **Action Claims Before One-Shot Side Effects**: Before external one-shot actions (merge-queue submit, deploy, release), check conflicts with `parley claim --check action:<key>`, take a short-lease exclusive claim on `action:<key>`, or announce with `kind="intent"`.
-   - **Scoped Command Locks**: Prefer `parley with-lock resource:<gate> -- <cmd...>` for serialized test/commit gates so locks always release on exit.
+   - **Scoped Command Locks**: Prefer `parley with-lock resource:<gate> -- <cmd...>` for serialized test/commit gates so locks always release on exit. In Codex's default sandbox, `parley` shell commands (`with-lock` too) fail until `<repo>/.git/parley` is in `writable_roots`.
    - **Shared Worktree Commits**: When sharing one working tree with peers, acquire `parley_claim` on `resource:git-commit` (or use `parley with-lock`) before staging/committing, stage only your lane's files (`git add <your-lane-files>`), and include any durable `.parley/` files you promoted.
 3. **Share Truths, Requests & Consensus**:
    - Record critical live safety rules with `parley_fact` (`pinned: true`).
    - File cross-lane change requests with `parley_task` (`kind: "request"`, `scope`, `repro_cmd`).
-   - Use `parley_message` (`thread_id`) + `parley_wait` (supports `timeout_seconds` up to 600s, `watch_globs`, and `on_handoff: true`), or `parley_propose` when peers disagree. Check updates via `parley_brief(mode: "delta")` + `parley wait --timeout 300` instead of polling with repeated full briefs.
+   - Use `parley_message` (`thread_id`) + `parley_wait` (returns after at most 50 seconds, so call it again to keep waiting; also takes `watch_globs` and `on_handoff: true`), or `parley_propose` when peers disagree. Check updates via `parley_brief(mode: "delta")` + `parley wait --timeout 300` instead of polling with repeated full briefs.
 4. **Wrap-Up / Handoff**: Emit a structured handoff (`parley_handoff`) and close cleanly with `parley_leave`. If work continues across turns or a remote writer is running, pause with `parley pause`, use `parley leave --keep-claims`, or pass `parley claim --held-by <id>` so claims outlive the turn.
 5. **Read-Only Inspection**: Run `parley log --since <seq>` to inspect events without creating or mutating Parley state, or join with `parley join --observer` for a read-only session that cannot acquire claims.
 "#;

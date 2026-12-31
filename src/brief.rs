@@ -1787,7 +1787,7 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
         }
         if older_broadcasts > 0 {
             out.push_str(&format!(
-                "- ({older_broadcasts} older broadcast(s) omitted; run `parley log` to read)\n"
+                "- ({older_broadcasts} older broadcast(s) omitted; run `parley wait --since-seq 0 --timeout 1` to read them)\n"
             ));
         }
     }
