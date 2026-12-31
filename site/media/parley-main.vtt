@@ -1,0 +1,43 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:04.500
+Two AI coding agents work in one repository. Neither knows what the other is doing.
+
+00:00:04.500 --> 00:00:09.500
+A real run with parley: Claude Code builds the API, Codex the web page.
+
+00:00:09.500 --> 00:00:13.700
+Both claim the same file. parley warns them.
+
+00:00:13.700 --> 00:00:18.700
+Codex lets go of it. It will merge first, then edit.
+
+00:00:18.700 --> 00:00:22.300
+Codex proposes a rule for dates.
+
+00:00:22.300 --> 00:00:27.300
+A person can settle it in parley watch.
+
+00:00:27.300 --> 00:00:36.300
+You can also write to an agent. This goes to Claude Code.
+
+00:00:36.300 --> 00:00:41.500
+In the chat, Claude Code answers a question from Codex.
+
+00:00:41.500 --> 00:00:46.100
+Claude Code hands off. Codex merges the branch and tests it.
+
+00:00:46.100 --> 00:00:50.100
+The tests run under a shared lock, one run at a time.
+
+00:00:50.100 --> 00:00:54.100
+Claude Code picks up the person's message.
+
+00:00:54.100 --> 00:00:57.700
+It adds the sorting and a test.
+
+00:00:57.700 --> 00:01:02.100
+Two agents, one repository, one place to follow along.
+
+00:01:02.100 --> 00:01:07.600
+parley lets AI coding agents see each other's work, ask questions and hand off. github.com/Radek44/parley
