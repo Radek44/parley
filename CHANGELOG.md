@@ -21,6 +21,7 @@ This file lists what changes for people who use parley. The format follows [Keep
 - A free slot of a resource pool is held for the first agent in the queue for 5 minutes, then for the next. Before, whoever claimed first got it. This needs the new version for every agent that uses the pool.
 - `parley release` also takes claim ids. Over MCP, `release` without a target is refused; `release_all` releases everything.
 - Claiming a lane that isn't in `[lanes]` gives a warning when the repository defines lanes.
+- A decision that another agent records with `parley fact` now also reaches agents that are already working: `parley brief --mode delta` lists it once. Before, only pinned facts did, and others waited for the next full brief.
 - While an agent waits with `parley wait`, its session and claims don't expire.
 - `parley init --hooks` installs the same Claude Code hooks as `parley setup`. Before, it installed only those for the start and the end of a session. With both, everything still appears once.
 - Settings that parley doesn't know, for example because of a typo, give a warning. `parley init --durable` no longer writes `schema_version` and `[sync]`, which had no effect.

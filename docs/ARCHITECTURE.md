@@ -172,7 +172,7 @@ Default TTLs: `session_ttl_seconds = 1200`, `claim_ttl_seconds = 1200`, `stale_g
 
 ## 7. How a brief is put together
 
-A brief is filled in this order until the size limit is reached. Tier 1 is always complete, and a message that doesn't fit stays unread and comes with the next brief. The first brief of a new agent shows at most three older broadcasts from the last 24 hours (`initial_broadcast_limit`, `initial_broadcast_hours`). With `--mode delta`, only changes are shown, or one line when there are none.
+A brief is filled in this order until the size limit is reached. Tier 1 is always complete, and a message that doesn't fit stays unread and comes with the next brief. The first brief of a new agent shows at most three older broadcasts from the last 24 hours (`initial_broadcast_limit`, `initial_broadcast_hours`). With `--mode delta`, only changes are shown, including facts that others recorded since the last brief, or one line when there are none.
 
 1. **Tier 1 (Never Truncated)**: Claim `conflicts`, `pinned_facts`, `needs_human` proposals, unread `@me` `blocker` messages.
 2. **Tier 2**: Direct unread `@me` messages, `open` proposals, `pending` handoffs, the caller's own open tasks, and `incoming_requests` (cross-lane `kind == "request"` tasks targeting the caller or overlapping their claims/scope).

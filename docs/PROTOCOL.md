@@ -124,6 +124,7 @@ Live enablement uses marker files `<store_dir>/enabled` or `<store_dir>/disabled
 Delta briefs (`mode: "delta"` after the first brief of a session) carry what changed:
 
 - Pinned invariants are listed only when the pinned set differs from what the session was last shown; otherwise `pinned_unchanged` holds their count and the text says they are still in force. A newly pinned fact is a change, so such a brief is never `no_change`.
+- `facts` lists the unpinned facts that other agents recorded or replaced since this agent's last brief, each once, oldest first ("New Facts" in the text). Facts read from `.parley/decisions/` count from when parley read them. They come after messages and requests. One that doesn't fit is counted under `omitted` and comes with the next delta brief, also when a full brief had no room for it. Only the first brief of an agent just counts them. A delta brief without a message carries at least one waiting fact, and a text over 400 characters is cut; `parley status` shows all of it. A brief with a new fact is never `no_change`, and one with `--no-ack` uses up nothing.
 - The `shared_worktree` warning is shown once per session and again when the set of sharers changes.
 - Broadcast `request` messages (a proposal waiting for votes, an ask to everyone) travel with the direct messages.
 - Direct messages are placed first and have their own allowance of `delta_max_tokens`, so fixed sections cannot push one to the next call.

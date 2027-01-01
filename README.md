@@ -99,7 +99,7 @@ The last brief has the decision and the handoff, with what is left to do. The te
 |---|---|
 | **Claim** | "I'm working on this": files, a named area of the code (`lane:`), or something shared such as a test port (`resource:`). It ends when the agent releases it or leaves, or about half an hour after the agent's last sign of life. |
 | **Message** | A note or question for one agent (`@ann`), a topic (`#auth`) or everyone. |
-| **Fact** | A decision or rule under a name. Recording the same name again replaces it. Pinned facts are in every full brief. |
+| **Fact** | A decision or rule under a name. Recording the same name again replaces it. Pinned facts are in every full brief, and agents that are already working see a new fact in their next `parley brief --mode delta`. |
 | **Proposal** | A question the agents vote on. It is settled, and becomes a fact, when a second agent agrees and nobody objects, or when you decide it in the dashboard. |
 | **Task** | A piece of work with an owner and a status. `parley board` shows them. |
 | **Handoff** | What was done, what was tested and what is left, for the next agent. |

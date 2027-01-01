@@ -1683,6 +1683,183 @@ fn test_delta_brief_skips_unchanged_pins_and_never_defers_direct_messages() {
     assert!(brief("full").contains("rule.three"));
 }
 
+/// A decision recorded while another agent works reaches that agent's next delta brief:
+/// once, not its author, and with the current text when it was replaced.
+#[test]
+fn test_delta_brief_lists_new_facts_once() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let run = |agent: &str, rest: &[&str]| {
+        let mut args = vec!["--agent", agent];
+        args.extend_from_slice(rest);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{agent} {rest:?}: {err}");
+        out
+    };
+    let delta = |agent: &str| run(agent, &["brief", "--mode", "delta"]);
+    assert_eq!(run_parley(&repo, &["enable"]).0, 0);
+    run("ann", &["fact", "old.rule", "known before ben came"]);
+    run("ann", &["brief"]);
+    assert!(run("ben", &["brief"]).contains("old.rule"));
+
+    run("ann", &["fact", "api.dates", "ISO dates"]);
+    let peek = run("ben", &["brief", "--mode", "delta", "--no-ack"]);
+    assert!(peek.contains("api.dates"), "{peek}");
+    let first = delta("ben");
+    assert!(
+        first.contains("### New Facts") && first.contains("`api.dates`: ISO dates"),
+        "the new fact arrives:\n{first}"
+    );
+    assert!(!first.contains("old.rule"), "old ones stay out:\n{first}");
+    assert!(delta("ben").contains("no change"), "and only once");
+    let author = delta("ann");
+    assert!(
+        !author.contains("api.dates"),
+        "not to its author:\n{author}"
+    );
+
+    // Replaced twice: only the text that holds now.
+    run("ann", &["fact", "api.dates", "Unix seconds"]);
+    run("ann", &["fact", "api.dates", "ISO dates with a zone"]);
+    let replaced = delta("ben");
+    assert!(replaced.contains("ISO dates with a zone"), "{replaced}");
+    assert!(!replaced.contains("Unix seconds"), "{replaced}");
+
+    // What a full brief showed isn't news any more.
+    run("ann", &["fact", "api.ids", "ULIDs"]);
+    assert!(run("ben", &["brief"]).contains("api.ids"));
+    assert!(delta("ben").contains("no change"));
+
+    // An agent can ask again for everything since an earlier point.
+    let again = run("ben", &["brief", "--mode", "delta", "--since-seq", "1"]);
+    assert!(again.contains("api.ids"), "{again}");
+}
+
+/// Facts that don't fit come with the following delta briefs: none is lost, none repeats,
+/// and a very long one is cut instead of holding up the others.
+#[test]
+fn test_new_facts_that_do_not_fit_come_with_the_next_delta() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let brief = |args: &[&str]| -> Value {
+        let mut full = vec!["--format", "json", "--agent", "ben", "brief"];
+        full.extend_from_slice(args);
+        let (code, out, err) = run_parley(&repo, &full);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let keys = |b: &Value| -> Vec<String> {
+        b["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let fact = |key: &str, text: &str| {
+        let (code, _, err) = run_parley(&repo, &["--agent", "ann", "fact", key, text]);
+        assert_eq!(code, 0, "{key}: {err}");
+    };
+    assert_eq!(run_parley(&repo, &["enable"]).0, 0);
+    brief(&[]);
+
+    fact("long.spec", &"s".repeat(4000));
+    for i in 0..6 {
+        fact(&format!("rule.{i}"), &"r".repeat(300));
+    }
+    let mut seen = Vec::new();
+    for _ in 0..12 {
+        let b = brief(&["--mode", "delta"]);
+        if b["no_change"] == true {
+            break;
+        }
+        assert!(!keys(&b).is_empty(), "every delta gets further: {b}");
+        for f in b["facts"].as_array().unwrap() {
+            let text = f["statement"].as_str().unwrap();
+            assert!(text.chars().count() < 500, "cut: {}", text.len());
+            if f["key"] == "long.spec" {
+                assert!(text.contains("parley status"), "{text}");
+            }
+        }
+        let left = 7 - seen.len() - keys(&b).len();
+        assert_eq!(b["omitted"]["facts"].as_u64().unwrap_or(0), left as u64);
+        seen.extend(keys(&b));
+    }
+    assert_eq!(
+        seen,
+        [
+            "long.spec",
+            "rule.0",
+            "rule.1",
+            "rule.2",
+            "rule.3",
+            "rule.4",
+            "rule.5"
+        ],
+        "each once, oldest first"
+    );
+
+    // A message left unread holds the read position back. The fact still comes only once.
+    fact("with.messages", "short");
+    for _ in 0..3 {
+        peer_msg(&repo, &["--to", "#all", &"m".repeat(700)]);
+    }
+    let mut times = 0;
+    let mut rounds = 0;
+    loop {
+        let b = brief(&["--mode", "delta"]);
+        if b["no_change"] == true {
+            break;
+        }
+        times += keys(&b).iter().filter(|k| *k == "with.messages").count();
+        rounds += 1;
+        assert!(rounds < 10, "{b}");
+    }
+    assert!(rounds > 1, "the messages needed more than one brief");
+    assert_eq!(times, 1);
+
+    // A full brief without room for a new fact leaves it to the next delta as well.
+    fact("after.full", "short");
+    let b = brief(&["--max-tokens", "10"]);
+    assert!(keys(&b).is_empty(), "{b}");
+    assert_eq!(keys(&brief(&["--mode", "delta"])), ["after.full"]);
+    assert_eq!(brief(&["--mode", "delta"])["no_change"], true);
+}
+
+/// Decisions that arrive as committed files are new to a working agent, whatever their
+/// date, and MCP answers like the command line.
+#[test]
+fn test_delta_brief_lists_new_facts_from_files_and_over_mcp() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    assert_eq!(run_parley(&repo, &["enable"]).0, 0);
+    assert_eq!(run_parley(&repo, &["--agent", "ben", "brief"]).0, 0);
+    let dir = repo.join(".parley/decisions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("db-engine.md"),
+        "---\nid: D-1\nkey: db.engine\nauthor: ann\ncreated_at: 2020-01-01T00:00:00Z\n---\nSQLite only\n",
+    )
+    .unwrap();
+
+    let call = |id, format: &str| {
+        mcp_call(
+            id,
+            "parley_brief",
+            json!({ "agent_id": "ben", "mode": "delta", "format": format }),
+        )
+    };
+    let answers = mcp_session(&repo, &["mcp"], &[call(2, "json"), call(3, "text")]);
+    let first = mcp_json(&answers[0]);
+    assert_eq!(first["facts"][0]["key"], "db.engine", "{first}");
+    assert_ne!(first["no_change"], true, "{first}");
+    assert!(
+        mcp_text(&answers[1]).contains("no change"),
+        "{}",
+        mcp_text(&answers[1])
+    );
+}
+
 /// A proposal reaches a voter once per brief, with its text, and stops being an open
 /// question as soon as the voter has voted.
 #[test]

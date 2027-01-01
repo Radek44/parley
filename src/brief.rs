@@ -510,21 +510,58 @@ pub fn build_brief_with_meta(
         0
     };
 
-    // Tier 5: Unpinned facts + scoped reference doc pointers.
-    let all_facts: Vec<BriefFact> = if mode == "delta" && cursor > 0 {
-        Vec::new()
-    } else {
-        unpinned_raw
-            .into_iter()
-            .map(|(_, f)| BriefFact {
+    // Tier 5: Unpinned facts + scoped reference doc pointers. A delta brief lists only the
+    // facts of others that no earlier brief had room for or that were recorded since, oldest
+    // first. They have a mark of their own: the read cursor stays behind when a message is
+    // left out, and passes a fact that is.
+    let only_new_facts = mode == "delta" && cursor > 0;
+    let (facts_since, mut new_fact_ids) = match (
+        req.since_seq,
+        store.hook_mark(&req.agent_id, MARK_BRIEF_FACTS)?,
+    ) {
+        (since_seq, Some((seen_seq, waiting, _))) => (
+            since_seq.filter(|_| only_new_facts).unwrap_or(seen_seq),
+            waiting
+                .unwrap_or_default()
+                .split(',')
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect(),
+        ),
+        (_, None) if cursor > 0 => (cursor, Vec::new()),
+        // Nothing is news in the first brief of an agent.
+        (_, None) => (latest_seq, Vec::new()),
+    };
+    new_fact_ids.extend(store.fact_ids_recorded_between(facts_since, latest_seq, &req.agent_id)?);
+    let mut new_fact_order: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, id) in new_fact_ids.into_iter().enumerate() {
+        new_fact_order.entry(id).or_insert(i);
+    }
+    if only_new_facts {
+        unpinned_raw.retain(|(_, f)| new_fact_order.contains_key(&f.id));
+        unpinned_raw.sort_by_key(|(_, f)| new_fact_order.get(&f.id).copied());
+    }
+    let all_facts: Vec<(String, BriefFact)> = unpinned_raw
+        .into_iter()
+        .map(|(_, f)| {
+            let statement = if only_new_facts && f.statement.chars().count() > NEW_FACT_CHARS {
+                format!(
+                    "{} (cut; `parley status` shows all of it)",
+                    clip_chars(&f.statement, NEW_FACT_CHARS)
+                )
+            } else {
+                f.statement
+            };
+            let fact = BriefFact {
                 key: f.key,
-                statement: f.statement,
+                statement,
                 pinned: false,
                 doc_refs: f.doc_refs,
                 evidence: f.evidence,
-            })
-            .collect()
-    };
+            };
+            (f.id, fact)
+        })
+        .collect();
 
     let all_relevant_docs: Vec<DocRef> = if mode == "delta" && cursor > 0 {
         Vec::new()
@@ -870,7 +907,10 @@ pub fn build_brief_with_meta(
             .map(estimate_json_tokens)
             .sum::<usize>()
         + other_tasks.iter().map(estimate_json_tokens).sum::<usize>()
-        + all_facts.iter().map(estimate_json_tokens).sum::<usize>()
+        + all_facts
+            .iter()
+            .map(|(_, f)| estimate_json_tokens(f))
+            .sum::<usize>()
         + docs_unbounded_tokens
         + all_reality.iter().map(estimate_json_tokens).sum::<usize>();
 
@@ -1028,13 +1068,20 @@ pub fn build_brief_with_meta(
         }
     }
 
-    // Tier 5a: Non-pinned active facts.
-    for f in all_facts {
+    // Tier 5a: Non-pinned active facts. A new one that does not fit waits for the next delta
+    // brief, and a delta brief without a message carries at least one, so none waits forever.
+    let mut waiting_facts: Vec<String> = Vec::new();
+    for (id, f) in all_facts {
         let cost = estimate_json_tokens(&f);
-        if used_tokens + cost <= max_tokens {
+        let allow_first =
+            only_new_facts && resp.facts.is_empty() && resp.unread_messages.is_empty();
+        if used_tokens + cost <= max_tokens || allow_first {
             resp.facts.push(f);
             used_tokens += cost;
         } else {
+            if new_fact_order.contains_key(&id) {
+                waiting_facts.push(id);
+            }
             *resp.omitted.entry("facts".to_string()).or_insert(0) += 1;
         }
     }
@@ -1101,6 +1148,7 @@ pub fn build_brief_with_meta(
             .as_ref()
             .is_none_or(|b| b.changed_since_cursor.is_empty())
         && resp.recent_actions.is_empty()
+        && resp.facts.is_empty()
         && resp.reality_warnings.is_empty();
     // Pins still present here are new to this session (unchanged ones were dropped above),
     // so a brief that carries any is never "no change".
@@ -1137,6 +1185,13 @@ pub fn build_brief_with_meta(
     };
 
     if req.ack {
+        waiting_facts.sort_by_key(|id| new_fact_order.get(id).copied());
+        store.set_hook_mark(
+            &req.agent_id,
+            MARK_BRIEF_FACTS,
+            latest_seq,
+            Some(&waiting_facts.join(",")),
+        )?;
         store.set_hook_mark(
             &req.agent_id,
             MARK_BRIEF_PINS,
@@ -1176,6 +1231,12 @@ pub fn build_brief_with_meta(
 /// `hook_marks` surfaces remembering which fixed sections a session has already been shown.
 const MARK_BRIEF_PINS: &str = "brief_pins";
 const MARK_BRIEF_WORKTREE: &str = "brief_worktree";
+/// Up to which event new facts were looked at, and the ids of those that did not fit.
+const MARK_BRIEF_FACTS: &str = "brief_facts";
+
+/// How much of a new fact a delta brief shows. A ratified proposal becomes a fact with its
+/// whole text, which would fill the brief.
+const NEW_FACT_CHARS: usize = 400;
 
 fn seen_fingerprint(
     store: &Store,
@@ -2036,7 +2097,11 @@ pub fn format_brief_markdown(b: &BriefResponse) -> String {
     }
 
     if !b.facts.is_empty() {
-        out.push_str("\n### Active Facts\n");
+        out.push_str(if b.mode == "delta" && b.cursor > 0 {
+            "\n### New Facts\n"
+        } else {
+            "\n### Active Facts\n"
+        });
         for f in &b.facts {
             let docs = if f.doc_refs.is_empty() {
                 String::new()
