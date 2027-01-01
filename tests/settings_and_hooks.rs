@@ -508,3 +508,64 @@ mod git_check {
         assert!(!done && !text.contains("after"), "{text}");
     }
 }
+
+#[test]
+fn test_strict_mode_says_when_an_edit_was_not_checked() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    ok(&repo, &["init"]);
+    let edit = |path: &Path| {
+        let payload = json!({ "hook_event_name": "PreToolUse", "tool_name": "Edit",
+            "tool_input": { "file_path": path } });
+        let args = ["hook", "pre-edit", "--harness", "claude-code"];
+        let (code, out, err) = run_hook_with_payload(&repo, &args, &payload);
+        assert_eq!(code, 0, "{out}{err}");
+        (out, err)
+    };
+    let file = repo.join("src/a.rs");
+    // One line for the human. Nothing stops the edit, and nothing goes to the agent.
+    let noted = || {
+        let (out, _) = edit(&file);
+        let reply = hook_reply(&out);
+        assert_eq!(reply.as_object().unwrap().len(), 1, "{out}");
+        let note = reply["systemMessage"].as_str().unwrap().to_string();
+        assert!(
+            note.contains("not checked") && !note.contains('\n'),
+            "{note}"
+        );
+        note
+    };
+    let strict = "[claims]\nenforcement = \"strict\"\n";
+    let advisory = "[claims]\nenforcement = \"advisory\"\n";
+
+    repo_config(&repo, strict);
+    assert_eq!(edit(&file), (String::new(), String::new()));
+    repo_config(&repo, &format!("{strict}[leases\n"));
+    assert!(noted().contains("config.toml"));
+    assert_eq!(edit(&tmp.path().join("elsewhere.md")).0, "");
+    repo_config(&repo, strict);
+    let user_config = write_user_config("[shared_stores\n");
+    assert!(noted().contains("config.toml"));
+    std::fs::remove_file(user_config).unwrap();
+
+    // Where claims only warn, everything is as before.
+    repo_config(&repo, &format!("{advisory}[leases\n"));
+    let (out, err) = edit(&file);
+    assert!(out.is_empty() && err.contains("hook skipped"), "{out}{err}");
+
+    // A store that can't be read, and one that isn't there but may be somewhere else.
+    repo_config(&repo, strict);
+    let store = repo.join(".git/parley");
+    for extra in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(store.join(format!("state.db{extra}")));
+    }
+    std::fs::write(store.join("state.db"), "not a database, but long enough").unwrap();
+    noted();
+    std::fs::remove_file(store.join("state.db")).unwrap();
+    assert_eq!(edit(&file).0, "");
+    write_user_config("[shared_stores\n");
+    noted();
+
+    ok(&repo, &["disable"]);
+    assert_eq!(edit(&file), (String::new(), String::new()));
+}

@@ -32,6 +32,7 @@ This file lists what changes for people who use parley. The format follows [Keep
 
 ### Fixed
 
+- In strict mode, Claude Code shows you a note when parley couldn't check an edit, for example because a config file is broken. Before, nothing told you. The edit still goes through.
 - `parley with-lock` ends only the claim it took itself, not claims the agent had before.
 - `parley disable` also silences the git check.
 - Records whose names differ only in punctuation, such as `api.dates` and `api-dates`, get separate files in `.parley/`. Before, one replaced the other.

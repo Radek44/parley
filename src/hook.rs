@@ -369,7 +369,45 @@ pub fn run_hook_notification(
 /// Called by Claude Code (`input` is a `PreToolUse` payload) the warning goes to the model as
 /// `additionalContext`, once per conflict, and `--block` refuses the edit with
 /// `permissionDecision: "deny"`. Called by hand it prints plain text and `--block` exits 3.
+///
+/// An error never stops the edit. Where conflicts would be refused, the human is told that
+/// this edit wasn't checked; the agent isn't.
 pub fn run_hook_pre_edit(
+    cwd: &Path,
+    store_override: Option<&Path>,
+    agent: Option<&str>,
+    harness: Option<&str>,
+    file: Option<&str>,
+    block: bool,
+    input: &HookInput,
+) -> Result<String, AppError> {
+    const EVENT: &str = "PreToolUse";
+    let result = check_edit(cwd, store_override, agent, harness, file, block, input);
+    let err = match result {
+        Err(err) if !matches!(err, AppError::StrictConflict { .. }) => err,
+        done => return done,
+    };
+    let refuses_conflicts = || {
+        let (cwd, git) = locate(cwd);
+        let root = git.as_ref().map_or(cwd.as_path(), |g| &g.repo_root);
+        block || crate::config::repository_asks_for_strict(root)
+    };
+    if !input.is_event(EVENT) || !refuses_conflicts() {
+        return Err(err);
+    }
+    let text = err.to_string();
+    let note = format!(
+        "PARLEY: this edit was not checked against other agents' claims. {}",
+        text.lines().next().unwrap_or_default()
+    );
+    Ok(ClaudeReply {
+        note: Some(note),
+        ..Default::default()
+    }
+    .render(EVENT))
+}
+
+fn check_edit(
     cwd: &Path,
     store_override: Option<&Path>,
     agent: Option<&str>,
@@ -382,7 +420,7 @@ pub fn run_hook_pre_edit(
     let envelope = input.is_event(EVENT);
     let (cwd, git) = locate(cwd);
     let (enabled, has_db) = is_parley_enabled_without_creating(&cwd, git.as_ref(), store_override)?;
-    if !enabled || !has_db {
+    if !enabled {
         return Ok(String::new());
     }
     let target = file.map(str::to_string).or_else(|| input.file_path.clone());
@@ -393,6 +431,11 @@ pub fn run_hook_pre_edit(
     let Ok(rel_path) = normalize_repo_path(&raw_path, repo_root) else {
         return Ok(String::new());
     };
+    if !has_db {
+        // Without a store there are no claims. A config file that can't be read may name one.
+        let root = repo_root.unwrap_or(&cwd);
+        return Config::load(root, git.as_ref()).map(|_| String::new());
+    }
 
     let engine = Engine::open_for_cli_located(cwd, git, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;
