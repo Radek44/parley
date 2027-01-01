@@ -30,7 +30,7 @@ sha2 = "0.10"
 thiserror = "2"
 toml = "0.8"
 toml_edit = "0.22"
-ulid = "1"
+ulid = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
