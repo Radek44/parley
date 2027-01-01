@@ -369,76 +369,7 @@ pub fn run_hook_notification(
 /// Called by Claude Code (`input` is a `PreToolUse` payload) the warning goes to the model as
 /// `additionalContext`, once per conflict, and `--block` refuses the edit with
 /// `permissionDecision: "deny"`. Called by hand it prints plain text and `--block` exits 3.
-/// An edit that can't be checked is refused the same way, see [`refuse_unchecked_edit`].
 pub fn run_hook_pre_edit(
-    cwd: &Path,
-    store_override: Option<&Path>,
-    agent: Option<&str>,
-    harness: Option<&str>,
-    file: Option<&str>,
-    block: bool,
-    input: &HookInput,
-) -> Result<String, AppError> {
-    match check_edit(cwd, store_override, agent, harness, file, block, input) {
-        Err(err) if !matches!(err, AppError::StrictConflict { .. }) => {
-            refuse_unchecked_edit(cwd, store_override, file, block, input, err)
-        }
-        done => done,
-    }
-}
-
-/// The path of an edit in the repository, or `None` when the edit is none of parley's business.
-fn edited_path(file: Option<&str>, input: &HookInput, git: Option<&GitContext>) -> Option<String> {
-    let path = file.or(input.file_path.as_deref())?;
-    normalize_repo_path(path, git.map(|g| g.repo_root.as_path())).ok()
-}
-
-/// Decides about an edit that couldn't be checked because of `err`. With strict claims or
-/// `--block` it is refused, so that an error doesn't switch them off. Otherwise `err` comes
-/// back and the edit goes on. So it does where parley is off, and for the repository's config
-/// file, which may be what has to be repaired.
-pub fn refuse_unchecked_edit(
-    cwd: &Path,
-    store_override: Option<&Path>,
-    file: Option<&str>,
-    block: bool,
-    input: &HookInput,
-    err: AppError,
-) -> Result<String, AppError> {
-    const EVENT: &str = "PreToolUse";
-    let (cwd, git) = locate(cwd);
-    let root = git.as_ref().map_or(cwd.as_path(), |g| &g.repo_root);
-    let why = if block {
-        "the edit hook runs with `--block`"
-    } else if crate::config::repository_asks_for_strict(root) {
-        "this repository uses strict claims"
-    } else {
-        return Err(err);
-    };
-    let is_off = is_parley_enabled_without_creating(&cwd, git.as_ref(), store_override)
-        .is_ok_and(|(enabled, _)| !enabled);
-    let Some(rel_path) = edited_path(file, input, git.as_ref()) else {
-        return Err(err);
-    };
-    if is_off || rel_path == ".parley/config.toml" {
-        return Err(err);
-    }
-    let reason = format!(
-        "PARLEY: the edit of `{rel_path}` was refused because parley can't check whether another \
-         agent has claimed the file, and {why}. Tell the user about this error: {}",
-        err.to_string().trim_end()
-    );
-    if input.is_event(EVENT) {
-        return Ok(ClaudeReply {
-            deny: Some(reason),
-            ..Default::default()
-        }
-        .render(EVENT));
-    }
-    Err(AppError::EditNotChecked(reason))
-}
-
-fn check_edit(
     cwd: &Path,
     store_override: Option<&Path>,
     agent: Option<&str>,
@@ -451,17 +382,17 @@ fn check_edit(
     let envelope = input.is_event(EVENT);
     let (cwd, git) = locate(cwd);
     let (enabled, has_db) = is_parley_enabled_without_creating(&cwd, git.as_ref(), store_override)?;
-    if !enabled {
+    if !enabled || !has_db {
         return Ok(String::new());
     }
-    let Some(rel_path) = edited_path(file, input, git.as_ref()) else {
+    let target = file.map(str::to_string).or_else(|| input.file_path.clone());
+    let Some(raw_path) = target else {
         return Ok(String::new());
     };
-    if !has_db {
-        // Without a store there are no claims. A config file that can't be read may name one.
-        let root = git.as_ref().map_or(cwd.as_path(), |g| &g.repo_root);
-        return Config::load(root, git.as_ref()).map(|_| String::new());
-    }
+    let repo_root = git.as_ref().map(|g| g.repo_root.as_path());
+    let Ok(rel_path) = normalize_repo_path(&raw_path, repo_root) else {
+        return Ok(String::new());
+    };
 
     let engine = Engine::open_for_cli_located(cwd, git, store_override)?;
     let (agent_id, norm_h) = engine.identity(agent, harness)?;

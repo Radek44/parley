@@ -5,7 +5,6 @@
 use crate::error::AppError;
 use crate::util::atomic_write_through_links;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
 use std::path::Path;
 
 struct Hook {
@@ -51,18 +50,6 @@ const HOOKS: [Hook; 6] = [
         name: "notification",
     },
 ];
-
-/// What Claude Code does with an edit when the hook that checks it can't start, crashes or
-/// takes too long. Versions before 2.1.295 ignore the field and go on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum OnFailure {
-    /// Refuse the edit
-    Block,
-    /// Let the edit through, as without the setting
-    Continue,
-}
-
-const ON_FAILURE: &str = "onFailure";
 
 /// What earlier versions of `parley init --hooks` wrote, and the hook that replaced it.
 const OLD_COMMANDS: [(&str, &str); 2] = [
@@ -164,12 +151,10 @@ fn shell_word(program: &str) -> String {
 
 /// Adds the hooks that are missing and brings older ones up to date. `program` is the binary
 /// to run, or `None` for a file that others share: it gets the plain name `parley`, and
-/// entries that name another program keep it. Options added to a command stay, and so does
-/// what happens when the edit hook fails, unless `on_failure` says otherwise.
+/// entries that name another program keep it. Options added to a command stay.
 pub fn install(
     path: &Path,
     program: Option<&str>,
-    on_failure: Option<OnFailure>,
     dry_run: bool,
     actions: &mut Vec<String>,
 ) -> Result<(), AppError> {
@@ -194,9 +179,6 @@ pub fn install(
             })?;
         remove_items(entries, |item| is_old_command(item, hook.name));
         update_entry(entries, hook, word.as_deref());
-        if let (Some(choice), "pre-edit") = (on_failure, hook.name) {
-            set_on_failure(entries, hook.name, choice);
-        }
     }
 
     if settings != before {
@@ -256,42 +238,6 @@ fn update_entry(entries: &mut Vec<Value>, hook: &Hook, program: Option<&str>) {
     }
     entry.insert("hooks".to_string(), json!([item]));
     entries.push(Value::Object(entry));
-}
-
-fn set_on_failure(entries: &mut [Value], name: &str, choice: OnFailure) {
-    for item in entries.iter_mut().filter_map(items_mut).flatten() {
-        if !is_hook(item, name) {
-            continue;
-        }
-        let Some(item) = item.as_object_mut() else {
-            continue;
-        };
-        match choice {
-            OnFailure::Block => item.insert(ON_FAILURE.to_string(), json!("block")),
-            OnFailure::Continue => item.remove(ON_FAILURE),
-        };
-    }
-}
-
-/// Whether Claude Code refuses an edit when parley's edit hook fails. `paths` are settings
-/// files in the order in which Claude Code ranks them, the strongest last: of the same command
-/// in several files it runs only the one from the strongest.
-pub fn edit_hook_blocks_on_failure(paths: &[&Path]) -> bool {
-    let mut by_command: BTreeMap<String, bool> = BTreeMap::new();
-    for settings in paths.iter().filter_map(|p| read_settings(p).ok()) {
-        let entries = settings.pointer("/hooks/PreToolUse");
-        for item in entries
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .flat_map(items)
-            .filter(|item| is_hook(item, "pre-edit"))
-        {
-            let blocks = item.get(ON_FAILURE).and_then(Value::as_str) == Some("block");
-            by_command.insert(command_of(item).unwrap_or_default().to_string(), blocks);
-        }
-    }
-    by_command.into_values().any(|blocks| blocks)
 }
 
 /// Takes parley's commands out of a settings file and leaves everything else.
@@ -408,7 +354,7 @@ mod tests {
         );
         assert_eq!(inspect(&[&path]).status, "partial");
         let mut actions = Vec::new();
-        install(&path, Some("/new dir/parley"), None, false, &mut actions).unwrap();
+        install(&path, Some("/new dir/parley"), false, &mut actions).unwrap();
         assert_eq!(inspect(&[&path]).status, "configured");
         assert_eq!(
             commands(&path, "SessionStart"),
@@ -432,7 +378,7 @@ mod tests {
 
         // Nothing to do the second time.
         actions.clear();
-        install(&path, Some("/new dir/parley"), None, false, &mut actions).unwrap();
+        install(&path, Some("/new dir/parley"), false, &mut actions).unwrap();
         assert!(actions.is_empty(), "{actions:?}");
 
         uninstall(&path, false, &mut actions).unwrap();
@@ -450,7 +396,7 @@ mod tests {
                 { "type": "command", "command": "tools/parley hook pre-edit" }
             ]}]}}),
         );
-        install(&path, None, None, false, &mut Vec::new()).unwrap();
+        install(&path, None, false, &mut Vec::new()).unwrap();
         let edits = commands(&path, "PreToolUse");
         assert_eq!(
             edits[0],
@@ -461,55 +407,6 @@ mod tests {
         );
         assert_eq!(edits[1].1, "parley hook pre-tool --harness claude-code");
         assert_eq!(inspect(&[&path]).status, "configured");
-    }
-
-    #[test]
-    fn test_blocking_on_failure_is_a_choice_that_stays() {
-        let edit_hook = |path: &Path| {
-            let settings = read_settings(path).unwrap();
-            let entries = settings["hooks"]["PreToolUse"].as_array().unwrap();
-            let all = entries.iter().flat_map(items);
-            let (edit, rest): (Vec<Value>, Vec<Value>) =
-                all.cloned().partition(|item| is_hook(item, "pre-edit"));
-            assert!(rest.iter().all(|item| item.get(ON_FAILURE).is_none()));
-            assert_eq!(edit.len(), 1);
-            edit[0].get(ON_FAILURE).cloned()
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let path = write(&dir, json!({}));
-        let set = |choice| {
-            let mut actions = Vec::new();
-            install(&path, None, choice, false, &mut actions).unwrap();
-            actions.len()
-        };
-        assert_eq!(set(None), 1);
-        assert_eq!(edit_hook(&path), None, "nothing blocks unless asked for");
-        assert!(!edit_hook_blocks_on_failure(&[&path]));
-
-        assert_eq!(set(Some(OnFailure::Block)), 1);
-        assert_eq!(edit_hook(&path), Some(json!("block")));
-        assert!(edit_hook_blocks_on_failure(&[&path]));
-        assert_eq!(set(None), 0, "an update keeps the choice");
-
-        // The same command in a stronger file replaces this one, another command doesn't.
-        let other = tempfile::tempdir().unwrap();
-        let other = write(&other, json!({}));
-        install(&other, None, None, false, &mut Vec::new()).unwrap();
-        assert!(!edit_hook_blocks_on_failure(&[&path, &other]));
-        assert!(edit_hook_blocks_on_failure(&[&other, &path]));
-        install(&other, Some("/b/parley"), None, false, &mut Vec::new()).unwrap();
-        assert!(edit_hook_blocks_on_failure(&[&path, &other]));
-
-        assert_eq!(set(Some(OnFailure::Continue)), 1);
-        assert_eq!(edit_hook(&path), None);
-
-        set(Some(OnFailure::Block));
-        uninstall(&path, false, &mut Vec::new()).unwrap();
-        let left = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            !left.contains("parley") && !left.contains(ON_FAILURE),
-            "{left}"
-        );
     }
 
     #[test]

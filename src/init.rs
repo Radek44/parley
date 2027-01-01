@@ -1,4 +1,3 @@
-use crate::claude_hooks::OnFailure;
 use crate::config::{is_users_home, repo_config_path, Config};
 use crate::error::AppError;
 use crate::git::GitContext;
@@ -48,8 +47,6 @@ pub struct InitOptions {
     pub dry_run: bool,
     pub durable: bool,
     pub hooks: bool,
-    /// What happens to an edit when the edit hook fails; `None` leaves it as it is.
-    pub on_hook_failure: Option<OnFailure>,
     pub skill: bool,
     pub uninstall: bool,
     pub purge: bool,
@@ -179,14 +176,6 @@ pub fn run_init(
     }
 
     check_init_targets(root, opts)?;
-    if opts.on_hook_failure == Some(OnFailure::Block) && !cfg.claims.is_strict() {
-        return Err(AppError::InvalidInput(
-            "`--on-hook-failure block` is for repositories with strict claims, and here a claim \
-             only warns, so `parley init` changed nothing. To use it, set `enforcement = \
-             \"strict\"` under `[claims]` in `.parley/config.toml` first"
-                .into(),
-        ));
-    }
 
     if !opts.dry_run {
         require_writable(&marker_dir)?;
@@ -246,13 +235,7 @@ pub fn run_init(
 
     if opts.hooks {
         let claude_settings = root.join(".claude").join("settings.json");
-        crate::claude_hooks::install(
-            &claude_settings,
-            None,
-            opts.on_hook_failure,
-            opts.dry_run,
-            &mut actions,
-        )?;
+        crate::claude_hooks::install(&claude_settings, None, opts.dry_run, &mut actions)?;
 
         if let Some(g) = git {
             crate::git_hook::install(g, opts.dry_run, &mut actions)?;

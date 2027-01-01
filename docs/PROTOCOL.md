@@ -279,7 +279,7 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 | Command | Purpose & Key Flags |
 |---|---|
 | `parley setup` | Global one-command installer into Antigravity, Codex, Claude Code, and Cursor (`--claude`, `--codex`, `--antigravity`, `--cursor`, `--no-global-rules`, `--no-global-hooks`, `--dry-run`, `--uninstall`). |
-| `parley init` | Bootstrap per-repo store, `AGENTS.md`/`CLAUDE.md`, `.mcp.json`, `--durable`, `--hooks`, `--on-hook-failure block\|continue`, `--skill`, `--dry-run`, `--uninstall`, `--purge`. |
+| `parley init` | Bootstrap per-repo store, `AGENTS.md`/`CLAUDE.md`, `.mcp.json`, `--durable`, `--hooks`, `--skill`, `--dry-run`, `--uninstall`, `--purge`. |
 | `parley enable` / `disable` | Switch parley on or off for this clone and its worktrees (`<store_dir>/enabled\|disabled`). `disable` keeps all data; hooks are silent and MCP clients don't join by themselves. |
 | `parley whoami` | Print the name parley uses for you here (`--export` prints shell variables). |
 | `parley discover` | Discover Parley-coordinated repositories near a path and across `~/.parley/registry.json` (`--all`, `--home`) without initializing new stores. |
@@ -313,7 +313,7 @@ Global flags: `--format md|json`, `--agent <id>`, `--store <path>`, `--harness <
 
 ### Exit Codes
 
-`0` success · `1` operational/I/O error · `2` invalid input · `3` strict claim conflict, or an edit that strict mode couldn't check · `4` secret rejected · `5` queued, not claimed yet.
+`0` success · `1` operational/I/O error · `2` invalid input · `3` strict claim conflict · `4` secret rejected · `5` queued, not claimed yet.
 
 With `--format json` errors are printed to stdout, otherwise to stderr. Exit code `5` isn't an error: a `resource:` claim on a full pool prints its normal answer, with `queued` and `queue_position` instead of `claim`. Claim again when parley tells you that a place is held for you. `git commit` ends with `1` when the pre-commit check refuses, because git doesn't pass on the hook's code.
 

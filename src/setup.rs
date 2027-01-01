@@ -234,7 +234,6 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
                     crate::claude_hooks::install(
                         &settings_path,
                         Some(&bin_path),
-                        None,
                         opts.dry_run,
                         &mut actions,
                     )?;
@@ -345,7 +344,6 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupReport, AppError> {
                         crate::claude_hooks::install(
                             &settings_path,
                             Some(&bin_path),
-                            None,
                             opts.dry_run,
                             &mut actions,
                         )?;

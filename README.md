@@ -130,7 +130,7 @@ Put this in `.parley/config.toml` in your repository. If the file already has a 
 enforcement = "strict"
 ```
 
-parley then refuses a claim that overlaps with another agent's, unless the agent forces it and gives a reason. In Claude Code, the hook that `parley setup` installs also refuses edits to files that another agent has claimed, and edits it can't check because of an error. If parley is missing or crashes, edits go through unless you [ask Claude Code to refuse them](docs/HARNESS_INTEGRATION.md#when-the-edit-hook-fails). For a single claim, `--strict` does the same.
+parley then refuses a claim that overlaps with another agent's, unless the agent forces it and gives a reason. In Claude Code, the hook that `parley setup` installs also refuses edits to files that another agent has claimed. For a single claim, `--strict` does the same.
 
 ### Keep records in git
 

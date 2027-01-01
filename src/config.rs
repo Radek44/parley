@@ -360,49 +360,6 @@ pub fn repo_config_path(root: &Path) -> Option<PathBuf> {
     (path.is_file() && !repo_config_is_link(root) && !is_users_home(root)).then_some(path)
 }
 
-/// Whether a repository asks for strict claims, for when [`Config::load`] fails. Only its own
-/// file counts. If that can't be parsed, the line that sets strict mode is looked up in the
-/// text, so that a typo somewhere else in the file doesn't switch strict mode off.
-pub(crate) fn repository_asks_for_strict(root: &Path) -> bool {
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    struct OnlyClaims {
-        claims: ClaimsConfig,
-    }
-
-    let Some(raw) = repo_config_path(root).and_then(|path| std::fs::read(path).ok()) else {
-        return false;
-    };
-    let raw = String::from_utf8_lossy(&raw);
-    match toml::from_str::<OnlyClaims>(&raw) {
-        Ok(only) => only.claims.is_strict(),
-        Err(_) => text_asks_for_strict(&raw),
-    }
-}
-
-fn text_asks_for_strict(raw: &str) -> bool {
-    let mut section = String::new();
-    for line in raw.lines() {
-        let line = line.split('#').next().unwrap_or_default().trim();
-        if line.starts_with('[') {
-            section = line.replace(['[', ']', ' ', '\t'], "");
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = match (section.as_str(), key.trim()) {
-            ("", key) => key.to_string(),
-            (section, key) => format!("{section}.{key}"),
-        };
-        let word = value.trim().trim_matches(['"', '\'']);
-        if key == "claims.enforcement" && word.eq_ignore_ascii_case("strict") {
-            return true;
-        }
-    }
-    false
-}
-
 /// Contents of a config file, or `None` when there is none.
 fn read_config_file(path: &Path) -> Result<Option<String>, AppError> {
     if !path.is_file() {
@@ -727,33 +684,6 @@ mod tests {
 
     fn warnings(raw: &str, file: ConfigFile) -> String {
         ineffective_settings(raw, file).join("\n")
-    }
-
-    #[test]
-    fn test_strict_mode_is_found_in_a_file_that_cannot_be_parsed() {
-        for (raw, strict) in [
-            ("[claims]\nenforcement = \"strict\"\n[leases\n", true),
-            ("[claims]\nenforcement = \"strict\n", true),
-            ("[claims\nenforcement = 'Strict' # refuse overlaps\n", true),
-            ("claims.enforcement = \"strict\"\n[leases\n", true),
-            // A merge conflict: one side asks for it.
-            (
-                "[claims]\n<<<<<<< ours\nenforcement = \"advisory\"\n=======\n\
-                 enforcement = \"strict\"\n>>>>>>> theirs\n",
-                true,
-            ),
-            ("[claims]\nenforcement = \"advisory\"\n[leases\n", false),
-            ("[claims]\n# enforcement = \"strict\"\n[leases\n", false),
-            (
-                "[claims]\nenforcement = \"advisory\" # or \"strict\"\n[x\n",
-                false,
-            ),
-            ("[other]\nenforcement = \"strict\"\n[leases\n", false),
-            ("[leases\n", false),
-        ] {
-            assert!(raw.parse::<toml::Table>().is_err(), "{raw}");
-            assert_eq!(text_asks_for_strict(raw), strict, "{raw}");
-        }
     }
 
     #[test]
