@@ -751,16 +751,27 @@ impl Store {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|i| format!(" (intent: {i})"))
+                .map(|i| format!(" (their intent: {i})"))
                 .unwrap_or_default();
+            let live_claims = self.list_claims(false)?;
             for owner in &contested_owners {
-                let mut overlap: Vec<String> = remaining_conflicts
-                    .iter()
-                    .filter(|c| &c.owner == owner)
-                    .flat_map(|c| c.overlapping_globs.iter().cloned())
-                    .collect();
-                overlap.sort();
-                overlap.dedup();
+                // A conflict lists the owner's paths. The owner also has to hear which paths
+                // the new claim took.
+                let mut held = BTreeSet::new();
+                let mut claimed = BTreeSet::new();
+                for c in remaining_conflicts.iter().filter(|c| &c.owner == owner) {
+                    held.extend(c.overlapping_globs.iter().cloned());
+                    if let Some(theirs) = live_claims.iter().find(|l| l.id == c.claim_id) {
+                        claimed.extend(globs_overlap_with_exclusions(
+                            &claim.globs,
+                            &claim.exclusions,
+                            &theirs.globs,
+                            &theirs.exclusions,
+                        ));
+                    }
+                }
+                let held: Vec<String> = held.into_iter().collect();
+                let claimed: Vec<String> = claimed.into_iter().collect();
                 // In separate worktrees "we each edit our own part" still ends in a git
                 // merge, and adjacent edits conflict there. Say so, with the way out.
                 let other_worktree = remaining_conflicts
@@ -775,12 +786,14 @@ impl Store {
                     from: claim.agent_id.clone(),
                     to: vec![format!("@{owner}")],
                     kind: "warning".to_string(),
+                    // Both paths come first: the hook before a tool call shows 80 characters.
                     body: format!(
-                        "`{}` claimed [{}] while you hold an active claim on it{intent_note}. You both own it now: agree who keeps it, then the other releases.{merge_note}",
+                        "`{}` claimed [{}] while you hold [{}]{intent_note}. You both own it now: agree who keeps it, then the other releases.{merge_note}",
                         claim.agent_id,
-                        overlap.join(", "),
+                        claimed.join(", "),
+                        held.join(", "),
                     ),
-                    refs: overlap,
+                    refs: held,
                     thread_id: None,
                     reply_to: None,
                     allow_secret_like: true,
@@ -859,7 +872,8 @@ impl Store {
                 continue;
             }
             matched_ids.push(claim_id.clone());
-            let scope_desc = overlap.join(", ");
+            let scope_desc =
+                globs_overlap_with_exclusions(&globs, &exclusions, norm_globs, &[]).join(", ");
             let message = format!(
                 "earlier external writer `{held_by}` (claimed by `@{owner}`) held [{scope_desc}] and expired at {expired_at}; external process state is unknown (pass `--ack-expired` once confirmed finished)"
             );

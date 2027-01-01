@@ -33,6 +33,7 @@ This file lists what changes for people who use parley. The format follows [Keep
 
 ### Fixed
 
+- When another agent claims a file inside your claim, the warning names that file and your claim: "`ben` claimed [src/auth/jwt.rs] while you hold [src/auth/**]". Before, it said that the other agent had claimed your whole folder. The dashboard and the notes about ended claims also name the right path now.
 - In strict mode, Claude Code shows you a note when parley couldn't check an edit, for example because a config file is broken. Before, nothing told you. The edit still goes through.
 - `parley with-lock` ends only the claim it took itself, not claims the agent had before.
 - `parley disable` also silences the git check.

@@ -143,7 +143,7 @@ impl Store {
                 continue;
             }
             for (og, oe) in &old_all_globs {
-                let overlap = globs_overlap_with_exclusions(og, oe, &c.globs, &c.exclusions);
+                let overlap = globs_overlap_with_exclusions(&c.globs, &c.exclusions, og, oe);
                 if !overlap.is_empty() {
                     return Ok(Some((
                         c.agent_id.clone(),

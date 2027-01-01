@@ -3,7 +3,7 @@ use crate::model::{
     ActionRecord, BoardEntry, Handoff, Hold, Message, Proposal, Session, SharedResourceSummary,
     Task,
 };
-use crate::util::{globs_overlap_with_exclusions, path_matches_globs_with_exclusions};
+use crate::util::{glob_covers, globs_overlap_with_exclusions, path_matches_globs_with_exclusions};
 use crate::WatchSnapshot;
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
@@ -3477,9 +3477,18 @@ fn contested_claims(claims: &[crate::model::Claim]) -> Vec<(Vec<String>, Vec<Str
             if a.agent_id == b.agent_id {
                 continue;
             }
-            let mut overlap =
-                globs_overlap_with_exclusions(&a.globs, &a.exclusions, &b.globs, &b.exclusions);
-            overlap.retain(|g| !g.starts_with("resource:"));
+            // Of a folder and a file in it, the file is what both of them hold.
+            let mut overlap = Vec::new();
+            for ga in a.globs.iter().filter(|g| !g.starts_with("resource:")) {
+                for gb in &b.globs {
+                    let (one, other) = (std::slice::from_ref(ga), std::slice::from_ref(gb));
+                    if !globs_overlap_with_exclusions(one, &a.exclusions, other, &b.exclusions)
+                        .is_empty()
+                    {
+                        overlap.push(if glob_covers(ga, gb) { gb } else { ga }.clone());
+                    }
+                }
+            }
             if overlap.is_empty() {
                 continue;
             }
@@ -3636,6 +3645,24 @@ mod tests {
                 vec!["a".to_string(), "b".to_string()]
             )]
         );
+
+        // A file inside a claimed folder: the file is contested, whoever came first.
+        for globs in [
+            ["src/auth/**", "src/auth/jwt.rs"],
+            ["src/auth/jwt.rs", "src/auth/**"],
+        ] {
+            let claims = vec![
+                claim("c1", "a", &[globs[0]], "exclusive"),
+                claim("c2", "b", &[globs[1]], "exclusive"),
+            ];
+            assert_eq!(
+                contested_claims(&claims),
+                vec![(
+                    vec!["src/auth/jwt.rs".to_string()],
+                    vec!["a".to_string(), "b".to_string()]
+                )]
+            );
+        }
     }
 
     #[test]

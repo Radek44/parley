@@ -1838,7 +1838,7 @@ fn test_leave_reports_unread_and_stays_quiet_afterwards() {
         !msgs.iter().any(|m| m["body"]
             .as_str()
             .unwrap_or("")
-            .contains("Your ended claim")),
+            .contains("your ended claim")),
         "a voluntary release is not reported as a loss: {msgs:?}"
     );
 }
