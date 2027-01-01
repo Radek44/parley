@@ -1,4 +1,4 @@
-use clap::{CommandFactory, Parser};
+use clap::{ArgMatches, CommandFactory, Parser};
 use parley::cli::{execute, Cli, OutputFormat};
 use parley::error::AppError;
 use parley::hook::{refuse_unchecked_edit, HookInput};
@@ -10,22 +10,30 @@ fn is_hook_call() -> bool {
     hook_call().is_some()
 }
 
-/// The hook that a command line names which failed to parse; empty if it isn't known.
-fn hook_call() -> Option<String> {
-    let matches = Cli::command()
+/// What can be read of a `parley hook …` command line that failed to parse.
+fn hook_call() -> Option<ArgMatches> {
+    let mut matches = Cli::command()
         .ignore_errors(true)
         .try_get_matches_from(std::env::args_os())
         .ok()?;
-    let hook = matches.subcommand_matches("hook")?;
-    Some(hook.subcommand_name().unwrap_or_default().to_string())
+    matches
+        .remove_subcommand()
+        .filter(|(name, _)| name == "hook")
+        .map(|(_, hook)| hook)
 }
 
 /// What the edit hook does when its command line has an option that this version doesn't have.
-fn skip_edit_check(err: clap::Error) -> Result<String, AppError> {
+fn skip_edit_check(edit: &ArgMatches, err: clap::Error) -> Result<String, AppError> {
     let cwd = std::env::current_dir()?;
-    let input = HookInput::from_stdin();
+    // Options after the unknown one may be missing from `edit`.
+    let block = edit.get_flag("block") || std::env::args_os().any(|arg| arg == "--block");
+    let file = edit.get_one::<String>("file").map(String::as_str);
+    let input = match file {
+        Some(_) => HookInput::default(),
+        None => HookInput::from_stdin(),
+    };
     let err = AppError::InvalidInput(err.to_string());
-    refuse_unchecked_edit(&cwd, None, None, false, &input, err)
+    refuse_unchecked_edit(&cwd, None, file, block, &input, err)
 }
 
 fn main() -> ExitCode {
@@ -34,12 +42,13 @@ fn main() -> ExitCode {
         // Settings can name a hook that this version doesn't have. Exit code 2 would
         // block the agent's tool call, so say what is wrong and let it continue.
         Err(err) if err.use_stderr() && is_hook_call() => {
-            if hook_call().as_deref() != Some("pre-edit") {
+            let hook = hook_call();
+            let Some(edit) = hook.as_ref().and_then(|h| h.subcommand_matches("pre-edit")) else {
                 eprintln!("parley hook skipped: {err}");
                 return ExitCode::SUCCESS;
-            }
+            };
             // Strict mode refuses an edit that isn't checked.
-            match skip_edit_check(err) {
+            match skip_edit_check(edit, err) {
                 Ok(reply) => print!("{reply}"),
                 Err(err @ AppError::EditNotChecked(_)) => {
                     eprintln!("error: {err}");

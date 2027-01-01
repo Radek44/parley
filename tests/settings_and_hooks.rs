@@ -609,6 +609,13 @@ fn test_strict_mode_refuses_edits_on_other_errors_too() {
     assert!(let_through(&repo, &PRE_EDIT, &file).contains("skipped"));
     let blocking = [&PRE_EDIT[..], &["--block"]].concat();
     assert!(refusal(&repo, &blocking, &file).contains("--block"));
+    for args in [["--block", "--newer"], ["--newer", "--block"]] {
+        let args = [&PRE_EDIT[..], &args].concat();
+        assert!(refusal(&repo, &args, &file).contains("with `--block`"));
+    }
+    let by_hand = ["hook", "pre-edit", "--block", "--file", "a.rs", "--newer"];
+    let (code, _, err) = run_parley(&repo, &by_hand);
+    assert_eq!(code, 3, "{err}");
 }
 
 #[test]
