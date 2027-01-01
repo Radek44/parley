@@ -227,6 +227,24 @@ impl Store {
         Ok(rows)
     }
 
+    /// Ids of the facts that others than `agent_id` recorded after event `after_seq` and up to
+    /// `up_to_seq`, oldest first. Counts facts read from `.parley/decisions/`, whose
+    /// `created_at` can be much older than their arrival here.
+    pub fn fact_ids_recorded_between(
+        &self,
+        after_seq: i64,
+        up_to_seq: i64,
+        agent_id: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT entity_id FROM events WHERE seq > ?1 AND seq <= ?2 AND type = 'fact.recorded' AND actor <> ?3 AND entity_id IS NOT NULL ORDER BY seq",
+        )?;
+        let rows = stmt
+            .query_map(params![after_seq, up_to_seq, agent_id], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     fn resolve_owned_message(
         &self,
         raw_target: &str,
