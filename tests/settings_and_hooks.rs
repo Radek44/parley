@@ -508,3 +508,202 @@ mod git_check {
         assert!(!done && !text.contains("after"), "{text}");
     }
 }
+
+const STRICT: &str = "[claims]\nenforcement = \"strict\"\n";
+const PRE_EDIT: [&str; 4] = ["hook", "pre-edit", "--harness", "claude-code"];
+
+fn edit_payload(path: &Path) -> Value {
+    json!({ "hook_event_name": "PreToolUse", "tool_name": "Edit",
+        "tool_input": { "file_path": path } })
+}
+
+/// The reason for which Claude Code would refuse the edit.
+fn refusal(repo: &Path, args: &[&str], path: &Path) -> String {
+    let (code, out, err) = run_hook_with_payload(repo, args, &edit_payload(path));
+    assert_eq!(code, 0, "{out}{err}");
+    let reply = hook_reply(&out);
+    let reply = &reply["hookSpecificOutput"];
+    assert_eq!(reply["permissionDecision"], "deny", "{out}{err}");
+    reply["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Asserts that the edit goes through, and returns what the hook says on stderr.
+fn let_through(repo: &Path, args: &[&str], path: &Path) -> String {
+    let (code, out, err) = run_hook_with_payload(repo, args, &edit_payload(path));
+    assert_eq!((code, out.as_str()), (0, ""), "{err}");
+    err
+}
+
+#[test]
+fn test_strict_mode_refuses_edits_when_the_repository_config_is_broken() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    ok(&repo, &["init"]);
+    let file = repo.join("src/a.rs");
+    repo_config(&repo, STRICT);
+    assert_eq!(let_through(&repo, &PRE_EDIT, &file), "");
+
+    repo_config(&repo, &format!("{STRICT}[leases\n"));
+    let reason = refusal(&repo, &PRE_EDIT, &file);
+    for part in ["`src/a.rs`", "strict claims", "config.toml"] {
+        assert!(reason.contains(part), "{part}: {reason}");
+    }
+    let by_hand = ["hook", "pre-edit", "--file", "src/a.rs"];
+    let (code, _, err) = run_parley(&repo, &by_hand);
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("strict claims"), "{err}");
+
+    // The file can be repaired, and files elsewhere are none of parley's business.
+    let config = repo.join(".parley/config.toml");
+    assert!(let_through(&repo, &PRE_EDIT, &config).contains("skipped"));
+    assert_eq!(
+        let_through(&repo, &PRE_EDIT, &tmp.path().join("notes.md")),
+        ""
+    );
+
+    // The other hooks never hold up an agent.
+    for hook in ["pre-tool", "stop", "session-end"] {
+        let args = ["hook", hook, "--harness", "claude-code"];
+        let (code, out, _) = run_hook_with_payload(&repo, &args, &json!({}));
+        assert_eq!((code, out.as_str()), (0, ""), "{hook}");
+    }
+
+    ok(&repo, &["disable"]);
+    assert_eq!(let_through(&repo, &PRE_EDIT, &file), "");
+}
+
+#[test]
+fn test_strict_mode_refuses_edits_on_other_errors_too() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    ok(&repo, &["init"]);
+    repo_config(&repo, STRICT);
+    let file = repo.join("src/a.rs");
+
+    // An option that this version doesn't have.
+    let newer = [&PRE_EDIT[..], &["--from-a-newer-version"]].concat();
+    assert!(refusal(&repo, &newer, &file).contains("--from-a-newer-version"));
+
+    // The user's own file. It can name a shared store, also when this clone has no store.
+    let user_config = write_user_config("[shared_stores\n");
+    assert!(refusal(&repo, &PRE_EDIT, &file).contains("config.toml"));
+    let clone = tmp.path().join("clone");
+    std::fs::create_dir_all(&clone).unwrap();
+    git(&clone, &["init", "-q"]);
+    repo_config(&clone, STRICT);
+    refusal(&clone, &PRE_EDIT, &clone.join("a.rs"));
+    std::fs::remove_file(user_config).unwrap();
+    assert_eq!(let_through(&clone, &PRE_EDIT, &clone.join("a.rs")), "");
+
+    // A store that can't be read.
+    let db = repo.join(".git/parley/state.db");
+    for extra in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{extra}", db.display()));
+    }
+    std::fs::write(&db, "not a database, and long enough to be noticed").unwrap();
+    refusal(&repo, &PRE_EDIT, &file);
+    repo_config(&repo, "[claims]\nenforcement = \"advisory\"\n");
+    assert!(let_through(&repo, &PRE_EDIT, &file).contains("skipped"));
+    let blocking = [&PRE_EDIT[..], &["--block"]].concat();
+    assert!(refusal(&repo, &blocking, &file).contains("--block"));
+}
+
+#[test]
+fn test_errors_stop_no_edits_without_strict_mode() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let file = repo.join("src/a.rs");
+    let newer = [&PRE_EDIT[..], &["--from-a-newer-version"]].concat();
+    let skipped = |args: &[&str]| {
+        let err = let_through(&repo, args, &file);
+        assert!(err.contains("parley hook skipped"), "{err}");
+    };
+
+    // Where parley is off, a broken file of the user is not even mentioned.
+    let user_config = write_user_config("[shared_stores\n");
+    assert_eq!(let_through(&repo, &PRE_EDIT, &file), "");
+    skipped(&newer);
+    std::fs::remove_file(&user_config).unwrap();
+
+    ok(&repo, &["init"]);
+    skipped(&newer);
+    for broken in [
+        "[claims]\nenforcement = \"advisory\"\n[leases\n",
+        "[claims]\nenforcement = \"advisory\" # or \"strict\"\n[leases\n",
+        "[leases\n",
+    ] {
+        repo_config(&repo, broken);
+        skipped(&PRE_EDIT);
+    }
+    repo_config(&repo, "");
+    write_user_config("[shared_stores\n");
+    skipped(&PRE_EDIT);
+}
+
+#[test]
+fn test_blocking_without_parley_is_only_set_up_on_request() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let shared = repo.join(".claude/settings.json");
+    let on_failure = || -> Vec<Value> {
+        let text = std::fs::read_to_string(&shared).unwrap();
+        let settings: Value = serde_json::from_str(&text).unwrap();
+        let entries = settings["hooks"].as_object().unwrap().values();
+        entries
+            .flat_map(|list| list.as_array().unwrap())
+            .flat_map(|entry| entry["hooks"].as_array().unwrap())
+            .filter(|item| item.get("onFailure").is_some())
+            .cloned()
+            .collect()
+    };
+    let block = ["init", "--hooks", "--on-hook-failure", "block"];
+
+    // Not where claims only warn, and then nothing is written.
+    let (code, _, err) = run_parley(&repo, &block);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("strict"), "{err}");
+    assert!(!shared.exists() && !repo.join("AGENTS.md").exists());
+
+    repo_config(&repo, STRICT);
+    ok(&repo, &["init", "--hooks"]);
+    assert!(on_failure().is_empty(), "strict mode alone doesn't ask");
+    assert_eq!(doctor(&repo)["edit_hook_on_failure"], "continue");
+    assert!(ok(&repo, &["doctor"]).contains("--on-hook-failure block"));
+
+    ok(&repo, &block);
+    let found = on_failure();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0]["onFailure"], "block");
+    assert!(found[0]["command"].as_str().unwrap().contains("pre-edit"));
+    assert_eq!(doctor(&repo)["edit_hook_on_failure"], "block");
+    assert!(ok(&repo, &["doctor"]).contains("edits are refused"));
+    ok(&repo, &["init", "--hooks"]);
+    assert_eq!(on_failure().len(), 1, "an update keeps the choice");
+
+    // `setup` writes for every repository, so it never asks for it.
+    let home = test_home().to_string_lossy().into_owned();
+    let setup = ["setup", "--hooks-only", "--home", &home, "--bin-path", "/p"];
+    ok(&repo, &setup);
+    let own = std::fs::read_to_string(test_home().join(".claude/settings.json")).unwrap();
+    assert!(
+        own.contains("pre-edit") && !own.contains("onFailure"),
+        "{own}"
+    );
+
+    repo_config(&repo, "[claims]\nenforcement = \"advisory\"\n");
+    assert!(ok(&repo, &["doctor"]).contains("--on-hook-failure continue"));
+    ok(&repo, &["init", "--hooks", "--on-hook-failure", "continue"]);
+    assert!(on_failure().is_empty());
+
+    repo_config(&repo, STRICT);
+    ok(&repo, &block);
+    ok(&repo, &["init", "--uninstall"]);
+    let left = std::fs::read_to_string(&shared).unwrap_or_default();
+    assert!(
+        !left.contains("parley") && !left.contains("onFailure"),
+        "{left}"
+    );
+}

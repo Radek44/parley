@@ -1,15 +1,31 @@
 use clap::{CommandFactory, Parser};
 use parley::cli::{execute, Cli, OutputFormat};
 use parley::error::AppError;
+use parley::hook::{refuse_unchecked_edit, HookInput};
 use serde_json::json;
 use std::process::ExitCode;
 
 /// Whether the command line that failed to parse was a `parley hook …` call.
 fn is_hook_call() -> bool {
+    hook_call().is_some()
+}
+
+/// The hook that a command line names which failed to parse; empty if it isn't known.
+fn hook_call() -> Option<String> {
     let matches = Cli::command()
         .ignore_errors(true)
-        .try_get_matches_from(std::env::args_os());
-    matches.is_ok_and(|m| m.subcommand_name() == Some("hook"))
+        .try_get_matches_from(std::env::args_os())
+        .ok()?;
+    let hook = matches.subcommand_matches("hook")?;
+    Some(hook.subcommand_name().unwrap_or_default().to_string())
+}
+
+/// What the edit hook does when its command line has an option that this version doesn't have.
+fn skip_edit_check(err: clap::Error) -> Result<String, AppError> {
+    let cwd = std::env::current_dir()?;
+    let input = HookInput::from_stdin();
+    let err = AppError::InvalidInput(err.to_string());
+    refuse_unchecked_edit(&cwd, None, None, false, &input, err)
 }
 
 fn main() -> ExitCode {
@@ -18,7 +34,19 @@ fn main() -> ExitCode {
         // Settings can name a hook that this version doesn't have. Exit code 2 would
         // block the agent's tool call, so say what is wrong and let it continue.
         Err(err) if err.use_stderr() && is_hook_call() => {
-            eprintln!("parley hook skipped: {err}");
+            if hook_call().as_deref() != Some("pre-edit") {
+                eprintln!("parley hook skipped: {err}");
+                return ExitCode::SUCCESS;
+            }
+            // Strict mode refuses an edit that isn't checked.
+            match skip_edit_check(err) {
+                Ok(reply) => print!("{reply}"),
+                Err(err @ AppError::EditNotChecked(_)) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(err.exit_code() as u8);
+                }
+                Err(err) => eprintln!("parley hook skipped: {err}"),
+            }
             return ExitCode::SUCCESS;
         }
         Err(err) => err.exit(),

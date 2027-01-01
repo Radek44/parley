@@ -14,6 +14,11 @@ pub enum AppError {
         conflicts: Vec<Conflict>,
     },
 
+    /// The edit hook couldn't look at the claims, and strict mode or `--block` asks it to
+    /// refuse the edit then.
+    #[error("{0}")]
+    EditNotChecked(String),
+
     #[error("secret rejected in `{field}`: detected {kind}")]
     SecretRejected { kind: String, field: String },
 
@@ -50,7 +55,7 @@ impl AppError {
     pub fn exit_code(&self) -> i32 {
         match self {
             AppError::InvalidInput(_) => 2,
-            AppError::StrictConflict { .. } => 3,
+            AppError::StrictConflict { .. } | AppError::EditNotChecked(_) => 3,
             AppError::SecretRejected { .. } => 4,
             AppError::ChildExit(code) => *code,
             AppError::Queued(_) => 5,

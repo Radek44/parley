@@ -256,6 +256,9 @@ pub struct DoctorReport {
     pub home_claude_hooks: String,
     /// Hooks in the repository's `.claude/`.
     pub repo_claude_hooks: String,
+    /// What Claude Code does with an edit when the edit hook can't start, crashes or takes too
+    /// long: `"block"` or `"continue"`
+    pub edit_hook_on_failure: String,
     /// The git pre-commit check (`git_hook::status`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_check: Option<String>,
@@ -340,6 +343,12 @@ impl DoctorReport {
             claude_hooks_configured: hooks.together.missing.is_empty(),
             home_claude_hooks: hooks.home.to_string(),
             repo_claude_hooks: hooks.repo.to_string(),
+            edit_hook_on_failure: if hooks.blocks_on_failure {
+                "block"
+            } else {
+                "continue"
+            }
+            .to_string(),
             git_check: git.map(|g| crate::git_hook::status(g).to_string()),
             config_warnings: config.warnings.clone(),
             hooks_warning: hooks.warning(),
@@ -2721,6 +2730,7 @@ struct ClaudeHooksAudit {
     home: &'static str,
     repo: &'static str,
     together: crate::claude_hooks::HookStatus,
+    blocks_on_failure: bool,
     /// Claude Code is used here, so missing hooks matter.
     in_use: bool,
 }
@@ -2739,6 +2749,9 @@ impl ClaudeHooksAudit {
             home: crate::claude_hooks::inspect(&[&own]).status,
             repo,
             together: crate::claude_hooks::inspect(&[&own, &shared, &local]),
+            blocks_on_failure: crate::claude_hooks::edit_hook_blocks_on_failure(&[
+                &own, &shared, &local,
+            ]),
             in_use: repo != "missing"
                 || home.is_some_and(|h| {
                     h.join(".claude").is_dir() || h.join(".claude.json").is_file()

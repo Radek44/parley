@@ -6,6 +6,7 @@ This file lists what changes for people who use parley. The format follows [Keep
 
 ### Before you upgrade
 
+- **Strict mode now refuses edits that it can't check.** If a config file is broken or the store can't be read, Claude Code's edits stop in repositories with `enforcement = "strict"` until that is repaired. The agent gets the error message. Repositories where claims only warn work as before.
 - **`parley release <file>` gives up only that file.** Before, it ended every claim of yours that overlapped it. Name the whole claim, its id, or use `--all` to end it.
 - **A claim that has to wait for a pool now ends with exit code 5** instead of 0, so `parley claim … && job` no longer starts the job too early. With `--strict` it isn't queued and ends with 3.
 - **Run `parley init --hooks` again** in repositories that use it, and `parley setup` once. Otherwise the older hooks and the older git check stay as they are. `parley doctor` tells you.
@@ -15,6 +16,7 @@ This file lists what changes for people who use parley. The format follows [Keep
 ### Added
 
 - `parley doctor` shows whether parley is on, the claim mode, the hooks of the repository and of your home folder, and the git check.
+- `parley init --hooks --on-hook-failure block`, for repositories with strict claims: Claude Code then also refuses edits when parley is missing or crashes. It is off unless you ask for it, because it also stops people who don't have parley. It needs Claude Code 2.1.295 or newer; older versions ignore it. `parley doctor` shows what applies.
 
 ### Changed
 
@@ -32,6 +34,7 @@ This file lists what changes for people who use parley. The format follows [Keep
 
 ### Fixed
 
+- An error in the edit hook, such as a typo in `.parley/config.toml`, no longer switches strict mode off without the agent noticing.
 - `parley with-lock` ends only the claim it took itself, not claims the agent had before.
 - `parley disable` also silences the git check.
 - Records whose names differ only in punctuation, such as `api.dates` and `api-dates`, get separate files in `.parley/`. Before, one replaced the other.

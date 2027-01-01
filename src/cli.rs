@@ -356,6 +356,15 @@ pub struct InitArgs {
     /// Also add the Claude Code hooks to the repository's `.claude/settings.json`, and a git pre-commit check
     #[arg(long)]
     pub hooks: bool,
+    /// With `--hooks`, for strict claims: what Claude Code does with an edit when parley is missing or crashes. Stays as it is if not given
+    #[arg(
+        long,
+        value_enum,
+        value_name = "WHAT",
+        requires = "hooks",
+        conflicts_with = "uninstall"
+    )]
+    pub on_hook_failure: Option<crate::claude_hooks::OnFailure>,
     /// Also write the parley skill to `.agents/skills/parley/SKILL.md`
     #[arg(long)]
     pub skill: bool,
@@ -1120,6 +1129,7 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     dry_run: args.dry_run,
                     durable: args.durable,
                     hooks: args.hooks,
+                    on_hook_failure: args.on_hook_failure,
                     skill: args.skill,
                     uninstall: args.uninstall,
                     purge: args.purge,
@@ -1218,10 +1228,15 @@ pub fn execute(cli: Cli, cwd: &Path) -> Result<String, AppError> {
                     reason.as_deref(),
                 ),
             };
-            // A hook that can't do its job must not stop the agent's: only a conflict
-            // that strict mode reports on purpose may block.
+            // A hook that can't do its job must not stop the agent's. Only strict mode may:
+            // on a conflict, and when an edit can't be checked.
             return match result {
-                Err(err) if !matches!(err, AppError::StrictConflict { .. }) => {
+                Err(err)
+                    if !matches!(
+                        err,
+                        AppError::StrictConflict { .. } | AppError::EditNotChecked(_)
+                    ) =>
+                {
                     let what = if committing {
                         "parley: claim check"
                     } else {
@@ -3292,6 +3307,20 @@ fn format_doctor_md(d: &DoctorReport) -> String {
         d.home_claude_hooks,
         d.repo_claude_hooks,
     );
+    match (d.claim_mode.as_str(), d.edit_hook_on_failure.as_str()) {
+        ("strict", "block") => {
+            out.push_str("- If The Edit Hook Fails: edits are refused\n");
+        }
+        ("strict", _) => out.push_str(
+            "- If The Edit Hook Fails: edits go through when parley is missing or crashes. To \
+             refuse them, run `parley init --hooks --on-hook-failure block`\n",
+        ),
+        (_, "block") => out.push_str(
+            "- If The Edit Hook Fails: edits are refused, although claims only warn here. To \
+             let them through, run `parley init --hooks --on-hook-failure continue`\n",
+        ),
+        _ => {}
+    }
     if let Some(ref check) = d.git_check {
         out.push_str(&format!("- Git Check: `{check}`\n"));
         match check.as_str() {
