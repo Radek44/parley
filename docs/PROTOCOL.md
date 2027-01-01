@@ -357,14 +357,14 @@ A `tools/call` result carries exactly one text block (`result.content[0].text`) 
 - A proposal waiting for the caller's vote is never omitted from a brief for budget.
 - `parley_message` with `answers` or `reply_to` naming a task id records the id in `refs` instead of failing.
 - Looking at existing claims and saving the new one is one locked step. When several agents ask at the same moment, one gets the claim without a conflict and each of the others sees it (or is refused under `--strict`); claims with `--capacity` never get more seats than that. The others are queued. A free place is held for the first of them for 5 minutes, then for the next (over MCP, `queued` is a normal answer and not an error).
-- A claim granted over a live exclusive claim answers `CONTESTED claim …` instead of `ok claim …`, and the first owner receives one direct `warning` message naming the overlap. Renewals do not repeat it.
+- A claim granted over a live exclusive claim answers `CONTESTED claim …` instead of `ok claim …`, and the first owner receives one direct `warning` message that names the new claim's paths and the owner's claim they overlap. Renewals do not repeat it.
 - A proposal the caller has not voted on carries its text (`body`, up to 600 characters) in the brief.
 - The inbox hint names open requests (`1 open request(s) for you: R-1`) and open proposals awaiting the caller's vote, and gives the matching next step.
 - `parley_wait` blocks for at most 50 seconds per call, because MCP clients abort a tool call at about 60 seconds. When the requested `timeout_seconds` is longer and nothing arrived, the result carries `wait_again_seconds` and the text says to call `parley_wait` again. `PARLEY_MCP_WAIT_CAP_SECS` changes the cap. The CLI `parley wait` is not capped.
 - A refused strict claim names what the caller can do next: message the owner, `request_release`, or `force`.
 - `parley_leave` adds `unread_at_leave` (text: `note: you left without reading: …`) when messages, votes or requests for the caller are still unread. After a leave the Stop and Notification hooks stay silent for that session until it joins again.
 - When the two owners of a contested claim work in different worktrees, the warning and the claim result add that the edits will meet in a git merge and advise taking turns.
-- The "your ended claim was claimed" warning is sent for a claim that expired or was taken, not for one its owner released (`release`, `leave`, the end of `with-lock`).
+- The warning that a new claim "overlaps your ended claim" is sent for a claim that expired or was taken, not for one its owner released (`release`, `leave`, the end of `with-lock`).
 - A vote accepts everyday words for the three stances: `yes`, `approve`, `accept`, `support`, `ok`, `+1` for `agree`; `disagree`, `reject`, `no`, `oppose`, `against`, `-1` for `object`; `amend`, `alternative`, `counterproposal` for `counter`. A proposal that escalates on its last round keeps `round` equal to `max_rounds`.
 - `initialize.instructions` contains a one-line list of the parameters of the four most used tools.
 - Resources with `mimeType: application/json` return compact JSON.

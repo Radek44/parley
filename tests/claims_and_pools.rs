@@ -1727,7 +1727,7 @@ fn test_contested_claim_warns_the_first_owner_once() {
 
     let brief = run("first", &["brief"]);
     assert_eq!(
-        brief.matches("while you hold an active claim").count(),
+        brief.matches("while you hold [docs/plan.md]").count(),
         1,
         "one warning for the live overlap:\n{brief}"
     );
@@ -1736,8 +1736,128 @@ fn test_contested_claim_warns_the_first_owner_once() {
         "{brief}"
     );
     assert!(
-        !brief.contains("Your ended claim"),
+        !brief.contains("your ended claim"),
         "the released claim is history while the owner holds the path again:\n{brief}"
+    );
+}
+
+/// The warning to the first owner names what the other agent claimed and which of the
+/// owner's own claims that touches, not the owner's claim twice.
+#[test]
+fn test_contested_claim_warning_names_both_sides() {
+    // (owner's claims, carved out by a third agent, second agent's claim, warning)
+    type Case<'a> = (&'a [&'a [&'a str]], Option<&'a str>, &'a [&'a str], &'a str);
+    let cases: [Case; 4] = [
+        (
+            &[&["src/auth/**"]],
+            None,
+            &["src/auth/jwt.rs"],
+            "`ben` claimed [src/auth/jwt.rs] while you hold [src/auth/**] (their intent: fix).",
+        ),
+        (
+            &[&["src/auth/jwt.rs"]],
+            None,
+            &["src/auth/**"],
+            "`ben` claimed [src/auth/**] while you hold [src/auth/jwt.rs] (their intent: fix).",
+        ),
+        // Only the paths that meet are named, over several claims of the owner.
+        (
+            &[&["src/auth/**", "web/**"], &["docs/API.md"]],
+            None,
+            &["src/auth/jwt.rs", "docs/API.md", "tests/a.rs"],
+            "`ben` claimed [docs/API.md, src/auth/jwt.rs] while you hold [docs/API.md, src/auth/**] (their intent: fix).",
+        ),
+        // `src/b.rs` no longer belongs to the owner, so it is not part of the overlap.
+        (
+            &[&["src/**"]],
+            Some("src/b.rs"),
+            &["src/a.rs", "src/b.rs"],
+            "`ben` claimed [src/a.rs] while you hold [src/**] (their intent: fix).",
+        ),
+    ];
+    for (owned, carved, claimed, expected) in cases {
+        let tmp = TempDir::new().unwrap();
+        let repo = init_plain_repo(&tmp);
+        let run = |agent: &str, rest: &[&str]| {
+            let mut args = vec!["--agent", agent];
+            args.extend_from_slice(rest);
+            let (code, out, err) = run_parley(&repo, &args);
+            assert_eq!(code, 0, "{agent} {rest:?}: {err}");
+            out
+        };
+        run("ann", &["enable"]);
+        for globs in owned {
+            run("ann", &[&["claim"], *globs].concat());
+        }
+        if let Some(path) = carved {
+            run(
+                "cat",
+                &["claim", path, "--force", "--reason", "agreed with ann"],
+            );
+            run("cat", &["release", path]);
+        }
+        run("ben", &[&["claim"], claimed, &["--intent", "fix"]].concat());
+
+        let st = status_json(&repo);
+        let warnings: Vec<&str> = st["recent_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["from"] == "ben")
+            .map(|m| m["body"].as_str().unwrap())
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with(expected), "{warnings:?}");
+        // The hook before a tool call cuts messages off. Both paths have to come before that.
+        if owned == [["src/auth/**"]] {
+            let (paths, _) = expected.split_once(" (").unwrap();
+            let alert = run("ann", &["hook", "pre-tool"]);
+            assert!(alert.contains(paths), "{alert}");
+        }
+        assert!(run("ann", &["brief"]).contains(expected));
+    }
+}
+
+/// Other notes about overlapping claims name the path that the agent in question holds.
+#[test]
+fn test_notes_about_ended_claims_name_the_right_path() {
+    let tmp = TempDir::new().unwrap();
+    let repo = init_plain_repo(&tmp);
+    let run = |agent: &str, rest: &[&str]| {
+        let mut args = vec!["--agent", agent];
+        args.extend_from_slice(rest);
+        let (code, out, err) = run_parley(&repo, &args);
+        assert_eq!(code, 0, "{agent} {rest:?}: {err}");
+        out
+    };
+    run("ann", &["enable"]);
+    run("ann", &["claim", "src/auth/**"]);
+    run("runner", &["claim", "web/form.js", "--held-by", "job-1"]);
+    rusqlite::Connection::open(repo.join(".git/parley/state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE claims SET lease_expires_at = '2020-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+
+    // A writer outside parley that held one file, asked about by someone who wants the folder.
+    let advisory = run("ben", &["claim", "web/**", "--check"]);
+    // Ann's claim ran out, and Ben took one file of it.
+    run("ben", &["claim", "src/auth/jwt.rs", "--intent", "fix"]);
+    let brief = run("ann", &["brief"]);
+    // Ann is gone. Whoever writes to her hears what Ben holds now.
+    run("ann", &["leave", "--final"]);
+    let sent = run("cat", &["msg", "@ann done with it?"]);
+
+    assert_eq!(
+        [
+            advisory.contains("(claimed by `@runner`) held [web/form.js]"),
+            brief.contains("`ben` claimed [src/auth/jwt.rs], which overlaps your ended claim on [src/auth/**] (their intent: fix)."),
+            sent.contains("@ben (now holds overlapping claim `src/auth/jwt.rs`)"),
+        ],
+        [true; 3],
+        "{advisory}\n{brief}\n{sent}"
     );
 }
 

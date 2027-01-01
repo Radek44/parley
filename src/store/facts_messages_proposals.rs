@@ -1403,7 +1403,8 @@ impl Store {
 
         let stolen_set: std::collections::HashSet<&str> =
             stolen_ids.iter().map(String::as_str).collect();
-        let mut by_owner: std::collections::BTreeMap<String, Vec<String>> =
+        // Per owner: the paths of the ended claims, and the new claim's paths that touch them.
+        let mut by_owner: std::collections::BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
             std::collections::BTreeMap::new();
         let mut notified_ids: Vec<String> = Vec::new();
 
@@ -1439,7 +1440,9 @@ impl Store {
                 continue;
             }
             notified_ids.push(cid);
-            by_owner.entry(owner).or_default().extend(overlaps);
+            let (ended, taken) = by_owner.entry(owner).or_default();
+            ended.extend(overlaps);
+            taken.extend(globs_overlap_with_exclusions(new_globs, &[], &globs, &excl));
         }
 
         if notified_ids.is_empty() {
@@ -1455,20 +1458,21 @@ impl Store {
         let intent_note = new_intent
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|i| format!(" (intent: {i})"))
+            .map(|i| format!(" (their intent: {i})"))
             .unwrap_or_default();
-        for (prev_owner, mut globs) in by_owner {
-            globs.sort();
-            globs.dedup();
+        for (prev_owner, (ended, taken)) in by_owner {
+            let ended: Vec<String> = ended.into_iter().collect();
+            let taken: Vec<String> = taken.into_iter().collect();
             let _ = self.send_message(MessageSendRequest {
                 from: new_holder.to_string(),
                 to: vec![format!("@{prev_owner}")],
                 kind: "warning".to_string(),
                 body: format!(
-                    "Your ended claim on [{}] was claimed by `{new_holder}`{intent_note}.",
-                    globs.join(", "),
+                    "`{new_holder}` claimed [{}], which overlaps your ended claim on [{}]{intent_note}.",
+                    taken.join(", "),
+                    ended.join(", "),
                 ),
-                refs: globs,
+                refs: ended,
                 thread_id: None,
                 reply_to: None,
                 allow_secret_like: true,
