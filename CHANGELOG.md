@@ -2,7 +2,7 @@
 
 This file lists what changes for people who use parley. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## 0.8.1 - 2027-01-01
 
 ### Before you upgrade
 
@@ -11,6 +11,7 @@ This file lists what changes for people who use parley. The format follows [Keep
 - **Run `parley init --hooks` again** in repositories that use it, and `parley setup` once. Otherwise the older hooks and the older git check stay as they are. `parley doctor` tells you.
 - **Folders of existing stores keep their permissions.** New ones can be opened only by your account. To change an existing one, run `chmod 700 .git/parley` in the repository.
 - **`parley mcp --http` doesn't start with an empty token.** Set `PARLEY_MCP_TOKEN` to a value, or unset it.
+- **You don't have to update all agents at once.** 0.8.0 and 0.8.1 can share a repository. Until all of them use 0.8.1, an agent with 0.8.0 can take a pool slot that is held for somebody else, doesn't hear about new facts while it works, and ends its whole claim with `parley release <file>`. In `.parley/` it can still replace a record whose name differs only in punctuation. The new git check needs 0.8.1.
 
 ### Added
 
